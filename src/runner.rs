@@ -72,14 +72,28 @@ fn write_temp_runtime() -> Result<TempRuntimeFile> {
     Ok(TempRuntimeFile(path))
 }
 
-pub fn read_only_tool_defs() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
-        ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-        ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami. Args: { file, symbol, depth? }"),
-        ("git_diff", "Unified diff between base and head, optionally scoped to one file. Args: { path? }"),
-        ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
-    ]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolProfile {
+    FullReadOnly,
+    ApproachStageA,
+}
+
+pub fn tool_defs_for_profile(profile: ToolProfile) -> Vec<(&'static str, &'static str)> {
+    match profile {
+        ToolProfile::FullReadOnly => vec![
+            ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
+            ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami. Args: { file, symbol, depth? }"),
+            ("git_diff", "Unified diff between base and head, optionally scoped to one file. Args: { path? }"),
+            ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
+        ],
+        ToolProfile::ApproachStageA => vec![
+            ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
+            ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami. Args: { file, symbol, depth? }"),
+            ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
+        ],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -87,13 +101,22 @@ pub async fn run_stage(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
     enable_code_mode: bool, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
 ) -> Result<StageOutput> {
+    run_stage_with_profile(cfg, ctx, instructions, user_input, enable_code_mode, ToolProfile::FullReadOnly, schema_name, schema, cache_key).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stage_with_profile(
+    cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
+    enable_code_mode: bool, profile: ToolProfile, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
+) -> Result<StageOutput> {
     let runtime_file = write_temp_runtime()?;
     let mut child = Command::new("node").arg(&runtime_file.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("spawn node runtime (requires Node.js >= 22.12)")?;
     let mut stdin = child.stdin.take().context("take child stdin")?;
     let stdout = child.stdout.take().context("take child stdout")?;
     let stderr = child.stderr.take().context("take child stderr")?;
-    // Always include the same tool schema so (instructions + tools) prefix stays cache-identical across all stages
-    let tools: Vec<RuntimeToolDef> = read_only_tool_defs()
+    // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
+    let allowed_defs = tool_defs_for_profile(profile);
+    let tools: Vec<RuntimeToolDef> = allowed_defs
         .into_iter()
         .map(|(name, description)| RuntimeToolDef { name, description })
         .collect();
@@ -134,7 +157,7 @@ pub async fn run_stage(
                     let ctx_clone = Arc::clone(&ctx);
                     let tx_clone = tx.clone();
                     tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(move || dispatch_tool(&ctx_clone, &name, &args))
+                        let res = tokio::task::spawn_blocking(move || dispatch_tool(&ctx_clone, profile, &name, &args))
                             .await
                             .unwrap_or_else(|e| Err(format!("tool worker panicked: {e}")));
                         let reply = match res { Ok(val) => json!({ "id": id, "result": val }), Err(err) => json!({ "id": id, "error": err }) };
@@ -173,7 +196,10 @@ pub async fn run_stage(
     Ok(StageOutput { text, usage, budget_exhausted })
 }
 
-fn dispatch_tool(ctx: &RepoReadContext, name: &str, args: &Value) -> Result<Value, String> {
+fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
+    if profile == ToolProfile::ApproachStageA && name == "git_diff" {
+        return Err("git_diff is disabled in Approach Challenger Stage A".to_string());
+    }
     let git_ref = match args.get("ref").and_then(Value::as_str) { Some("base") => ctx.base_sha.as_str(), _ => ctx.head_sha.as_str() };
     match name {
         "read_file" => {

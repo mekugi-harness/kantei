@@ -1,3 +1,5 @@
+use crate::approach;
+use crate::approach_gate::{self, ApproachMode};
 use crate::auth::ResolvedAuth;
 use crate::decision_log;
 use crate::git;
@@ -6,8 +8,9 @@ use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::types::{
-    BloatCandidate, BlockingFinding, DecisionEntry, DocWordingFinding, FindingProof,
-    RejectedFinding, ReviewReport, StaticGateReport, TargetInfo, UsageSummary, Verdict,
+    ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
+    DocWordingFinding, FindingProof, RejectedFinding, ReviewReport, StaticGateReport, TargetInfo,
+    UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -32,6 +35,7 @@ pub struct RunOptions {
     pub sandbox: SandboxMode,
     pub sandbox_image: String,
     pub no_static_gates: bool,
+    pub approach_mode: ApproachMode,
     pub model: String,
     pub falsifier_model: Option<String>,
     pub auditor_model: Option<String>,
@@ -136,13 +140,27 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         metrics.circuit_breaker_files = cb_files;
     }
     let static_gates = StaticGateReport { status: if opts.no_static_gates { "skipped".to_string() } else { "not_configured".to_string() }, checks: Vec::new() };
+    let default_approach_meta = ApproachMeta {
+        status: if opts.approach_mode == ApproachMode::ForceOff {
+            "disabled".to_string()
+        } else {
+            "gated_out".to_string()
+        },
+        gate: ApproachGateDecision {
+            override_mode: opts.approach_mode.as_str().to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
             schema_version: "0.1".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            bloat_candidates: Vec::new(), rejected_findings: Vec::new(), usage: UsageSummary::default(),
+            bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            approach_findings: Vec::new(), approach_meta: default_approach_meta,
+            usage: UsageSummary::default(),
         });
     }
     if files.is_empty() {
@@ -151,13 +169,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            bloat_candidates: Vec::new(), rejected_findings: Vec::new(), usage: UsageSummary::default(),
+            bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            approach_findings: Vec::new(), approach_meta: default_approach_meta,
+            usage: UsageSummary::default(),
         });
     }
     let kagami = KagamiClient::discover(opts.kagami_bin.as_deref());
     let prod_paths: Vec<String> = files.iter().filter(|f| !f.is_test).map(|f| f.path.clone()).collect();
     let kagami_dead = kagami.dead_for_paths(&opts.repo, &prod_paths);
     let kagami_similar = kagami.similar_for_paths(&opts.repo, &prod_paths);
+    let gate_eval = approach_gate::evaluate_gate_for_repo(&opts.repo, &base_sha, &head_sha, opts.approach_mode, &files)?;
     let (diff_preview, truncated_prod) = build_prioritized_diff_preview(&opts.repo, &base_sha, &head_sha, &files, 96 * 1024)?;
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
@@ -330,6 +351,44 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
         }
     }
+
+    // Stage 5: Approach Challenger (SPEC-0002 — strictly advisory, non-blocking)
+    let (approach_findings, approach_meta) = if gate_eval.decision.triggered {
+        let outcome = approach::run_approach_pipeline(
+            &opts.auth,
+            &opts.model,
+            &opts.thinking_effort,
+            Arc::clone(&read_ctx),
+            &pr_context_text,
+            &gate_eval,
+            kagami_dead.as_ref(),
+            kagami_similar.as_ref(),
+            dlog.rounds + 1,
+            metrics.prod_lines_added,
+            run_deadline,
+        )
+        .await;
+        add_usage(&mut total_usage, &outcome.usage);
+        new_log_entries.extend(outcome.dropped_log_entries);
+        if outcome.had_error && opts.approach_mode == ApproachMode::ForceOn {
+            had_stage_error = true;
+        }
+        (outcome.findings, outcome.meta)
+    } else {
+        (
+            Vec::new(),
+            ApproachMeta {
+                status: if opts.approach_mode == ApproachMode::ForceOff {
+                    "disabled".to_string()
+                } else {
+                    "gated_out".to_string()
+                },
+                gate: gate_eval.decision,
+                ..Default::default()
+            },
+        )
+    };
+
     if let Some(p) = &opts.decision_log_path {
         decision_log::append_round_entries(&mut dlog, metrics.prod_lines_added, new_log_entries);
         decision_log::save(p, &dlog)?;
@@ -345,7 +404,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         schema_version: "0.1".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
-        bloat_candidates, rejected_findings, usage: total_usage,
+        bloat_candidates, rejected_findings, approach_findings, approach_meta, usage: total_usage,
     })
 }
 
