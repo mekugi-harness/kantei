@@ -1,4 +1,4 @@
-use crate::auth::ResolvedAuth;
+use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::kagami::KagamiClient;
 use crate::types::UsageSummary;
@@ -17,6 +17,7 @@ const EMBEDDED_RUNTIME: &str = include_str!("dist/runtime.mjs");
 pub struct StageConfig {
     pub auth: ResolvedAuth,
     pub model: String,
+    pub service_tier: ServiceTier,
     pub thinking_effort: String,
     pub max_steps: usize,
     pub timeout_ms: u64,
@@ -123,7 +124,8 @@ pub async fn run_stage_with_profile(
     let start = StartPayload {
         config: RuntimeProviderConfig {
             api_key: cfg.auth.api_key.clone(), auth_account_id: cfg.auth.auth_account_id.clone(),
-            base_url: cfg.auth.base_url.clone(), model: cfg.model.clone(), service_tier: String::new(),
+            base_url: cfg.auth.base_url.clone(), model: cfg.model.clone(),
+            service_tier: cfg.service_tier.as_openai_api_str().to_string(),
             thinking_effort: cfg.thinking_effort.clone(), timeout_ms: cfg.timeout_ms, max_steps: cfg.max_steps,
         },
         instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,

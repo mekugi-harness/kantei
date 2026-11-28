@@ -13,6 +13,7 @@ mod types;
 mod ui;
 
 use crate::approach_gate::ApproachMode;
+use crate::auth::ServiceTier;
 use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
@@ -54,7 +55,8 @@ struct RunArgs {
     #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
     #[arg(long)] falsifier_model: Option<String>,
     #[arg(long)] auditor_model: Option<String>,
-    #[arg(long, default_value = "medium")] thinking_effort: String,
+    #[arg(long, default_value = auth::DEFAULT_THINKING_EFFORT)] thinking_effort: String,
+    #[arg(long, value_enum, default_value = "fast")] service_tier: ServiceTierArg,
     #[arg(long, default_value_t = 12)] max_critic_steps: usize,
     #[arg(long, default_value_t = 8)] max_falsifier_steps: usize,
     #[arg(long, default_value_t = 180)] timeout_secs: u64,
@@ -64,6 +66,17 @@ struct RunArgs {
 #[derive(Clone, Copy, ValueEnum)] enum OutputFormat { Json, Markdown }
 #[derive(Clone, Copy, ValueEnum)] enum ReproArg { Auto, Always, Never }
 #[derive(Clone, Copy, ValueEnum)] enum SandboxArg { Auto, Worktree, Container }
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)] enum ServiceTierArg { Fast, Default, Flex }
+
+impl From<ServiceTierArg> for ServiceTier {
+    fn from(value: ServiceTierArg) -> Self {
+        match value {
+            ServiceTierArg::Fast => ServiceTier::Fast,
+            ServiceTierArg::Default => ServiceTier::Default,
+            ServiceTierArg::Flex => ServiceTier::Flex,
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -80,7 +93,7 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } = *args;
+            let RunArgs { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } = *args;
             let resolved_auth = match auth::resolve_auth(base_url.as_deref()) {
                 Ok(a) => a,
                 Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
@@ -97,7 +110,7 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
+                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier: service_tier.into(), thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -127,7 +140,30 @@ async fn main() -> ExitCode {
 
 fn render_markdown(r: &ReviewReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n", r.verdict, r.target.base_ref, r.target.head_ref, &r.target.base_sha[..8.min(r.target.base_sha.len())], &r.target.head_sha[..8.min(r.target.head_sha.len())], r.diff_metrics.files_changed, r.diff_metrics.prod_lines_added, r.diff_metrics.prod_lines_deleted, r.diff_metrics.prod_net_loc_delta, r.diff_metrics.test_lines_added, r.diff_metrics.test_lines_deleted, r.diff_metrics.branch_delta, r.usage.total_tokens, r.usage.cached_input_tokens, r.usage.stage_calls, r.usage.code_mode_calls));
+    out.push_str(&format!(
+        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: critic={}, falsifier={}, auditor={}, effort={}, tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n",
+        r.verdict,
+        r.target.base_ref,
+        r.target.head_ref,
+        &r.target.base_sha[..8.min(r.target.base_sha.len())],
+        &r.target.head_sha[..8.min(r.target.head_sha.len())],
+        r.routing.critic_model,
+        r.routing.falsifier_model,
+        r.routing.auditor_model,
+        r.routing.thinking_effort,
+        r.routing.service_tier,
+        r.diff_metrics.files_changed,
+        r.diff_metrics.prod_lines_added,
+        r.diff_metrics.prod_lines_deleted,
+        r.diff_metrics.prod_net_loc_delta,
+        r.diff_metrics.test_lines_added,
+        r.diff_metrics.test_lines_deleted,
+        r.diff_metrics.branch_delta,
+        r.usage.total_tokens,
+        r.usage.cached_input_tokens,
+        r.usage.stage_calls,
+        r.usage.code_mode_calls,
+    ));
     if !r.blocking_findings.is_empty() {
         out.push_str("## Blocking Findings\n\n");
         for f in &r.blocking_findings {
@@ -271,13 +307,20 @@ mod tests {
     #[test]
     fn test_render_markdown_ui_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.4".to_string(),
+            schema_version: "0.5".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
                 head_ref: "HEAD".to_string(),
                 base_sha: "1234567890".to_string(),
                 head_sha: "abcdef1234".to_string(),
+            },
+            routing: crate::types::RoutingInfo {
+                critic_model: "gpt-6.1-terra".to_string(),
+                falsifier_model: "gpt-6.1-terra".to_string(),
+                auditor_model: "gpt-6.1-terra".to_string(),
+                thinking_effort: "xhigh".to_string(),
+                service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
             static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
@@ -312,13 +355,20 @@ mod tests {
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.4".to_string(),
+            schema_version: "0.5".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
                 head_ref: "HEAD".to_string(),
                 base_sha: "1234567890".to_string(),
                 head_sha: "abcdef1234".to_string(),
+            },
+            routing: crate::types::RoutingInfo {
+                critic_model: "gpt-6.1-terra".to_string(),
+                falsifier_model: "gpt-6.1-terra".to_string(),
+                auditor_model: "gpt-6.1-terra".to_string(),
+                thinking_effort: "xhigh".to_string(),
+                service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
             static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
@@ -349,5 +399,21 @@ mod tests {
         assert!(md.contains("P-001"));
         assert!(md.contains("per-delta stream callback"));
         assert!(md.contains("Suggested fix: Push directly into the existing buffer"));
+    }
+
+    #[test]
+    fn test_cli_defaults_terra_xhigh_fast() {
+        let cli = Cli::try_parse_from(["kantei", "run"]).unwrap();
+        match cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.model, "gpt-6.1-terra");
+                assert_eq!(args.thinking_effort, "xhigh");
+                assert_eq!(args.service_tier, ServiceTierArg::Fast);
+            }
+            _ => panic!("expected Run command"),
+        }
+        assert_eq!(ServiceTier::Fast.as_openai_api_str(), "priority");
+        assert_eq!(ServiceTier::Default.as_openai_api_str(), "");
+        assert_eq!(ServiceTier::Flex.as_openai_api_str(), "flex");
     }
 }

@@ -5,6 +5,33 @@ use std::path::PathBuf;
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_THINKING_EFFORT: &str = "xhigh";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTier {
+    Fast,
+    Default,
+    Flex,
+}
+
+impl ServiceTier {
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            ServiceTier::Fast => "fast",
+            ServiceTier::Default => "default",
+            ServiceTier::Flex => "flex",
+        }
+    }
+
+    /// Maps CLI service tier to the OpenAI Responses API service_tier field.
+    pub fn as_openai_api_str(self) -> &'static str {
+        match self {
+            ServiceTier::Fast => "priority",
+            ServiceTier::Default => "",
+            ServiceTier::Flex => "flex",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedAuth {

@@ -18,6 +18,11 @@ kantei run [options]
 - `--format <json|markdown>`: Output format (default: `json`).
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
+- `--model <model>`: Reviewer model for Critic and default for other stages (default: `gpt-6.1-terra`).
+- `--falsifier-model <model>`: Optional override model for the Falsifier stage.
+- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage.
+- `--thinking-effort <effort>`: Reasoning effort level (default: `xhigh`).
+- `--service-tier <fast|default|flex>`: Provider service tier (default: `fast`, mapped to `priority` on the OpenAI Responses API).
 - `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
 
 ### Side-Effect Guarantees
@@ -34,17 +39,24 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.4`)
+## 3. JSON Output Schema (`v0.5`)
 
 ```json
 {
-  "schema_version": "0.4",
+  "schema_version": "0.5",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
     "head_ref": "HEAD",
     "base_sha": "...",
     "head_sha": "..."
+  },
+  "routing": {
+    "critic_model": "gpt-6.1-terra",
+    "falsifier_model": "gpt-6.1-terra",
+    "auditor_model": "gpt-6.1-terra",
+    "thinking_effort": "xhigh",
+    "service_tier": "fast"
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",
   "static_gates": {
