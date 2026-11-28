@@ -11,10 +11,11 @@ interface ViewportInput {
 
 type ProbeRequest =
   | { mode: 'resolve'; repo_dir?: string; extra_search_dirs?: string[] }
-  | { mode: 'launch_probe'; playwright_path: string; timeout_ms?: number }
+  | { mode: 'launch_probe'; playwright_path: string; chromium_path?: string; timeout_ms?: number }
   | {
       mode: 'audit';
       playwright_path: string;
+      chromium_path?: string;
       ready_url: string;
       routes: string[];
       viewports: ViewportInput[];
@@ -43,7 +44,7 @@ interface PlaywrightPage {
   on(event: 'requestfailed', listener: (req: PlaywrightRequest) => void): void;
   goto(url: string, opts?: { waitUntil?: string; timeout?: number }): Promise<unknown>;
   addStyleTag(opts: { content: string }): Promise<unknown>;
-  screenshot(opts?: { animations?: 'disabled' | 'allow' }): Promise<Buffer>;
+  screenshot(opts?: { animations?: 'disabled' | 'allow'; timeout?: number }): Promise<Buffer>;
   evaluate<T>(fnOrExpr: string): Promise<T>;
   close(): Promise<void>;
 }
@@ -64,7 +65,11 @@ interface PlaywrightBrowser {
 interface PlaywrightCoreModule {
   chromium: {
     executablePath(): string;
-    launch(opts?: { headless?: boolean; timeout?: number }): Promise<PlaywrightBrowser>;
+    launch(opts?: {
+      headless?: boolean;
+      executablePath?: string;
+      timeout?: number;
+    }): Promise<PlaywrightBrowser>;
   };
 }
 
@@ -126,34 +131,7 @@ function collectCandidatePaths(repoDir?: string, extraSearchDirs?: string[]): st
     pushUnique(process.env.PLAYWRIGHT_CORE_PATH.trim());
   }
 
-  const searchBases: string[] = [];
-  if (repoDir) searchBases.push(repoDir);
-  searchBases.push(process.cwd());
-  if (extraSearchDirs) {
-    for (const d of extraSearchDirs) {
-      if (d?.trim()) searchBases.push(d.trim());
-    }
-  }
-  if (process.env.NODE_PATH) {
-    for (const entry of process.env.NODE_PATH.split(':')) {
-      if (entry.trim()) searchBases.push(entry.trim());
-    }
-  }
-
-  for (const base of searchBases) {
-    try {
-      const req = createRequire(join(resolve(base), 'package.json'));
-      pushUnique(req.resolve('playwright-core'));
-    } catch {
-      // ignore missing resolution from this base
-    }
-    const directPkg = join(resolve(base), 'playwright-core');
-    if (existsSync(directPkg)) {
-      pushUnique(directPkg);
-    }
-  }
-
-  // Check Playwright's own cache links (~/.cache/ms-playwright/.links/*)
+  // Prefer host/global/Playwright-managed installs before repository-local node_modules
   const msPlaywrightLinks = join(
     process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), '.cache', 'ms-playwright'),
     '.links',
@@ -175,12 +153,59 @@ function collectCandidatePaths(repoDir?: string, extraSearchDirs?: string[]): st
     }
   }
 
+  const searchBases: string[] = [];
+  if (extraSearchDirs) {
+    for (const d of extraSearchDirs) {
+      if (d?.trim()) searchBases.push(d.trim());
+    }
+  }
+  if (process.env.NODE_PATH) {
+    for (const entry of process.env.NODE_PATH.split(':')) {
+      if (entry.trim()) searchBases.push(entry.trim());
+    }
+  }
+  searchBases.push(process.cwd());
+  if (repoDir) searchBases.push(repoDir);
+
+  for (const base of searchBases) {
+    try {
+      const req = createRequire(join(resolve(base), 'package.json'));
+      pushUnique(req.resolve('playwright-core'));
+    } catch {
+      // ignore missing resolution from this base
+    }
+    const directPkg = join(resolve(base), 'playwright-core');
+    if (existsSync(directPkg)) {
+      pushUnique(directPkg);
+    }
+  }
+
   return candidates;
 }
 
 function loadPlaywright(modulePath: string): PlaywrightCoreModule {
   const req = createRequire(import.meta.url);
   return req(modulePath) as PlaywrightCoreModule;
+}
+
+function findFallbackHeadlessShell(chromiumPath: string): string | null {
+  if (!chromiumPath) return null;
+  const cacheRoot = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), '.cache', 'ms-playwright');
+  if (!existsSync(cacheRoot)) return null;
+  try {
+    for (const entry of readdirSync(cacheRoot)) {
+      if (!entry.startsWith('chromium_headless_shell-')) continue;
+      for (const sub of [
+        join(cacheRoot, entry, 'chrome-linux', 'headless_shell'),
+        join(cacheRoot, entry, 'chrome-linux64', 'chrome-headless-shell'),
+      ]) {
+        if (existsSync(sub)) return sub;
+      }
+    }
+  } catch {
+    // ignore unreadable cache
+  }
+  return null;
 }
 
 function handleResolve(repoDir?: string, extraSearchDirs?: string[]) {
@@ -199,6 +224,14 @@ function handleResolve(repoDir?: string, extraSearchDirs?: string[]) {
           ok: true,
           playwright_path: cand,
           chromium_path: chromiumPath,
+        };
+      }
+      const shellFallback = findFallbackHeadlessShell(chromiumPath);
+      if (shellFallback) {
+        return {
+          ok: true,
+          playwright_path: cand,
+          chromium_path: shellFallback,
         };
       }
       if (!fallback) {
@@ -223,12 +256,20 @@ function handleResolve(repoDir?: string, extraSearchDirs?: string[]) {
   };
 }
 
-async function handleLaunchProbe(playwrightPath: string, timeoutMs: number) {
+async function handleLaunchProbe(
+  playwrightPath: string,
+  chromiumPath: string | undefined,
+  timeoutMs: number,
+) {
   const started = Date.now();
   let browser: PlaywrightBrowser | null = null;
   try {
     const pw = loadPlaywright(playwrightPath);
-    browser = await pw.chromium.launch({ headless: true, timeout: timeoutMs });
+    browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: chromiumPath || undefined,
+      timeout: timeoutMs,
+    });
     const ctx = await browser.newContext();
     const page = await ctx.newPage();
     await page.goto('about:blank', { timeout: timeoutMs });
@@ -252,7 +293,7 @@ async function handleLaunchProbe(playwrightPath: string, timeoutMs: number) {
   }
 }
 
-const DOM_AUDIT_SCRIPT = `(() => {
+export const DOM_AUDIT_SCRIPT = String.raw`(() => {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const scrollWidth = document.documentElement.scrollWidth || 0;
@@ -274,12 +315,17 @@ const DOM_AUDIT_SCRIPT = `(() => {
     return parts.join(' > ');
   }
 
-  function isVisible(el, style) {
-    if (!style) return false;
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
-      return false;
+  function isVisible(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+        return false;
+      }
+      if (cur.getAttribute('aria-hidden') === 'true') return false;
+      cur = cur.parentElement;
     }
-    if (el.getAttribute('aria-hidden') === 'true') return false;
     return true;
   }
 
@@ -288,6 +334,7 @@ const DOM_AUDIT_SCRIPT = `(() => {
     const all = document.querySelectorAll('body *');
     for (const el of all) {
       if (offenders.length >= 5) break;
+      if (!isVisible(el)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.right > clientWidth + 1) {
         offenders.push(cssPath(el) + ' (right=' + Math.round(rect.right) + 'px)');
@@ -302,8 +349,7 @@ const DOM_AUDIT_SCRIPT = `(() => {
 
   for (const el of controls) {
     if (clippedControls.length >= 15) break;
-    const style = window.getComputedStyle(el);
-    if (!isVisible(el, style)) continue;
+    if (!isVisible(el)) continue;
     const rect = el.getBoundingClientRect();
     const sel = cssPath(el);
 
@@ -434,8 +480,8 @@ const DOM_AUDIT_SCRIPT = `(() => {
     }
     directText = directText.trim();
     if (!directText) continue;
+    if (!isVisible(el)) continue;
     const style = window.getComputedStyle(el);
-    if (!isVisible(el, style)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0.5 || rect.height <= 0.5) continue;
 
@@ -478,15 +524,24 @@ const DOM_AUDIT_SCRIPT = `(() => {
 })()`;
 
 async function handleAudit(req: Extract<ProbeRequest, { mode: 'audit' }>) {
-  const timeoutMs = req.timeout_ms ?? 30_000;
+  const totalBudgetMs = Math.max(5_000, req.timeout_ms ?? 30_000);
+  const deadline = Date.now() + totalBudgetMs;
+  const remainingMs = () => Math.max(0, deadline - Date.now());
   const findings: AuditFinding[] = [];
   let browser: PlaywrightBrowser | null = null;
 
   try {
     const pw = loadPlaywright(req.playwright_path);
-    browser = await pw.chromium.launch({ headless: true, timeout: Math.min(timeoutMs, 15_000) });
+    browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: req.chromium_path || undefined,
+      timeout: Math.min(remainingMs(), 15_000),
+    });
 
     for (const vp of req.viewports) {
+      if (remainingMs() < 1_000) {
+        throw new Error(`UI audit exceeded cumulative budget (${totalBudgetMs}ms)`);
+      }
       const vpLabel = `${vp.name} (${vp.width}x${vp.height})`;
       const ctx = await browser.newContext({
         viewport: { width: vp.width, height: vp.height },
@@ -495,6 +550,10 @@ async function handleAudit(req: Extract<ProbeRequest, { mode: 'audit' }>) {
 
       try {
         for (const route of req.routes) {
+          const rem = remainingMs();
+          if (rem < 1_000) {
+            throw new Error(`UI audit exceeded cumulative budget (${totalBudgetMs}ms)`);
+          }
           const url = new URL(route, req.ready_url).toString();
           const page = await ctx.newPage();
           const consoleErrors: string[] = [];
@@ -518,16 +577,26 @@ async function handleAudit(req: Extract<ProbeRequest, { mode: 'audit' }>) {
           });
 
           try {
-            await page.goto(url, { waitUntil: 'networkidle', timeout: timeoutMs });
+            // Cap networkidle wait so persistent connections (SSE/WS) never exhaust the overall budget
+            await page.goto(url, { waitUntil: 'networkidle', timeout: Math.min(rem, 5_000) });
           } catch {
-            await page.goto(url, { waitUntil: 'load', timeout: timeoutMs });
+            const fallbackRem = remainingMs();
+            if (fallbackRem < 500) {
+              throw new Error(`UI audit timed out loading ${route}`);
+            }
+            await page.goto(url, { waitUntil: 'load', timeout: Math.min(fallbackRem, 10_000) });
           }
 
-          await page.addStyleTag({
-            content:
-              '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }',
-          });
-          await page.screenshot({ animations: 'disabled' });
+          // Best-effort animation freeze: do not fail on strict CSP (style-src 'self')
+          try {
+            await page.addStyleTag({
+              content:
+                '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }',
+            });
+          } catch {
+            // Strict CSP blocks inline styles; rely on reducedMotion + animations: 'disabled'
+          }
+          await page.screenshot({ animations: 'disabled', timeout: Math.min(Math.max(remainingMs(), 1_000), 10_000) });
 
           const dom = await page.evaluate<DomAuditResult>(DOM_AUDIT_SCRIPT);
 
@@ -626,7 +695,7 @@ async function main() {
   if (req.mode === 'resolve') {
     process.stdout.write(JSON.stringify(handleResolve(req.repo_dir, req.extra_search_dirs)));
   } else if (req.mode === 'launch_probe') {
-    const out = await handleLaunchProbe(req.playwright_path, req.timeout_ms ?? 5_000);
+    const out = await handleLaunchProbe(req.playwright_path, req.chromium_path, req.timeout_ms ?? 5_000);
     process.stdout.write(JSON.stringify(out));
   } else if (req.mode === 'audit') {
     const out = await handleAudit(req);
@@ -636,9 +705,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  process.stdout.write(
-    JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
-  );
-  process.exitCode = 1;
-});
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('.mjs')) {
+  main().catch((err) => {
+    process.stdout.write(
+      JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+    );
+    process.exitCode = 1;
+  });
+}

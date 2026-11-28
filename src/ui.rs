@@ -171,11 +171,17 @@ pub fn load_ui_config(repo: &Path, head_sha: &str) -> Result<Option<UiConfig>> {
     if let Ok(raw) = git::git_stdout(repo, &["show", &format!("{head_sha}:.kantei.toml")]) {
         return parse_kantei_toml(&raw);
     }
-    let disk_path = repo.join(".kantei.toml");
-    if disk_path.exists() {
-        let raw = std::fs::read_to_string(&disk_path)
-            .with_context(|| format!("read {}", disk_path.display()))?;
-        return parse_kantei_toml(&raw);
+    // Only fall back to working-tree .kantei.toml when reviewing the checked-out HEAD commit
+    let head_is_checked_out = git::rev_parse(repo, "HEAD")
+        .map(|h| h == head_sha)
+        .unwrap_or(false);
+    if head_is_checked_out {
+        let disk_path = repo.join(".kantei.toml");
+        if disk_path.exists() {
+            let raw = std::fs::read_to_string(&disk_path)
+                .with_context(|| format!("read {}", disk_path.display()))?;
+            return parse_kantei_toml(&raw);
+        }
     }
     Ok(None)
 }
@@ -242,6 +248,7 @@ pub struct BrowserCheckItem {
 pub struct BrowserPreflight {
     pub checks: Vec<BrowserCheckItem>,
     pub playwright_path: Option<String>,
+    pub chromium_path: Option<String>,
 }
 
 impl BrowserPreflight {
@@ -559,6 +566,7 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
             return BrowserPreflight {
                 checks,
                 playwright_path: None,
+                chromium_path: None,
             };
         }
         Err(e) => {
@@ -591,6 +599,7 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
             return BrowserPreflight {
                 checks,
                 playwright_path: None,
+                chromium_path: None,
             };
         }
     };
@@ -626,6 +635,7 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
         return BrowserPreflight {
             checks,
             playwright_path: Some(pw_path),
+            chromium_path: None,
         };
     }
 
@@ -654,6 +664,7 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
         return BrowserPreflight {
             checks,
             playwright_path: Some(pw_path),
+            chromium_path: Some(chromium_path),
         };
     }
 
@@ -671,12 +682,14 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
         return BrowserPreflight {
             checks,
             playwright_path: Some(pw_path),
+            chromium_path: Some(chromium_path),
         };
     }
 
     let launch_payload = serde_json::json!({
         "mode": "launch_probe",
         "playwright_path": pw_path,
+        "chromium_path": chromium_path,
         "timeout_ms": 5000,
     });
     match invoke_ui_probe(&launch_payload)
@@ -719,6 +732,7 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
     BrowserPreflight {
         checks,
         playwright_path: Some(pw_path),
+        chromium_path: Some(chromium_path),
     }
 }
 
@@ -755,9 +769,9 @@ impl Drop for ProcessGroupGuard {
         #[cfg(unix)]
         {
             let pgid = format!("-{pid}");
-            let _ = Command::new("kill").args(["-TERM", &pgid]).output();
+            let _ = Command::new("kill").args(["-TERM", "--", &pgid]).output();
             std::thread::sleep(Duration::from_millis(150));
-            let _ = Command::new("kill").args(["-KILL", &pgid]).output();
+            let _ = Command::new("kill").args(["-KILL", "--", &pgid]).output();
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -861,7 +875,7 @@ fn http_status_ok(url: &str) -> bool {
     Command::new("node")
         .args([
             "-e",
-            "fetch(process.argv[1]).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
+            "fetch(process.argv[1],{signal:AbortSignal.timeout(1500)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
             url,
         ])
         .stdout(Stdio::null())
@@ -874,9 +888,6 @@ fn http_status_ok(url: &str) -> bool {
 fn wait_for_ready(guard: &mut ProcessGroupGuard, ready_url: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if http_status_ok(ready_url) {
-            return Ok(());
-        }
         if let Ok(Some(status)) = guard.child.try_wait() {
             let mut stderr_buf = String::new();
             if let Some(mut err) = guard.child.stderr.take() {
@@ -886,6 +897,9 @@ fn wait_for_ready(guard: &mut ProcessGroupGuard, ready_url: &str, timeout: Durat
                 "preview server exited prematurely ({status}) before {ready_url} became ready: {}",
                 stderr_buf.trim()
             );
+        }
+        if http_status_ok(ready_url) {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -900,23 +914,39 @@ pub fn run_ui_audit(
     head_sha: &str,
     cfg: &UiConfig,
     playwright_path: &str,
+    chromium_path: Option<&str>,
     audit_timeout: Duration,
 ) -> Result<(Vec<UiFinding>, UiMeta)> {
+    if http_status_ok(&cfg.ready_url) {
+        bail!(
+            "{} is already returning HTTP 200 before preview server launch; stop the existing server or use a dedicated port in .kantei.toml",
+            cfg.ready_url
+        );
+    }
+    let stage_deadline = Instant::now() + audit_timeout;
     let wt_guard = create_ui_worktree(repo, head_sha)?;
     let mut server_guard = spawn_preview_server(&wt_guard.path, &cfg.command)?;
+    let ready_budget = Duration::from_secs(cfg.ready_timeout_secs)
+        .min(stage_deadline.saturating_duration_since(Instant::now()));
     wait_for_ready(
         &mut server_guard,
         &cfg.ready_url,
-        Duration::from_secs(cfg.ready_timeout_secs),
+        ready_budget,
     )?;
+
+    let probe_budget = stage_deadline.saturating_duration_since(Instant::now());
+    if probe_budget < Duration::from_secs(2) {
+        bail!("Stage-0 UI audit budget exhausted while waiting for preview server readiness");
+    }
 
     let payload = serde_json::json!({
         "mode": "audit",
         "playwright_path": playwright_path,
+        "chromium_path": chromium_path,
         "ready_url": cfg.ready_url,
         "routes": cfg.routes,
         "viewports": cfg.viewports,
-        "timeout_ms": audit_timeout.as_millis().min(120_000) as u64,
+        "timeout_ms": probe_budget.as_millis().min(120_000) as u64,
     });
     let raw = invoke_ui_probe(&payload)?;
     let parsed: AuditOutput = serde_json::from_str(&raw).context("parse ui_probe audit JSON")?;
@@ -1065,6 +1095,7 @@ viewports = ["1280x720", { name = "iphone", width = 375, height = 812 }]
                 remediation: Some(PLAYWRIGHT_INSTALL_REMEDIATION.to_string()),
             }],
             playwright_path: None,
+            chromium_path: None,
         };
         assert!(!failed.all_ok());
         let msg = failed.format_stage0_error();

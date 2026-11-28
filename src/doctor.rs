@@ -137,6 +137,19 @@ fn check_node() -> DoctorCheck {
     }
 }
 
+fn sanitize_url_for_display(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{p}")),
+            None => (rest, String::new()),
+        };
+        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        return format!("{scheme}://{host_port}{path}");
+    }
+    without_query.to_string()
+}
+
 fn check_auth() -> DoctorCheck {
     match auth::resolve_auth(None) {
         Ok(resolved) => {
@@ -152,7 +165,10 @@ fn check_auth() -> DoctorCheck {
             DoctorCheck {
                 name: "auth".to_string(),
                 passed: true,
-                detail: format!("configured via {source} ({})", resolved.base_url),
+                detail: format!(
+                    "configured via {source} ({})",
+                    sanitize_url_for_display(&resolved.base_url)
+                ),
                 remediation: None,
             }
         }
@@ -280,6 +296,18 @@ mod tests {
         assert!(!node_version_supported(parse_node_version("v22.11.9").unwrap()));
         assert!(!node_version_supported(parse_node_version("v20.19.0").unwrap()));
         assert!(parse_node_version("not-a-version").is_none());
+    }
+
+    #[test]
+    fn test_sanitize_url_strips_userinfo_and_query() {
+        assert_eq!(
+            sanitize_url_for_display("https://user:secret@proxy.example.com/v1?api_key=xyz"),
+            "https://proxy.example.com/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://chatgpt.com/backend-api/codex"),
+            "https://chatgpt.com/backend-api/codex"
+        );
     }
 
     #[test]

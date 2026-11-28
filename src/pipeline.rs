@@ -121,6 +121,7 @@ fn is_generated_or_lock(path: &str) -> bool {
         || path.ends_with("package-lock.json")
         || path.ends_with(".min.js")
         || path.ends_with("dist/runtime.mjs")
+        || path.ends_with("dist/ui_probe.mjs")
 }
 
 fn extract_json_object(raw: &str) -> &str {
@@ -192,30 +193,37 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Stage 0: Fail-fast browser preflight & deterministic UI/UX audit BEFORE spending any LLM tokens
-    let ui_cfg = ui::load_ui_config(&opts.repo, &head_sha)?;
-    let ui_req = ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser);
-    let (ui_findings, ui_meta) = match ui_req {
-        UiRequirement::Required(cfg) => {
-            let repo_c = opts.repo.clone();
-            let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
-            if !preflight.all_ok() {
-                return Err(PreflightError(preflight.format_stage0_error()).into());
+    // Decide no-UI-changes and explicit --skip-browser BEFORE loading/validating .kantei.toml
+    let (ui_findings, ui_meta) = if !ui::has_prod_ui_changes(&files) {
+        (Vec::new(), UiRequirement::SkippedNoUiChanges.skipped_meta())
+    } else if opts.skip_browser {
+        (Vec::new(), UiRequirement::SkippedByFlag.skipped_meta())
+    } else {
+        let ui_cfg = ui::load_ui_config(&opts.repo, &head_sha)?;
+        match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
+            UiRequirement::Required(cfg) => {
+                let repo_c = opts.repo.clone();
+                let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
+                if !preflight.all_ok() {
+                    return Err(PreflightError(preflight.format_stage0_error()).into());
+                }
+                let pw_path = preflight
+                    .playwright_path
+                    .clone()
+                    .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
+                let chromium_path = preflight.chromium_path.clone();
+                let repo_c2 = opts.repo.clone();
+                let hsha = head_sha.clone();
+                let ui_budget = run_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_secs(90));
+                tokio::task::spawn_blocking(move || {
+                    ui::run_ui_audit(&repo_c2, &hsha, &cfg, &pw_path, chromium_path.as_deref(), ui_budget)
+                })
+                .await??
             }
-            let pw_path = preflight
-                .playwright_path
-                .clone()
-                .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
-            let repo_c2 = opts.repo.clone();
-            let hsha = head_sha.clone();
-            let ui_budget = run_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(Duration::from_secs(90));
-            tokio::task::spawn_blocking(move || {
-                ui::run_ui_audit(&repo_c2, &hsha, &cfg, &pw_path, ui_budget)
-            })
-            .await??
+            other => (Vec::new(), other.skipped_meta()),
         }
-        other => (Vec::new(), other.skipped_meta()),
     };
 
     let kagami = KagamiClient::discover(opts.kagami_bin.as_deref());

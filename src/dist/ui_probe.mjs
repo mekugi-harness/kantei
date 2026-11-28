@@ -1,5 +1,5 @@
 import {createRequire} from "node:module"; const require=createRequire(import.meta.url);
-import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{createRequire as v}from"node:module";import{homedir as R}from"node:os";import{join as h,resolve as g}from"node:path";function C(){return new Promise((i,n)=>{let o=[];process.stdin.on("data",e=>o.push(e)),process.stdin.on("end",()=>i(Buffer.concat(o).toString("utf8"))),process.stdin.on("error",n)})}function S(i,n){let o=[],e=r=>{let l=g(r);o.includes(l)||o.push(l)};process.env.PLAYWRIGHT_CORE_PATH?.trim()&&e(process.env.PLAYWRIGHT_CORE_PATH.trim());let s=[];if(i&&s.push(i),s.push(process.cwd()),n)for(let r of n)r?.trim()&&s.push(r.trim());if(process.env.NODE_PATH)for(let r of process.env.NODE_PATH.split(":"))r.trim()&&s.push(r.trim());for(let r of s){try{let u=v(h(g(r),"package.json"));e(u.resolve("playwright-core"))}catch{}let l=h(g(r),"playwright-core");p(l)&&e(l)}let a=h(process.env.PLAYWRIGHT_BROWSERS_PATH||h(R(),".cache","ms-playwright"),".links");if(p(a))try{for(let r of P(a))try{let l=x(h(a,r),"utf8").trim();l&&p(l)&&e(l)}catch{}}catch{}return o}function m(i){return v(import.meta.url)(i)}function k(i,n){let o=S(i,n),e=null;for(let s of o)try{let a=m(s);if(!a?.chromium||typeof a.chromium.executablePath!="function")continue;let r=a.chromium.executablePath();if(r&&p(r))return{ok:!0,playwright_path:s,chromium_path:r};e||(e={playwright_path:s,chromium_path:r||""})}catch{}return e?{ok:!0,playwright_path:e.playwright_path,chromium_path:e.chromium_path}:{ok:!1,error:"playwright-core could not be resolved from Node search paths"}}async function A(i,n){let o=Date.now(),e=null;try{e=await m(i).chromium.launch({headless:!0,timeout:n});let a=await e.newContext();return await(await a.newPage()).goto("about:blank",{timeout:n}),await a.close(),await e.close(),e=null,{ok:!0,elapsed_ms:Date.now()-o}}catch(s){if(e)try{await e.close()}catch{}return{ok:!1,elapsed_ms:Date.now()-o,error:s instanceof Error?s.message:String(s)}}}var T=`(() => {
+import{existsSync as f,readdirSync as x,readFileSync as k}from"node:fs";import{createRequire as R}from"node:module";import{homedir as C}from"node:os";import{join as h,resolve as m}from"node:path";function M(){return new Promise((o,e)=>{let s=[];process.stdin.on("data",n=>s.push(n)),process.stdin.on("end",()=>o(Buffer.concat(s).toString("utf8"))),process.stdin.on("error",e)})}function A(o,e){let s=[],n=r=>{let l=m(r);s.includes(l)||s.push(l)};process.env.PLAYWRIGHT_CORE_PATH?.trim()&&n(process.env.PLAYWRIGHT_CORE_PATH.trim());let i=h(process.env.PLAYWRIGHT_BROWSERS_PATH||h(C(),".cache","ms-playwright"),".links");if(f(i))try{for(let r of x(i))try{let l=k(h(i,r),"utf8").trim();l&&f(l)&&n(l)}catch{}}catch{}let a=[];if(e)for(let r of e)r?.trim()&&a.push(r.trim());if(process.env.NODE_PATH)for(let r of process.env.NODE_PATH.split(":"))r.trim()&&a.push(r.trim());a.push(process.cwd()),o&&a.push(o);for(let r of a){try{let u=R(h(m(r),"package.json"));n(u.resolve("playwright-core"))}catch{}let l=h(m(r),"playwright-core");f(l)&&n(l)}return s}function w(o){return R(import.meta.url)(o)}function T(o){if(!o)return null;let e=process.env.PLAYWRIGHT_BROWSERS_PATH||h(C(),".cache","ms-playwright");if(!f(e))return null;try{for(let s of x(e))if(s.startsWith("chromium_headless_shell-")){for(let n of[h(e,s,"chrome-linux","headless_shell"),h(e,s,"chrome-linux64","chrome-headless-shell")])if(f(n))return n}}catch{}return null}function E(o,e){let s=A(o,e),n=null;for(let i of s)try{let a=w(i);if(!a?.chromium||typeof a.chromium.executablePath!="function")continue;let r=a.chromium.executablePath();if(r&&f(r))return{ok:!0,playwright_path:i,chromium_path:r};let l=T(r);if(l)return{ok:!0,playwright_path:i,chromium_path:l};n||(n={playwright_path:i,chromium_path:r||""})}catch{}return n?{ok:!0,playwright_path:n.playwright_path,chromium_path:n.chromium_path}:{ok:!1,error:"playwright-core could not be resolved from Node search paths"}}async function W(o,e,s){let n=Date.now(),i=null;try{i=await w(o).chromium.launch({headless:!0,executablePath:e||void 0,timeout:s});let r=await i.newContext();return await(await r.newPage()).goto("about:blank",{timeout:s}),await r.close(),await i.close(),i=null,{ok:!0,elapsed_ms:Date.now()-n}}catch(a){if(i)try{await i.close()}catch{}return{ok:!1,elapsed_ms:Date.now()-n,error:a instanceof Error?a.message:String(a)}}}var $=String.raw`(() => {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const scrollWidth = document.documentElement.scrollWidth || 0;
@@ -21,12 +21,17 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
     return parts.join(' > ');
   }
 
-  function isVisible(el, style) {
-    if (!style) return false;
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
-      return false;
+  function isVisible(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+        return false;
+      }
+      if (cur.getAttribute('aria-hidden') === 'true') return false;
+      cur = cur.parentElement;
     }
-    if (el.getAttribute('aria-hidden') === 'true') return false;
     return true;
   }
 
@@ -35,6 +40,7 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
     const all = document.querySelectorAll('body *');
     for (const el of all) {
       if (offenders.length >= 5) break;
+      if (!isVisible(el)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.right > clientWidth + 1) {
         offenders.push(cssPath(el) + ' (right=' + Math.round(rect.right) + 'px)');
@@ -49,8 +55,7 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
 
   for (const el of controls) {
     if (clippedControls.length >= 15) break;
-    const style = window.getComputedStyle(el);
-    if (!isVisible(el, style)) continue;
+    if (!isVisible(el)) continue;
     const rect = el.getBoundingClientRect();
     const sel = cssPath(el);
 
@@ -120,7 +125,7 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
   }
 
   function parseRgba(str) {
-    const m = /rgba?(s*(d+(?:.d+)?)s*,s*(d+(?:.d+)?)s*,s*(d+(?:.d+)?)(?:s*,s*(d+(?:.d+)?))?s*)/.exec(str || '');
+    const m = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)/.exec(str || '');
     if (!m) return null;
     return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] !== undefined ? parseFloat(m[4]) : 1];
   }
@@ -181,8 +186,8 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
     }
     directText = directText.trim();
     if (!directText) continue;
+    if (!isVisible(el)) continue;
     const style = window.getComputedStyle(el);
-    if (!isVisible(el, style)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0.5 || rect.height <= 0.5) continue;
 
@@ -222,4 +227,4 @@ import{existsSync as p,readdirSync as P,readFileSync as x}from"node:fs";import{c
     clipped_controls: clippedControls,
     low_contrast: lowContrast,
   };
-})()`;async function M(i){let n=i.timeout_ms??3e4,o=[],e=null;try{e=await m(i.playwright_path).chromium.launch({headless:!0,timeout:Math.min(n,15e3)});for(let a of i.viewports){let r=`${a.name} (${a.width}x${a.height})`,l=await e.newContext({viewport:{width:a.width,height:a.height},reducedMotion:"reduce"});try{for(let u of i.routes){let w=new URL(u,i.ready_url).toString(),c=await l.newPage(),y=[],b=[],f=[];c.on("console",t=>{t.type()==="error"&&y.push(t.text())}),c.on("pageerror",t=>{b.push(t.message||String(t))}),c.on("response",t=>{t.status()>=400&&f.push(`HTTP ${t.status()} ${t.url()}`)}),c.on("requestfailed",t=>{let _=t.failure()?.errorText||"request failed";f.push(`FAILED (${_}) ${t.url()}`)});try{await c.goto(w,{waitUntil:"networkidle",timeout:n})}catch{await c.goto(w,{waitUntil:"load",timeout:n})}await c.addStyleTag({content:"*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }"}),await c.screenshot({animations:"disabled"});let d=await c.evaluate(T);for(let t of y.slice(0,10))o.push({kind:"console_error",severity:"high",route:u,viewport:r,summary:`Console error: ${t.slice(0,200)}`});for(let t of b.slice(0,10))o.push({kind:"page_error",severity:"high",route:u,viewport:r,summary:`Uncaught page error: ${t.slice(0,200)}`});for(let t of f.slice(0,10))o.push({kind:"failed_request",severity:"high",route:u,viewport:r,summary:`Failed network request: ${t.slice(0,200)}`});d.horizontal_overflow.overflow&&o.push({kind:"horizontal_overflow",severity:"medium",route:u,viewport:r,summary:`Horizontal overflow detected (scrollWidth=${d.horizontal_overflow.scroll_width}px > clientWidth=${d.horizontal_overflow.client_width}px)`,details:d.horizontal_overflow.offenders.length>0?`Offending elements: ${d.horizontal_overflow.offenders.join(", ")}`:void 0});for(let t of d.clipped_controls)o.push({kind:"clipped_control",severity:"medium",route:u,viewport:r,selector:t.selector,summary:`Interactive control issue (${t.reason}): ${t.selector}`,details:t.detail});for(let t of d.low_contrast)o.push({kind:"low_contrast",severity:"low",route:u,viewport:r,selector:t.selector,summary:`Low WCAG AA text contrast (${t.ratio}:1 < ${t.required}:1) on "${t.text_sample}"`,details:`fg=${t.fg}, bg=${t.bg}`});await c.close()}}finally{await l.close()}}return await e.close(),e=null,{ok:!0,findings:o}}catch(s){if(e)try{await e.close()}catch{}return{ok:!1,findings:o,error:s instanceof Error?s.message:String(s)}}}async function E(){let i=await C(),n=JSON.parse(i);if(n.mode==="resolve")process.stdout.write(JSON.stringify(k(n.repo_dir,n.extra_search_dirs)));else if(n.mode==="launch_probe"){let o=await A(n.playwright_path,n.timeout_ms??5e3);process.stdout.write(JSON.stringify(o))}else if(n.mode==="audit"){let o=await M(n);process.stdout.write(JSON.stringify(o))}else process.stdout.write(JSON.stringify({ok:!1,error:"unknown ui_probe mode"}))}E().catch(i=>{process.stdout.write(JSON.stringify({ok:!1,error:i instanceof Error?i.message:String(i)})),process.exitCode=1});
+})()`;async function q(o){let e=Math.max(5e3,o.timeout_ms??3e4),s=Date.now()+e,n=()=>Math.max(0,s-Date.now()),i=[],a=null;try{a=await w(o.playwright_path).chromium.launch({headless:!0,executablePath:o.chromium_path||void 0,timeout:Math.min(n(),15e3)});for(let l of o.viewports){if(n()<1e3)throw new Error(`UI audit exceeded cumulative budget (${e}ms)`);let u=`${l.name} (${l.width}x${l.height})`,y=await a.newContext({viewport:{width:l.width,height:l.height},reducedMotion:"reduce"});try{for(let d of o.routes){let b=n();if(b<1e3)throw new Error(`UI audit exceeded cumulative budget (${e}ms)`);let _=new URL(d,o.ready_url).toString(),c=await y.newPage(),v=[],P=[],g=[];c.on("console",t=>{t.type()==="error"&&v.push(t.text())}),c.on("pageerror",t=>{P.push(t.message||String(t))}),c.on("response",t=>{t.status()>=400&&g.push(`HTTP ${t.status()} ${t.url()}`)}),c.on("requestfailed",t=>{let S=t.failure()?.errorText||"request failed";g.push(`FAILED (${S}) ${t.url()}`)});try{await c.goto(_,{waitUntil:"networkidle",timeout:Math.min(b,5e3)})}catch{let t=n();if(t<500)throw new Error(`UI audit timed out loading ${d}`);await c.goto(_,{waitUntil:"load",timeout:Math.min(t,1e4)})}try{await c.addStyleTag({content:"*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }"})}catch{}await c.screenshot({animations:"disabled",timeout:Math.min(Math.max(n(),1e3),1e4)});let p=await c.evaluate($);for(let t of v.slice(0,10))i.push({kind:"console_error",severity:"high",route:d,viewport:u,summary:`Console error: ${t.slice(0,200)}`});for(let t of P.slice(0,10))i.push({kind:"page_error",severity:"high",route:d,viewport:u,summary:`Uncaught page error: ${t.slice(0,200)}`});for(let t of g.slice(0,10))i.push({kind:"failed_request",severity:"high",route:d,viewport:u,summary:`Failed network request: ${t.slice(0,200)}`});p.horizontal_overflow.overflow&&i.push({kind:"horizontal_overflow",severity:"medium",route:d,viewport:u,summary:`Horizontal overflow detected (scrollWidth=${p.horizontal_overflow.scroll_width}px > clientWidth=${p.horizontal_overflow.client_width}px)`,details:p.horizontal_overflow.offenders.length>0?`Offending elements: ${p.horizontal_overflow.offenders.join(", ")}`:void 0});for(let t of p.clipped_controls)i.push({kind:"clipped_control",severity:"medium",route:d,viewport:u,selector:t.selector,summary:`Interactive control issue (${t.reason}): ${t.selector}`,details:t.detail});for(let t of p.low_contrast)i.push({kind:"low_contrast",severity:"low",route:d,viewport:u,selector:t.selector,summary:`Low WCAG AA text contrast (${t.ratio}:1 < ${t.required}:1) on "${t.text_sample}"`,details:`fg=${t.fg}, bg=${t.bg}`});await c.close()}}finally{await y.close()}}return await a.close(),a=null,{ok:!0,findings:i}}catch(r){if(a)try{await a.close()}catch{}return{ok:!1,findings:i,error:r instanceof Error?r.message:String(r)}}}async function B(){let o=await M(),e=JSON.parse(o);if(e.mode==="resolve")process.stdout.write(JSON.stringify(E(e.repo_dir,e.extra_search_dirs)));else if(e.mode==="launch_probe"){let s=await W(e.playwright_path,e.chromium_path,e.timeout_ms??5e3);process.stdout.write(JSON.stringify(s))}else if(e.mode==="audit"){let s=await q(e);process.stdout.write(JSON.stringify(s))}else process.stdout.write(JSON.stringify({ok:!1,error:"unknown ui_probe mode"}))}(import.meta.url===`file://${process.argv[1]}`||process.argv[1]?.endsWith(".mjs"))&&B().catch(o=>{process.stdout.write(JSON.stringify({ok:!1,error:o instanceof Error?o.message:String(o)})),process.exitCode=1});export{$ as DOM_AUDIT_SCRIPT};
