@@ -244,9 +244,21 @@ impl Default for UiMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingInfo {
+    pub critic_model: String,
+    pub critic_effort: String,
+    pub falsifier_model: String,
+    pub falsifier_effort: String,
+    pub auditor_model: String,
+    pub auditor_effort: String,
+    pub service_tier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub schema_version: String,
     pub target: TargetInfo,
+    pub routing: RoutingInfo,
     pub verdict: Verdict,
     pub static_gates: StaticGateReport,
     pub diff_metrics: DiffMetrics,

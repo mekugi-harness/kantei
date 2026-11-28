@@ -5,6 +5,51 @@ use std::path::PathBuf;
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_THINKING_EFFORT: &str = "xhigh";
+pub const FALLBACK_THINKING_EFFORT: &str = "medium";
+
+/// Returns the default reasoning effort for a model when --thinking-effort is omitted.
+/// Terra and newer GPT-5.2+/GPT-6 models support xhigh; older models like gpt-5 default to medium.
+pub fn default_effort_for_model(model: &str) -> &'static str {
+    let m = model.trim().to_ascii_lowercase();
+    if m == DEFAULT_MODEL
+        || m.contains("terra")
+        || m.starts_with("gpt-6")
+        || m.starts_with("gpt-5.2")
+        || m.starts_with("gpt-5.3")
+        || m.starts_with("gpt-5.4")
+    {
+        DEFAULT_THINKING_EFFORT
+    } else {
+        FALLBACK_THINKING_EFFORT
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTier {
+    Fast,
+    Default,
+    Flex,
+}
+
+impl ServiceTier {
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            ServiceTier::Fast => "fast",
+            ServiceTier::Default => "default",
+            ServiceTier::Flex => "flex",
+        }
+    }
+
+    /// Maps CLI service tier to the OpenAI Responses API service_tier field.
+    pub fn as_openai_api_str(self) -> &'static str {
+        match self {
+            ServiceTier::Fast => "priority",
+            ServiceTier::Default => "default",
+            ServiceTier::Flex => "flex",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedAuth {

@@ -1,5 +1,5 @@
 use crate::approach_gate::{FileGateSummary, GateEvaluation};
-use crate::auth::ResolvedAuth;
+use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
@@ -494,6 +494,7 @@ fn extract_json_object(raw: &str) -> &str {
 pub async fn run_approach_pipeline(
     auth: &ResolvedAuth,
     model: &str,
+    service_tier: ServiceTier,
     thinking_effort: &str,
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
@@ -511,6 +512,7 @@ pub async fn run_approach_pipeline(
     let run_res = run_approach_inner(
         auth,
         model,
+        service_tier,
         thinking_effort,
         read_ctx,
         pr_context_text,
@@ -571,6 +573,7 @@ pub async fn run_approach_pipeline(
 async fn run_approach_inner(
     auth: &ResolvedAuth,
     model: &str,
+    service_tier: ServiceTier,
     thinking_effort: &str,
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
@@ -601,6 +604,7 @@ async fn run_approach_inner(
     let stage_a_cfg = StageConfig {
         auth: auth.clone(),
         model: model.to_string(),
+        service_tier,
         thinking_effort: thinking_effort.to_string(),
         max_steps: STAGE_A_MAX_STEPS,
         timeout_ms: stage_a_rem.min(STAGE_TIMEOUT_MS),
@@ -649,6 +653,7 @@ async fn run_approach_inner(
         let cfg_b = StageConfig {
             auth: auth.clone(),
             model: model.to_string(),
+            service_tier,
             thinking_effort: thinking_effort.to_string(),
             max_steps: STAGE_B_MAX_STEPS,
             timeout_ms: rem_ms.min(STAGE_TIMEOUT_MS),

@@ -1,6 +1,6 @@
 use crate::approach;
 use crate::approach_gate::{self, ApproachMode};
-use crate::auth::ResolvedAuth;
+use crate::auth::{self, ResolvedAuth, ServiceTier};
 use crate::decision_log;
 use crate::git;
 use crate::kagami::KagamiClient;
@@ -10,8 +10,8 @@ use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::ui::{self, UiRequirement};
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
-    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, StaticGateReport,
-    TargetInfo, UiMeta, UsageSummary, Verdict,
+    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
+    StaticGateReport, TargetInfo, UiMeta, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -53,7 +53,8 @@ pub struct RunOptions {
     pub model: String,
     pub falsifier_model: Option<String>,
     pub auditor_model: Option<String>,
-    pub thinking_effort: String,
+    pub service_tier: ServiceTier,
+    pub thinking_effort: Option<String>,
     pub max_critic_steps: usize,
     pub max_falsifier_steps: usize,
     pub timeout_secs: u64,
@@ -194,7 +195,40 @@ fn extract_json_object(raw: &str) -> &str {
     s
 }
 
+pub fn build_routing_info(
+    critic_model: &str,
+    falsifier_model: &str,
+    auditor_model: &str,
+    explicit_effort: Option<&str>,
+    service_tier: ServiceTier,
+) -> RoutingInfo {
+    let critic_effort = explicit_effort
+        .map(str::to_string)
+        .unwrap_or_else(|| auth::default_effort_for_model(critic_model).to_string());
+    let falsifier_effort = explicit_effort
+        .map(str::to_string)
+        .unwrap_or_else(|| auth::default_effort_for_model(falsifier_model).to_string());
+    RoutingInfo {
+        critic_model: critic_model.to_string(),
+        critic_effort,
+        falsifier_model: falsifier_model.to_string(),
+        falsifier_effort,
+        auditor_model: auditor_model.to_string(),
+        auditor_effort: "low".to_string(),
+        service_tier: service_tier.as_cli_str().to_string(),
+    }
+}
+
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
+    let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
+    let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
+    let routing = build_routing_info(
+        &opts.model,
+        &falsifier_model,
+        &auditor_model,
+        opts.thinking_effort.as_deref(),
+        opts.service_tier,
+    );
     let run_deadline = std::time::Instant::now() + Duration::from_secs(opts.timeout_secs.max(30));
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
     let base_sha = git::rev_parse(&opts.repo, &base_ref).with_context(|| format!("resolve base ref {base_ref}"))?;
@@ -222,8 +256,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.4".to_string(),
+            schema_version: "0.5".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            routing,
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
             perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
@@ -234,8 +269,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.4".to_string(),
+            schema_version: "0.5".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            routing,
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
             perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
@@ -306,7 +342,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let critic_schema_str = serde_json::to_string(&prompts::critic_schema())?;
     let critic_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{critic_schema_str}", prompts::CRITIC_INSTRUCTIONS);
     let remaining_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(15_000) as u64;
-    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: remaining_ms };
+    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), service_tier: opts.service_tier, thinking_effort: routing.critic_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: remaining_ms };
     let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), critic_input, true, None, None, shared_cache_key.clone()).await.context("critic stage failed")?;
     add_usage(&mut total_usage, &critic_out.usage);
     let mut had_stage_error = critic_out.budget_exhausted;
@@ -333,7 +369,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Stage 2: Parallel Per-Finding Skeptical Falsifier
-    let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
     // Exclude approach_dropped entries so architectural drops do not pollute correctness falsification
     let mut correctness_dlog = dlog.clone();
@@ -348,7 +383,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             had_stage_error = true;
             break;
         }
-        let fcfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: rem_ms };
+        let fcfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model.clone(), service_tier: opts.service_tier, thinking_effort: routing.falsifier_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: rem_ms };
         let rctx = Arc::clone(&read_ctx);
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
@@ -449,13 +484,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
-    let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
     let aud_rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
     let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
     let mut bloat_candidates = Vec::new();
     if aud_rem_ms >= 5_000 {
-        let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: aud_rem_ms };
+        let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, service_tier: opts.service_tier, thinking_effort: routing.auditor_effort.clone(), max_steps: 2, timeout_ms: aud_rem_ms };
         if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, None, None, shared_cache_key).await {
         add_usage(&mut total_usage, &aud_out.usage);
         if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
@@ -469,7 +503,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let outcome = approach::run_approach_pipeline(
             &opts.auth,
             &opts.model,
-            &opts.thinking_effort,
+            opts.service_tier,
+            &routing.critic_effort,
             Arc::clone(&read_ctx),
             &pr_context_text,
             &gate_eval,
@@ -513,8 +548,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Verdict::Clean
     };
     Ok(ReviewReport {
-        schema_version: "0.4".to_string(),
+        schema_version: "0.5".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+        routing,
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
         perf_findings, bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
     })
