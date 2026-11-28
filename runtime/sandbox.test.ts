@@ -37,3 +37,23 @@ test('rejects unknown tools', async () => {
     /Unknown tool: shell/,
   );
 });
+
+test('enforces default 20 KiB output cap', async () => {
+  const ok = await executeJavaScript(
+    `text('a'.repeat(20 * 1024 - 1));`,
+    [],
+    async () => ({ ok: true }),
+    new AbortController().signal,
+  );
+  assert.equal(ok.length, 20 * 1024 - 1);
+
+  await assert.rejects(
+    executeJavaScript(
+      `text('a'.repeat(20 * 1024));`,
+      [],
+      async () => ({ ok: true }),
+      new AbortController().signal,
+    ),
+    /JavaScript output limit exceeded \(20480 bytes\); filter\/slice results in JS before calling text\(\.\.\.\)/,
+  );
+});

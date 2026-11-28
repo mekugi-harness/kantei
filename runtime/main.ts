@@ -82,7 +82,7 @@ async function run(start: StartMessage) {
   const execTool = tool({
     name: 'exec',
     description:
-      'Execute sandboxed JavaScript using the documented read-only tools.* functions. Await independent calls with Promise.all. Emit selected evidence with text(value). No filesystem, network, imports, subprocesses, or Node.js globals.',
+      'Run raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or console; unawaited promises are discarded) to compose the enabled read-only tools.* functions. Locate relevant symbols before reading bodies, read only needed line ranges, batch independent calls with await Promise.all(...) or await Promise.allSettled(...), and filter/slice/select fields in JS before calling text(value) to stay within the 20 KiB per-turn output cap.',
     parameters: z.object({ code: z.string() }),
     errorFunction: (_context, error) => sanitize(error instanceof Error ? error.message : error),
     execute: async ({ code }) => {

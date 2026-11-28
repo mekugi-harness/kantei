@@ -16,7 +16,7 @@ export async function executeJavaScript(
   names: string[],
   invoke: ToolCall,
   signal: AbortSignal,
-  limits = { memory: 64 * 1024 * 1024, milliseconds: 30_000, output: 64 * 1024 },
+  limits = { memory: 64 * 1024 * 1024, milliseconds: 30_000, output: 20 * 1024 },
 ): Promise<string> {
   signal.throwIfAborted();
   const runtime = (await engine).newRuntime();
@@ -61,7 +61,11 @@ export async function executeJavaScript(
   vm.newFunction('__emit', value => {
     const text = vm.getString(value);
     bytes += Buffer.byteLength(text) + 1;
-    if (bytes > limits.output) throw new Error('JavaScript output limit exceeded; emit a smaller result');
+    if (bytes > limits.output) {
+      throw new Error(
+        `JavaScript output limit exceeded (${limits.output} bytes); filter/slice results in JS before calling text(...)`,
+      );
+    }
     output.push(text);
   }).consume(handle => vm.setProp(vm.global, '__emit', handle));
 
