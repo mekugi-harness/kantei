@@ -1748,91 +1748,94 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     }
 
-    // Collect optional advisory, auditor, and approach stages after mandatory verification completes
-    let opt_wait = run_deadline.saturating_duration_since(std::time::Instant::now());
-    let (adv, aud, (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag)) =
-        match tokio::time::timeout(opt_wait, async {
-            let (adv_res, aud_res, app_res) = tokio::join!(adv_handle, aud_handle, approach_handle);
-            let adv = adv_res.unwrap_or_else(|e| AdvisoryOutcome {
-                doc_findings: Vec::new(),
-                perf_findings: Vec::new(),
-                test_quality_findings: Vec::new(),
-                diagnostics: vec![StageDiagnostic {
-                    stage: "advisory_critic".to_string(),
+    // Collect each optional/approach stage independently against the same absolute deadline
+    // so a slow advisory/auditor task never discards a completed Approach Challenger result.
+    let opt_deadline = tokio::time::Instant::from_std(run_deadline);
+    let (adv_res, aud_res, app_res) = tokio::join!(
+        tokio::time::timeout_at(opt_deadline, adv_handle),
+        tokio::time::timeout_at(opt_deadline, aud_handle),
+        tokio::time::timeout_at(opt_deadline, approach_handle),
+    );
+    let adv = match adv_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => AdvisoryOutcome {
+            doc_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "advisory_critic".to_string(),
+                status: "error".to_string(),
+                message: format!("task join error (fail-open): {e}"),
+            }],
+            usage: UsageSummary::default(),
+        },
+        Err(_) => AdvisoryOutcome {
+            doc_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "advisory_critic".to_string(),
+                status: "skipped".to_string(),
+                message: "advisory stage did not finish before deadline (fail-open)".to_string(),
+            }],
+            usage: UsageSummary::default(),
+        },
+    };
+    let aud = match aud_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => AuditorOutcome {
+            bloat_candidates: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "subtractive_auditor".to_string(),
+                status: "error".to_string(),
+                message: format!("task join error (fail-open): {e}"),
+            }],
+            usage: UsageSummary::default(),
+        },
+        Err(_) => AuditorOutcome {
+            bloat_candidates: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "subtractive_auditor".to_string(),
+                status: "skipped".to_string(),
+                message: "auditor stage did not finish before deadline (fail-open)".to_string(),
+            }],
+            usage: UsageSummary::default(),
+        },
+    };
+    let (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag) =
+        match app_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => (
+                Vec::new(),
+                ApproachMeta {
+                    status: "skipped_error".to_string(),
+                    error: Some(format!("task join error: {e}")),
+                    ..Default::default()
+                },
+                Vec::new(),
+                UsageSummary::default(),
+                opts.approach_mode == ApproachMode::ForceOn,
+                Some(StageDiagnostic {
+                    stage: "approach_challenger".to_string(),
                     status: "error".to_string(),
-                    message: format!("task join error (fail-open): {e}"),
-                }],
-                usage: UsageSummary::default(),
-            });
-            let aud = aud_res.unwrap_or_else(|e| AuditorOutcome {
-                bloat_candidates: Vec::new(),
-                diagnostics: vec![StageDiagnostic {
-                    stage: "subtractive_auditor".to_string(),
-                    status: "error".to_string(),
-                    message: format!("task join error (fail-open): {e}"),
-                }],
-                usage: UsageSummary::default(),
-            });
-            let app = app_res.unwrap_or_else(|e| {
-                (
-                    Vec::new(),
-                    ApproachMeta {
-                        status: "skipped_error".to_string(),
-                        error: Some(format!("task join error: {e}")),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                    UsageSummary::default(),
-                    opts.approach_mode == ApproachMode::ForceOn,
-                    Some(StageDiagnostic {
-                        stage: "approach_challenger".to_string(),
-                        status: "error".to_string(),
-                        message: format!("task join error: {e}"),
-                    }),
-                )
-            });
-            (adv, aud, app)
-        })
-        .await
-        {
-            Ok(res) => res,
+                    message: format!("task join error: {e}"),
+                }),
+            ),
             Err(_) => (
-                AdvisoryOutcome {
-                    doc_findings: Vec::new(),
-                    perf_findings: Vec::new(),
-                    test_quality_findings: Vec::new(),
-                    diagnostics: vec![StageDiagnostic {
-                        stage: "advisory_critic".to_string(),
-                        status: "skipped".to_string(),
-                        message: "optional stage did not finish before deadline (fail-open)".to_string(),
-                    }],
-                    usage: UsageSummary::default(),
+                Vec::new(),
+                ApproachMeta {
+                    status: "skipped_error".to_string(),
+                    error: Some("approach stage did not finish before deadline".to_string()),
+                    ..Default::default()
                 },
-                AuditorOutcome {
-                    bloat_candidates: Vec::new(),
-                    diagnostics: vec![StageDiagnostic {
-                        stage: "subtractive_auditor".to_string(),
-                        status: "skipped".to_string(),
-                        message: "optional stage did not finish before deadline (fail-open)".to_string(),
-                    }],
-                    usage: UsageSummary::default(),
-                },
-                (
-                    Vec::new(),
-                    ApproachMeta {
-                        status: "skipped_error".to_string(),
-                        error: Some("optional stage did not finish before deadline".to_string()),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                    UsageSummary::default(),
-                    opts.approach_mode == ApproachMode::ForceOn,
-                    Some(StageDiagnostic {
-                        stage: "approach_challenger".to_string(),
-                        status: "skipped".to_string(),
-                        message: "optional stage did not finish before deadline".to_string(),
-                    }),
-                ),
+                Vec::new(),
+                UsageSummary::default(),
+                opts.approach_mode == ApproachMode::ForceOn,
+                Some(StageDiagnostic {
+                    stage: "approach_challenger".to_string(),
+                    status: "skipped".to_string(),
+                    message: "approach stage did not finish before deadline".to_string(),
+                }),
             ),
         };
 

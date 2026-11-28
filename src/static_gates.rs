@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Debug, Clone)]
 pub struct StaticGatesOutcome {
@@ -17,16 +19,19 @@ pub struct StaticGatesOutcome {
 struct WorktreeGuard {
     repo: PathBuf,
     path: PathBuf,
+    is_git_worktree: bool,
 }
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .output();
+        if self.is_git_worktree {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.path)
+                .output();
+        }
         if self.path.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
@@ -48,7 +53,36 @@ fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<Workt
     Ok(WorktreeGuard {
         repo: repo.to_path_buf(),
         path: path.to_path_buf(),
+        is_git_worktree: true,
     })
+}
+
+/// Creates a self-contained detached git checkout for container execution so git commands
+/// work inside Docker without mounting or exposing the host repository's .git directory.
+fn create_self_contained_checkout(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
+    std::fs::create_dir_all(path).context("create container checkout dir")?;
+    let guard = WorktreeGuard {
+        repo: repo.to_path_buf(),
+        path: path.to_path_buf(),
+        is_git_worktree: false,
+    };
+    let run_git = |args: &[&str]| -> Result<()> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .with_context(|| format!("spawn git {:?}", args))?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    };
+    run_git(&["init", "-q"])?;
+    let repo_str = repo.to_string_lossy();
+    run_git(&["fetch", "-q", "--no-tags", "--depth=1", &repo_str, sha])?;
+    run_git(&["-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", "FETCH_HEAD"])?;
+    Ok(guard)
 }
 
 struct ContainerGuard(String);
@@ -155,12 +189,18 @@ pub fn run_static_gates(
             infra_error: true,
         };
     }
+    let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
+    let effective_sandbox = repro::resolve_effective_sandbox(sandbox, is_ci);
     let run_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let wt_path = wt_root.join(format!("kantei-gates-{run_id}"));
-    let guard = match create_detached_worktree(&repo_canon, &wt_path, head_sha) {
+    let guard = match if effective_sandbox == SandboxMode::Container {
+        create_self_contained_checkout(&repo_canon, &wt_path, head_sha)
+    } else {
+        create_detached_worktree(&repo_canon, &wt_path, head_sha)
+    } {
         Ok(g) => g,
         Err(e) => {
             return StaticGatesOutcome {
@@ -180,8 +220,6 @@ pub fn run_static_gates(
         }
     };
 
-    let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
-    let effective_sandbox = repro::resolve_effective_sandbox(sandbox, is_ci);
     let mut results = Vec::with_capacity(matched.len());
     let mut blocking_findings = Vec::new();
     let mut any_failed = false;
@@ -210,23 +248,32 @@ pub fn run_static_gates(
             SandboxMode::Container => {
                 let cname = format!("kantei-gate-{run_id}-{idx}");
                 let _cguard = ContainerGuard(cname.clone());
-                let res = Command::new("docker")
+                let mut dcmd = Command::new("docker");
+                dcmd.args([
+                    "run",
+                    "--name",
+                    &cname,
+                    "--network",
+                    "none",
+                    "--cap-drop",
+                    "ALL",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--pids-limit",
+                    "512",
+                    "--memory",
+                    "4g",
+                    "-e",
+                    "HOME=/tmp",
+                    "--entrypoint",
+                    "",
+                ]);
+                #[cfg(unix)]
+                if let Ok(meta) = std::fs::metadata(&guard.path) {
+                    dcmd.args(["--user", &format!("{}:{}", meta.uid(), meta.gid())]);
+                }
+                let res = dcmd
                     .args([
-                        "run",
-                        "--name",
-                        &cname,
-                        "--network",
-                        "none",
-                        "--cap-drop",
-                        "ALL",
-                        "--security-opt",
-                        "no-new-privileges",
-                        "--pids-limit",
-                        "512",
-                        "--memory",
-                        "4g",
-                        "--entrypoint",
-                        "",
                         "-v",
                         &format!("{}:/work:rw", guard.path.display()),
                         "-w",
@@ -278,7 +325,7 @@ pub fn run_static_gates(
                     }
                     ex.truncate(cut);
                 }
-                let is_infra = oom_killed || matches!(code, 124 | 126 | 127 | 137);
+                let is_infra = oom_killed || matches!(code, 124 | 125 | 126 | 127 | 137);
                 (o.status.success(), code, ex, is_infra)
             }
             Err(e) => (false, 127, format!("spawn static gate failed: {e}"), true),
@@ -550,5 +597,24 @@ mod tests {
         }];
         let matched = matching_changed_files(&check, &renamed);
         assert_eq!(matched, vec!["packages/shared/src/format.ts"]);
+    }
+
+    #[test]
+    fn test_self_contained_checkout_has_own_git_dir_and_exact_head() {
+        let (repo, head_sha) = make_temp_git_repo();
+        let checkout_dir = repo.join(".worktrees").join("self-contained-test");
+        let guard = create_self_contained_checkout(&repo, &checkout_dir, &head_sha).unwrap();
+        assert!(guard.path.join(".git").is_dir());
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&guard.path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), head_sha);
+        drop(guard);
+        assert!(!checkout_dir.exists());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

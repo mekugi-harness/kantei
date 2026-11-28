@@ -69,10 +69,10 @@ struct RunArgs {
     /// Policy for running reproduction tests to prove findings
     #[arg(long, value_enum, default_value = "auto")]
     verify_repro: ReproArg,
-    /// Isolation mode for reproduction test execution
+    /// Isolation mode for reproduction tests and static gates
     #[arg(long, value_enum, default_value = "auto")]
     sandbox: SandboxArg,
-    /// Docker image used when running repro verification in container mode
+    /// Docker image used when running repro verification and static gates in container mode
     #[arg(long, default_value = "ubuntu:24.04")]
     sandbox_image: String,
     /// Mark repository static gates as skipped in the report
