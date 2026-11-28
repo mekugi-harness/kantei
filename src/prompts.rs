@@ -16,13 +16,19 @@ Systematically inspect EVERY changed production file (especially any files liste
 3. concurrency_lifecycle: races (e.g. cleanup/close erasing state before readers consume it, concurrent eviction deleting active files), deadlocks, signal/PTY/process teardown bugs, lost state on reconnect/reload.
 4. ci_build_or_config: broken builds on fresh checkouts, broken test/release workflows, bad path filters, missing build steps.
 5. local_control_flow: ONLY severe correctness/panic/data-loss bugs (hard cap: max 3 per file).
+   - Use category "performance_cliff" in candidates ONLY for severe algorithmic/OOM/blocking cliffs (e.g. O(N^2) blowups, unbounded memory growth, blocking an async executor/event loop).
 
-HARD PROHIBITIONS (never report as candidates):
+HARD PROHIBITIONS (never report in candidates or perf_findings):
 - Speculative defensive checks on trusted internal helpers.
-- Style, naming, formatting, micro-optimizations, or future-proofing abstractions.
+- Style, naming, formatting, or future-proofing abstractions.
+- Cold-path micro-optimizations (CLI startup, one-off config parsing, infrequent setup/teardown).
+- Bloat-inducing performance hacks (unsafe code, custom arenas/pools, complex caches that add maintenance complexity).
 - Exotic synthetic parser/regex/shell corner cases that no real caller triggers.
 
 Put missing changelog/doc/comment updates into doc_and_wording_findings (non-blocking), never into candidates.
+
+HOT-PATH PERFORMANCE NOTES (perf_findings — strictly non-blocking advisory channel):
+Route moderate, concrete hot-path inefficiencies introduced by the diff into perf_findings (never into candidates): redundant allocations/clones inside loops or per-delta/per-event/per-render callbacks, unnecessary full-pass rescans on every delta/event/render, repeated regex compilation/parsing/sorting inside loops, or blocking I/O on a hot path. Every perf_finding MUST include a concrete hot_path explaining WHY the path runs repeatedly and a simple, idiomatic suggested_fix (no unsafe, no custom pools/arenas/complex caches). Return an empty array when no real hot-path inefficiency exists in the diff.
 
 Use the exec Code Mode tool to verify callers, types, and cross-file contracts via tools.read_file, tools.rg, tools.kagami_blast_radius, tools.git_diff, and tools.list_files. Batch independent calls with Promise.all and emit concise evidence with text(...)."#;
 
@@ -53,7 +59,7 @@ Do NOT flag tests, genuine bug fixes, or clean concise code. Returning an empty 
 pub fn critic_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "required": ["candidates", "doc_and_wording_findings"],
+        "required": ["candidates", "doc_and_wording_findings", "perf_findings"],
         "properties": {
             "candidates": {
                 "type": "array",
@@ -80,6 +86,21 @@ pub fn critic_schema() -> Value {
                         "file": { "type": "string" },
                         "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                         "summary": { "type": "string" }
+                    }
+                }
+            },
+            "perf_findings": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["file", "lines", "kind", "hot_path", "summary", "suggested_fix"],
+                    "properties": {
+                        "file": { "type": "string" },
+                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "kind": { "type": "string", "enum": ["redundant_allocation", "full_pass_rescan", "repeated_work_in_loop", "unnecessary_clone", "blocking_on_hot_path"] },
+                        "hot_path": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "suggested_fix": { "type": "string" }
                     }
                 }
             }

@@ -128,11 +128,9 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["cat-file", "-e", &format!("{git_ref}:{path}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+        .args(["cat-file", "-t", &format!("{git_ref}:{path}")])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "blob")
         .unwrap_or(false)
 }
 

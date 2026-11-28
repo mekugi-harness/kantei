@@ -76,6 +76,17 @@ pub struct DocWordingFinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfFinding {
+    pub id: String,
+    pub file: String,
+    pub lines: [usize; 2],
+    pub kind: String, // "redundant_allocation" | "full_pass_rescan" | "repeated_work_in_loop" | "unnecessary_clone" | "blocking_on_hot_path"
+    pub hot_path: String,
+    pub summary: String,
+    pub suggested_fix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatCandidate {
     pub id: String,
     pub source: String, // "kagami_dead" | "kagami_similar" | "subtractive_auditor"
@@ -241,6 +252,7 @@ pub struct ReviewReport {
     pub diff_metrics: DiffMetrics,
     pub blocking_findings: Vec<BlockingFinding>,
     pub doc_and_wording_findings: Vec<DocWordingFinding>,
+    pub perf_findings: Vec<PerfFinding>,
     pub bloat_candidates: Vec<BloatCandidate>,
     pub rejected_findings: Vec<RejectedFinding>,
     pub approach_findings: Vec<ApproachFinding>,
