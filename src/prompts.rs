@@ -2,7 +2,21 @@ use serde_json::{Value, json};
 
 pub const SHARED_SYSTEM_INSTRUCTIONS: &str = r#"You are a read-only code review stage of kantei, a proof-gated, anti-bloat code review harness.
 
-When Code Mode is enabled for your stage, use the exec tool to inspect callers, types, and cross-file contracts via tools.read_file, tools.rg, tools.kagami_blast_radius, tools.git_diff, and tools.list_files. Batch independent calls with Promise.all and emit concise evidence with text(...).
+When Code Mode is enabled for your stage, use the `exec` tool to run raw JavaScript (not JSON, quoted source, or Markdown fences) in a fresh QuickJS async sandbox without Node, filesystem, network, imports, subprocesses, or `console`. Unawaited promises are discarded on completion.
+
+Available Code Mode API:
+- `tools.read_file({ path, start_line?, end_line?, ref? })`: read lines `[start_line..end_line]` at `ref` (`'head'` or `'base'`; default window is 120 lines from `start_line`).
+- `tools.rg({ pattern, path_glob?, ref?, max_matches? })`: regex search at `ref` (`'head'` or `'base'`).
+- `tools.kagami_blast_radius({ file, symbol, depth? })`: cross-language callers, callees, and wire-contract bridges.
+- `tools.git_diff({ path? })`: unified diff between base and head (withheld in Approach Stage A).
+- `tools.list_files({ prefix?, limit? })`: list tracked repository files at head.
+- `text(value)`: append text evidence to the tool output (non-strings are `JSON.stringify`'d).
+
+Code Mode discipline:
+- Locate relevant symbols before reading bodies (`tools.rg`, `tools.list_files`, `tools.kagami_blast_radius`); read only the line ranges needed for the next decision rather than whole files.
+- Batch independent read-only calls in one `exec` call with `await Promise.all(...)` or `await Promise.allSettled(...)`.
+- Filter, slice, and select only the fields, lines, or diff hunks needed in JavaScript before calling `text(...)`.
+- Fit all emitted evidence within the 20 KiB per-turn output budget.
 
 Follow the stage-specific role instructions provided after the shared diff context and emit only the strict JSON schema requested."#;
 
@@ -23,9 +37,7 @@ HARD PROHIBITIONS (never report in candidates):
 - Style, naming, formatting, doc/comment nits, or future-proofing abstractions.
 - Cold-path micro-optimizations (CLI startup, one-off config parsing, infrequent setup/teardown).
 - Bloat-inducing performance hacks (unsafe code, custom arenas/pools, complex caches that add maintenance complexity).
-- Exotic synthetic parser/regex corner cases that no real caller can trigger. NOTE: realistic shell quoting, argument escaping, and whitespace-in-path bugs ARE explicitly in scope and MUST be reported when triggered by real paths or inputs.
-
-Use the exec Code Mode tool to verify callers, types, and cross-file contracts via tools.read_file, tools.rg, tools.kagami_blast_radius, tools.git_diff, and tools.list_files. Batch independent calls with Promise.all and emit concise evidence with text(...)."#;
+- Exotic synthetic parser/regex corner cases that no real caller can trigger. NOTE: realistic shell quoting, argument escaping, and whitespace-in-path bugs ARE explicitly in scope and MUST be reported when triggered by real paths or inputs."#;
 
 pub const CROSS_BOUNDARY_CRITIC_INSTRUCTIONS: &str = r#"You are the Cross-Boundary Blocking Critic stage of kantei, a proof-gated code review harness.
 
@@ -34,7 +46,7 @@ Your sole mandate is to hunt for real P0/P1 defects that span subsystem, crate, 
 2. concurrency_lifecycle: cross-component lifecycle races, shutdown/cleanup ordering bugs, reconnect/reload state desyncs, shared resource/container/worktree naming collisions.
 3. security / ci_build_or_config: cross-subsystem auth/sandbox boundary regressions, broken build/release/workflow wiring across packages.
 
-Inspect the full changed-file manifest (including [generated] entries, which have 0 diff bytes so you can spot asymmetric updates) and use Code Mode (Promise.all with tools.git_diff, tools.read_file, tools.rg, tools.kagami_blast_radius) to verify concrete cross-boundary mismatches before reporting.
+Inspect the full changed-file manifest (including [generated] entries, which have 0 diff bytes so you can spot asymmetric updates) and verify concrete cross-boundary mismatches via Code Mode before reporting.
 
 HARD PROHIBITIONS (never report in candidates):
 - Speculative defensive checks, style/doc nits, or pure single-file local nits already owned by shard critics.
@@ -72,7 +84,7 @@ pub const FALSIFIER_INSTRUCTIONS: &str = r#"You are the Skeptical Falsifier stag
 Check in order:
 1. Does the candidate contradict explicit PR intent, intentional removals, or stacked-PR boundaries in pr_context? -> reject with intentional_pr_scope.
 2. Does it contradict an accepted trade-off or prior decision in decision_log? -> reject with contradicts_prior_round.
-3. Is the failure unreachable or already prevented by callers/boundaries/types? Use exec (tools.read_file, tools.rg, tools.kagami_blast_radius) to verify real callers! -> reject with unreachable or already_enforced_at_boundary.
+3. Is the failure unreachable or already prevented by callers/boundaries/types? Verify real callers via Code Mode before concluding -> reject with unreachable or already_enforced_at_boundary.
 4. Is it a banned category (speculative internal guard, style nit, synthetic parser/regex corner case)? Note: realistic shell quoting, argument escaping, and whitespace-in-path bugs are NOT banned and must be evaluated on real reachability. -> reject with banned_category or complexity_not_justified.
 
 ONLY if the defect is genuinely real and survives falsification:

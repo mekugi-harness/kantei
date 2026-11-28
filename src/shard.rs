@@ -97,6 +97,9 @@ pub fn is_schema_or_protocol_path(path: &str) -> bool {
     let norm = normalize_repo_path(path);
     let lower = norm.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(base, "cargo.toml" | "go.mod" | "package.json") {
+        return false;
+    }
     matches!(
         base,
         "types.rs"
@@ -106,9 +109,6 @@ pub fn is_schema_or_protocol_path(path: &str) -> bool {
             | "schema.ts"
             | "types.go"
             | "protocol.go"
-            | "cargo.toml"
-            | "go.mod"
-            | "package.json"
     ) || lower.contains("/schema/")
         || lower.starts_with("schema/")
         || lower.contains("/proto/")
@@ -772,5 +772,51 @@ mod tests {
         ];
         let deduped = deduplicate_candidates(cands);
         assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn test_is_schema_or_protocol_path_excludes_package_manifests() {
+        for manifest in [
+            "Cargo.toml",
+            "crates/core/Cargo.toml",
+            "crates/protocol/Cargo.toml",
+            "go.mod",
+            "server/go.mod",
+            "package.json",
+            "web/package.json",
+            "packages/protocol/package.json",
+        ] {
+            assert!(
+                !is_schema_or_protocol_path(manifest),
+                "expected package manifest {manifest} not to trigger schema/protocol path"
+            );
+        }
+
+        for schema_path in [
+            "proto/api.proto",
+            "crates/core/proto/service.proto",
+            "api/schema.graphql",
+            "migrations/001_init.sql",
+            "src/schema/v1.rs",
+            "crates/wire/src/protocol/mod.rs",
+            "src/rpc/handler.rs",
+            "src/ipc/bridge.rs",
+            "crates/core/src/types.rs",
+            "crates/core/src/schema.rs",
+            "crates/core/src/protocol.rs",
+            "web/src/types.ts",
+            "web/src/schema.ts",
+            "pkg/types.go",
+            "pkg/protocol.go",
+        ] {
+            assert!(
+                is_schema_or_protocol_path(schema_path),
+                "expected schema/protocol path {schema_path} to return true"
+            );
+        }
+
+        let files = vec![cf("Cargo.toml", false), cf("src/lib.rs", false)];
+        let plan = build_shards_with_probe(&files, &HashMap::new(), &[], None, |_| false);
+        assert!(!plan.has_schema_or_protocol_changes);
     }
 }

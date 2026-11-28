@@ -226,8 +226,8 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
     match name {
         "read_file" => {
             let path = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
-            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1) as usize;
-            let end = args.get("end_line").and_then(Value::as_u64).unwrap_or((start + 200) as u64) as usize;
+            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start.saturating_add(119) as u64) as usize;
             git::read_file_at_ref(&ctx.repo, git_ref, path, start, end).map(Value::String).map_err(|e| e.to_string())
         }
         "rg" => {
