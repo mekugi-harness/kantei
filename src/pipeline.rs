@@ -337,6 +337,7 @@ fn build_auxiliary_prompt_plans(
     head_sha: &str,
     base_sha: &str,
     shard_prefixes: &[String],
+    has_truncated_prod_files: bool,
     file_manifest: &str,
     advisory_diff_preview: &str,
     test_diff_preview: &str,
@@ -350,67 +351,66 @@ fn build_auxiliary_prompt_plans(
     auditor_model: &str,
     auditor_effort: &str,
 ) -> (StagePromptPlan, StagePromptPlan) {
-    if shard_prefixes.len() == 1 {
+    let share_advisory = shard_prefixes.len() == 1;
+    // Auditor has no read tools, so only share Shard 0's prefix when it was not truncated
+    // and when the auditor runs on the same model as the critic (otherwise KV cache cannot hit).
+    let share_auditor = shard_prefixes.len() == 1 && auditor_model == critic_model && !has_truncated_prod_files;
+    let shared_key = format!("kantei-{head_sha}-s0");
+
+    let advisory_plan = if share_advisory {
         let shared_prefix = &shard_prefixes[0];
-        let shared_key = format!("kantei-{head_sha}-s0");
-        // Match Shard 0's reasoning effort when sharing its prompt cache key: OpenAI/Codex
-        // bakes reasoning.effort into the system preamble, so mismatched effort busts KV cache.
-        let shared_auditor_effort = if auditor_model == critic_model {
-            critic_effort.to_string()
-        } else {
-            auditor_effort.to_string()
-        };
         let test_section = if test_diff_preview.is_empty() {
             String::new()
         } else {
             format!("\n\nTest-File Unified Diff (for test_quality_findings):\n{test_diff_preview}")
         };
-        let advisory_input = format!(
+        StagePromptPlan {
+            cache_key: shared_key.clone(),
+            user_input: format!(
             "{shared_prefix}\n\n=== STAGE ROLE ===\n{}{test_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
             prompts::ADVISORY_CRITIC_INSTRUCTIONS
-        );
-        let auditor_input = format!(
+            ),
+            // Match Shard 0's reasoning effort when sharing its prompt cache key: OpenAI/Codex
+            // bakes reasoning.effort into the system preamble, so mismatched effort busts KV cache.
+            thinking_effort: critic_effort.to_string(),
+            defer_after_stage1a: true,
+        }
+    } else {
+        StagePromptPlan {
+            cache_key: format!("kantei-{head_sha}-advisory"),
+            user_input: format!(
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
+                prompts::ADVISORY_CRITIC_INSTRUCTIONS
+            ),
+            thinking_effort: "medium".to_string(),
+            defer_after_stage1a: false,
+        }
+    };
+
+    let auditor_plan = if share_auditor {
+        let shared_prefix = &shard_prefixes[0];
+        StagePromptPlan {
+            cache_key: shared_key,
+            user_input: format!(
             "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
             prompts::AUDITOR_INSTRUCTIONS
-        );
-        (
-            StagePromptPlan {
-                cache_key: shared_key.clone(),
-                user_input: advisory_input,
-                thinking_effort: critic_effort.to_string(),
-                defer_after_stage1a: true,
-            },
-            StagePromptPlan {
-                cache_key: shared_key,
-                user_input: auditor_input,
-                thinking_effort: shared_auditor_effort,
-                defer_after_stage1a: true,
-            },
-        )
+            ),
+            thinking_effort: critic_effort.to_string(),
+            defer_after_stage1a: true,
+        }
     } else {
-        let advisory_input = format!(
-            "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
-            prompts::ADVISORY_CRITIC_INSTRUCTIONS
-        );
-        let auditor_input = format!(
-            "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
-            prompts::AUDITOR_INSTRUCTIONS
-        );
-        (
-            StagePromptPlan {
-                cache_key: format!("kantei-{head_sha}-advisory"),
-                user_input: advisory_input,
-                thinking_effort: "medium".to_string(),
-                defer_after_stage1a: false,
-            },
-            StagePromptPlan {
-                cache_key: format!("kantei-{head_sha}-auditor"),
-                user_input: auditor_input,
-                thinking_effort: auditor_effort.to_string(),
-                defer_after_stage1a: false,
-            },
-        )
-    }
+        StagePromptPlan {
+            cache_key: format!("kantei-{head_sha}-auditor"),
+            user_input: format!(
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                prompts::AUDITOR_INSTRUCTIONS
+            ),
+            thinking_effort: auditor_effort.to_string(),
+            defer_after_stage1a: false,
+        }
+    };
+
+    (advisory_plan, auditor_plan)
 }
 
 fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
@@ -525,7 +525,6 @@ struct Stage1aOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
-    shard_turn_states: HashMap<usize, String>,
 }
 
 struct Stage1bOutcome {
@@ -533,7 +532,6 @@ struct Stage1bOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
-    turn_state: Option<String>,
 }
 
 struct AdvisoryOutcome {
@@ -855,6 +853,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &head_sha,
         &base_sha,
         &shard_prefixes,
+        !shard_plan.truncated_prod_files.is_empty(),
         &file_manifest,
         &advisory_diff_preview,
         &test_diff_preview,
@@ -868,7 +867,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &auditor_model,
         &routing.auditor_effort,
     );
-    let defer_aux_after_stage1a = advisory_plan.defer_after_stage1a && auditor_plan.defer_after_stage1a;
+    let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
+    let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
     routing.auditor_effort = auditor_plan.thinking_effort.clone();
 
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
@@ -918,7 +918,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         thinking_effort: effort,
                         max_steps,
                         timeout_ms: rem_ms,
-                        turn_state: None,
                     };
                     let input = format!(
                         "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{sschema}",
@@ -945,7 +944,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
-                shard_turn_states: HashMap::new(),
             };
             while let Some(joined) = set.join_next().await {
                 match joined {
@@ -967,9 +965,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }
                     Ok((shard_id, Ok(stage_out))) => {
                         add_usage(&mut out.usage, &stage_out.usage);
-                        if let Some(ts) = stage_out.turn_state {
-                            out.shard_turn_states.insert(shard_id, ts);
-                        }
                         match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                             Ok(parsed) => {
                                 if stage_out.budget_exhausted {
@@ -1045,7 +1040,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
-                turn_state: None,
             };
             if !xbound_needed {
                 return out;
@@ -1085,7 +1079,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps,
                 timeout_ms: rem_ms,
-                turn_state: None,
             };
             let input = format!(
                 "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
@@ -1105,7 +1098,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             {
                 Ok(stage_out) => {
                     add_usage(&mut out.usage, &stage_out.usage);
-                    out.turn_state = stage_out.turn_state;
                     match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
                             if stage_out.budget_exhausted {
@@ -1170,7 +1162,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let make_advisory_fut = {
+    let advisory_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
@@ -1182,7 +1174,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let ckey = advisory_plan.cache_key;
         let input = advisory_plan.user_input;
         let effort = advisory_plan.thinking_effort;
-        move |turn_state: Option<String>| async move {
+        async move {
             let mut out = AdvisoryOutcome {
                 doc_findings: Vec::new(),
                 perf_findings: Vec::new(),
@@ -1223,7 +1215,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps: 6,
                 timeout_ms: rem_ms,
-                turn_state,
             };
             match runner::run_stage(
                 &cfg,
@@ -1290,7 +1281,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let make_auditor_fut = {
+    let auditor_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
@@ -1299,7 +1290,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let effort = auditor_plan.thinking_effort;
         let ckey = auditor_plan.cache_key;
         let input = auditor_plan.user_input;
-        move |turn_state: Option<String>| async move {
+        async move {
             let mut out = AuditorOutcome {
                 bloat_candidates: Vec::new(),
                 diagnostics: Vec::new(),
@@ -1338,7 +1329,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps: 2,
                 timeout_ms: rem_ms,
-                turn_state,
             };
             match runner::run_stage(
                 &cfg,
@@ -1476,15 +1466,27 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let approach_handle = tokio::spawn(approach_fut);
 
-    // On 1-shard PRs, run Stage 1a (Shard 0) first to warm `kantei-{head}-s0`, then launch
-    // Advisory Critic and Subtractive Auditor concurrently alongside Stage 2->3 so they share
-    // Shard 0's prompt cache. On multi-shard (or 0-shard) PRs, launch all stages at t=0.
-    let (adv_handle, aud_handle, s1a, s1b) = if defer_aux_after_stage1a {
+    // Spawn any auxiliary stage that is not sharing Shard 0's cache immediately at t=0;
+    // defer cache-sharing auxiliary stages until Stage 1a (Shard 0) completes so they hit
+    // the warm `kantei-{head}-s0` prompt cache concurrently alongside Stage 2->3.
+    let mut adv_fut_opt = Some(advisory_fut);
+    let mut aud_fut_opt = Some(auditor_fut);
+    let early_adv_handle = if !defer_adv_after_stage1a {
+        adv_fut_opt.take().map(tokio::spawn)
+    } else {
+        None
+    };
+    let early_aud_handle = if !defer_aud_after_stage1a {
+        aud_fut_opt.take().map(tokio::spawn)
+    } else {
+        None
+    };
+
+    let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a || defer_aud_after_stage1a {
         let s1b_handle = tokio::spawn(stage1b_fut);
         let s1a = stage1a_fut.await;
-        let s0_turn_state = s1a.shard_turn_states.get(&0).cloned();
-        let adv_handle = tokio::spawn(make_advisory_fut(s0_turn_state.clone()));
-        let aud_handle = tokio::spawn(make_auditor_fut(s0_turn_state));
+        let adv_handle = early_adv_handle.unwrap_or_else(|| tokio::spawn(adv_fut_opt.take().unwrap()));
+        let aud_handle = early_aud_handle.unwrap_or_else(|| tokio::spawn(aud_fut_opt.take().unwrap()));
         let s1b = match s1b_handle.await {
             Ok(v) => v,
             Err(e) => Stage1bOutcome {
@@ -1496,13 +1498,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     format!("xbound task join error: {e}"),
                 )],
                 usage: UsageSummary::default(),
-                turn_state: None,
             },
         };
         (adv_handle, aud_handle, s1a, s1b)
     } else {
-        let adv_handle = tokio::spawn(make_advisory_fut(None));
-        let aud_handle = tokio::spawn(make_auditor_fut(None));
+        let adv_handle = early_adv_handle.unwrap();
+        let aud_handle = early_aud_handle.unwrap();
         let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
         (adv_handle, aud_handle, s1a, s1b)
     };
@@ -1552,8 +1553,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let repro_sem = Arc::new(Semaphore::new(REPRO_CONCURRENCY));
     let shard_prefixes_arc = Arc::new(shard_prefixes);
     let xbound_prefix_arc = Arc::new(xbound_prefix);
-    let shard_turn_states_arc = Arc::new(s1a.shard_turn_states);
-    let xbound_turn_state_arc = Arc::new(s1b.turn_state);
 
     let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
     for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
@@ -1571,8 +1570,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let fschema = falsifier_schema_str.clone();
         let prefixes = Arc::clone(&shard_prefixes_arc);
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
-        let s_turn_states = Arc::clone(&shard_turn_states_arc);
-        let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
         let repo_c = opts.repo.clone();
@@ -1585,17 +1582,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         stage23_set.spawn(async move {
             let mut task_usage = UsageSummary::default();
 
-            let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
+            let (diff_prefix, cache_key) = match cand.origin_shard_id {
                 Some(sid) if sid < prefixes.len() => (
                     prefixes[sid].as_str(),
                     format!("kantei-{head_sha_c}-s{sid}"),
-                    s_turn_states.get(&sid).cloned(),
                 ),
-                _ => (
-                    xb_prefix.as_str(),
-                    format!("kantei-{head_sha_c}-xbound"),
-                    xb_turn_state.as_ref().clone(),
-                ),
+                _ => (xb_prefix.as_str(), format!("kantei-{head_sha_c}-xbound")),
             };
 
             let falsifier_res = {
@@ -1666,7 +1658,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: f_effort,
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
-                    turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
                     "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
@@ -2398,6 +2389,7 @@ mod tests {
             "deadbeef",
             "cafebabe",
             &[shard0_prefix.to_string()],
+            false,
             "- src/lib.rs (M, +10 -2)",
             "COMBINED_ADVISORY_DIFF",
             test_diff,
@@ -2436,6 +2428,7 @@ mod tests {
             "deadbeef",
             "cafebabe",
             &["shard0".to_string(), "shard1".to_string()],
+            false,
             "- src/a.rs (M, +5 -1)\n- src/b.rs (M, +5 -1)",
             "COMBINED_ADVISORY_DIFF",
             "TEST_DIFF",
@@ -2458,6 +2451,62 @@ mod tests {
         assert!(!aud.defer_after_stage1a);
         assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
         assert!(aud.user_input.contains("COMBINED_AUDITOR_DIFF"));
+    }
+
+    #[test]
+    fn test_auxiliary_prompt_plans_1_shard_auditor_override_and_truncation_fallback() {
+        let shard0_prefix = "Target diff: aaa..bbb\n\nShard Unified Diff:\n+fn foo() {}";
+        // Different --auditor-model: advisory still shares -s0, auditor runs independently at t=0
+        let (adv, aud) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &[shard0_prefix.to_string()],
+            false,
+            "- src/lib.rs (M, +10 -2)",
+            "COMBINED_ADVISORY_DIFF",
+            "",
+            "FULL_AUDITOR_PREVIEW",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-5.4",
+            "low",
+        );
+        assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
+        assert!(adv.defer_after_stage1a);
+        assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
+        assert_eq!(aud.thinking_effort, "low");
+        assert!(!aud.defer_after_stage1a);
+        assert!(aud.user_input.contains("FULL_AUDITOR_PREVIEW"));
+
+        // Truncated 1-shard prod diff: auditor keeps standalone 80 KiB preview so hunks are not lost
+        let (adv_trunc, aud_trunc) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &[shard0_prefix.to_string()],
+            true,
+            "- src/lib.rs (M, +10 -2)",
+            "COMBINED_ADVISORY_DIFF",
+            "",
+            "FULL_AUDITOR_PREVIEW",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-6.1-terra",
+            "low",
+        );
+        assert_eq!(adv_trunc.cache_key, "kantei-deadbeef-s0");
+        assert!(adv_trunc.defer_after_stage1a);
+        assert_eq!(aud_trunc.cache_key, "kantei-deadbeef-auditor");
+        assert_eq!(aud_trunc.thinking_effort, "low");
+        assert!(!aud_trunc.defer_after_stage1a);
+        assert!(aud_trunc.user_input.contains("FULL_AUDITOR_PREVIEW"));
     }
 
     #[test]
