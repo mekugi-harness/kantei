@@ -40,16 +40,16 @@ test('rejects unknown tools', async () => {
 
 test('enforces default 20 KiB output cap', async () => {
   const ok = await executeJavaScript(
-    `text('a'.repeat(20 * 1024 - 1));`,
+    `text('a'.repeat(20 * 1024));`,
     [],
     async () => ({ ok: true }),
     new AbortController().signal,
   );
-  assert.equal(ok.length, 20 * 1024 - 1);
+  assert.equal(ok.length, 20 * 1024);
 
   await assert.rejects(
     executeJavaScript(
-      `text('a'.repeat(20 * 1024));`,
+      `text('a'.repeat(20 * 1024 + 1));`,
       [],
       async () => ({ ok: true }),
       new AbortController().signal,

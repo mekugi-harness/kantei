@@ -97,6 +97,9 @@ pub fn is_schema_or_protocol_path(path: &str) -> bool {
     let norm = normalize_repo_path(path);
     let lower = norm.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(base, "cargo.toml" | "go.mod" | "package.json") {
+        return false;
+    }
     matches!(
         base,
         "types.rs"
@@ -776,10 +779,12 @@ mod tests {
         for manifest in [
             "Cargo.toml",
             "crates/core/Cargo.toml",
+            "crates/protocol/Cargo.toml",
             "go.mod",
             "server/go.mod",
             "package.json",
             "web/package.json",
+            "packages/protocol/package.json",
         ] {
             assert!(
                 !is_schema_or_protocol_path(manifest),

@@ -60,7 +60,8 @@ export async function executeJavaScript(
 
   vm.newFunction('__emit', value => {
     const text = vm.getString(value);
-    bytes += Buffer.byteLength(text) + 1;
+    const separator = output.length > 0 ? 1 : 0;
+    bytes += Buffer.byteLength(text) + separator;
     if (bytes > limits.output) {
       throw new Error(
         `JavaScript output limit exceeded (${limits.output} bytes); filter/slice results in JS before calling text(...)`,
