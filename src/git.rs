@@ -7,6 +7,7 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct ChangedFile {
     pub path: String,
+    pub old_path: Option<String>,
     pub status: String,
     pub is_test: bool,
     pub added: usize,
@@ -189,7 +190,18 @@ pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashM
     let range = format!("{base_sha}..{head_sha}");
     let raw = git_stdout(
         repo,
-        &["-c", "core.quotepath=false", "diff", "--unified=3", &range],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            &range,
+        ],
     )?;
     Ok(parse_diff_by_file(&raw))
 }
@@ -312,12 +324,18 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
     let numstat_out = git_stdout(repo, &["diff", "--numstat", "-z", &range])?;
 
     let mut statuses = std::collections::HashMap::new();
+    let mut rename_old_paths = std::collections::HashMap::new();
     let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
     while let Some(code) = st_tokens.next() {
         let is_rename_or_copy = code.starts_with('R') || code.starts_with('C');
         if is_rename_or_copy {
-            let _old = st_tokens.next();
+            let old = st_tokens.next();
             if let Some(new_path) = st_tokens.next() {
+                if code.starts_with('R')
+                    && let Some(old_p) = old
+                {
+                    rename_old_paths.insert(new_path.to_string(), old_p.to_string());
+                }
                 statuses.insert(new_path.to_string(), code.to_string());
             }
         } else if let Some(path) = st_tokens.next() {
@@ -347,9 +365,11 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
             parts[2].to_string()
         };
         let status = statuses.get(&path).cloned().unwrap_or_else(|| "M".to_string());
+        let old_path = rename_old_paths.remove(&path);
         files.push(ChangedFile {
             is_test: is_test_path(&path),
             path,
+            old_path,
             status,
             added,
             deleted,

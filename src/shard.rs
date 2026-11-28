@@ -24,6 +24,7 @@ pub struct ShardPlan {
     pub test_files: Vec<String>,
     pub prod_files_included: usize,
     pub truncated_prod_files: Vec<String>,
+    pub overflow_prod_files: Vec<String>,
     pub has_schema_or_protocol_changes: bool,
 }
 
@@ -226,7 +227,7 @@ fn two_level_prefix(path: &str) -> String {
 }
 
 fn truncate_diff_utf8(raw: &str, max_bytes: usize) -> String {
-    let marker = "\n... [diff truncated; use tools.git_diff({ path }) for full file diff] ...\n";
+    let marker = "\n... [diff truncated; use tools.read_file({ path, start_line, end_line }) to inspect omitted ranges] ...\n";
     let cap = max_bytes.saturating_sub(marker.len());
     let mut cut = cap.min(raw.len());
     while cut > 0 && !raw.is_char_boundary(cut) {
@@ -280,6 +281,7 @@ where
 
     let mut groups: BTreeMap<String, Vec<ProdItem>> = BTreeMap::new();
     let mut truncated_prod_files = Vec::new();
+    let mut overflow_prod_files = Vec::new();
 
     for f in prod_files {
         let root = find_subsystem_root(&f.path, &mut marker_exists);
@@ -435,8 +437,13 @@ where
                 .min_by_key(|b| b.bytes)
             {
                 bin.push(it);
-            } else if !truncated_prod_files.contains(&it.path) {
-                truncated_prod_files.push(it.path);
+            } else {
+                if !overflow_prod_files.contains(&it.path) {
+                    overflow_prod_files.push(it.path.clone());
+                }
+                if !truncated_prod_files.contains(&it.path) {
+                    truncated_prod_files.push(it.path);
+                }
             }
         }
     }
@@ -449,6 +456,8 @@ where
     });
     truncated_prod_files.sort();
     truncated_prod_files.dedup();
+    overflow_prod_files.sort();
+    overflow_prod_files.dedup();
 
     let mut prod_files_included = 0;
     let shards: Vec<DiffShard> = working
@@ -486,6 +495,7 @@ where
         test_files,
         prod_files_included,
         truncated_prod_files,
+        overflow_prod_files,
         has_schema_or_protocol_changes,
     }
 }
@@ -573,10 +583,14 @@ pub fn deduplicate_candidates(mut candidates: Vec<ShardCandidate>) -> Vec<ShardC
     for mut cand in candidates {
         cand.file = normalize_repo_path(&cand.file);
         let dup_idx = merged.iter().position(|existing| {
-            existing.file == cand.file
-                && lines_overlap_or_near(existing.lines, cand.lines, 5)
-                && (existing.channel == cand.channel
-                    || summary_token_jaccard(&existing.summary, &cand.summary) >= 0.45)
+            if existing.file != cand.file || !lines_overlap_or_near(existing.lines, cand.lines, 5) {
+                return false;
+            }
+            let jaccard_match = summary_token_jaccard(&existing.summary, &cand.summary) >= 0.45;
+            // Same-critic nearby defects are distinct unless their summaries describe the same failure.
+            // Cross-shard / cross-boundary duplicates also merge on same channel.
+            jaccard_match
+                || (existing.sort_shard_id != cand.sort_shard_id && existing.channel == cand.channel)
         });
         if let Some(idx) = dup_idx {
             let existing = &mut merged[idx];
@@ -618,6 +632,7 @@ mod tests {
     fn cf(path: &str, is_test: bool) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
+            old_path: None,
             status: "M".to_string(),
             is_test,
             added: 10,
@@ -674,6 +689,7 @@ mod tests {
         assert_eq!(plan.shards.len(), MAX_SHARDS);
         assert_eq!(plan.prod_files_included, MAX_SHARDS);
         assert_eq!(plan.truncated_prod_files.len(), 2);
+        assert_eq!(plan.overflow_prod_files.len(), 2);
     }
 
     #[test]
@@ -724,5 +740,37 @@ mod tests {
         assert_eq!(winner.origin_shard_id, Some(1));
         assert!(winner.initial_evidence.contains("evidence from shard 1"));
         assert!(winner.initial_evidence.contains("evidence from shard 0"));
+    }
+
+    #[test]
+    fn test_deduplicate_candidates_keeps_distinct_nearby_same_shard_defects() {
+        let cands = vec![
+            ShardCandidate {
+                origin_shard_id: Some(0),
+                sort_shard_id: 0,
+                idx: 0,
+                channel: "concurrency_lifecycle".to_string(),
+                category: "concurrency".to_string(),
+                severity: "P1".to_string(),
+                file: "src/worker.rs".to_string(),
+                lines: [40, 44],
+                summary: "Lock acquisition order deadlock between queue and registry".to_string(),
+                initial_evidence: "deadlock trace".to_string(),
+            },
+            ShardCandidate {
+                origin_shard_id: Some(0),
+                sort_shard_id: 0,
+                idx: 1,
+                channel: "concurrency_lifecycle".to_string(),
+                category: "concurrency".to_string(),
+                severity: "P1".to_string(),
+                file: "src/worker.rs".to_string(),
+                lines: [46, 48],
+                summary: "Use-after-close on shutdown channel drops pending receipts".to_string(),
+                initial_evidence: "shutdown race trace".to_string(),
+            },
+        ];
+        let deduped = deduplicate_candidates(cands);
+        assert_eq!(deduped.len(), 2);
     }
 }

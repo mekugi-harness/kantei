@@ -80,7 +80,7 @@ pub fn default_viewports() -> Vec<Viewport> {
 
 #[allow(dead_code)]
 pub fn parse_kantei_toml(raw: &str) -> Result<Option<UiConfig>> {
-    Ok(crate::config::parse_kantei_config(raw)?.ui)
+    crate::config::parse_kantei_config(raw)?.validate_ui()
 }
 
 pub(crate) fn validate_raw_ui_config(ui: RawUiConfig) -> Result<UiConfig> {
@@ -165,7 +165,7 @@ fn parse_viewport_shorthand(s: &str) -> Result<(u32, u32)> {
 
 #[allow(dead_code)]
 pub fn load_ui_config(repo: &Path, head_sha: &str) -> Result<Option<UiConfig>> {
-    Ok(crate::config::load_kantei_config(repo, head_sha)?.ui)
+    crate::config::load_kantei_config(repo, head_sha)?.validate_ui()
 }
 
 pub fn is_ui_file(path: &str) -> bool {
@@ -970,6 +970,7 @@ mod tests {
     fn mk_file(path: &str, is_test: bool) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
+            old_path: None,
             status: "M".to_string(),
             is_test,
             added: 10,

@@ -24,16 +24,29 @@ pub struct StaticGatesConfig {
     pub checks: Vec<StaticGateCheckConfig>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
-    pub ui: Option<UiConfig>,
+    raw_ui: Option<toml::Value>,
     pub diff: DiffConfig,
     pub static_gates: StaticGatesConfig,
 }
 
+impl KanteiConfig {
+    pub fn validate_ui(&self) -> Result<Option<UiConfig>> {
+        let Some(raw) = &self.raw_ui else {
+            return Ok(None);
+        };
+        let parsed: ui::RawUiConfig = raw
+            .clone()
+            .try_into()
+            .context("parse [ui] section in .kantei.toml")?;
+        Ok(Some(ui::validate_raw_ui_config(parsed)?))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawKanteiToml {
-    ui: Option<ui::RawUiConfig>,
+    ui: Option<toml::Value>,
     #[serde(default)]
     diff: Option<RawDiffConfig>,
     #[serde(default)]
@@ -76,10 +89,6 @@ fn default_static_gate_blocking() -> bool {
 
 pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     let parsed: RawKanteiToml = toml::from_str(raw).context("parse .kantei.toml")?;
-    let ui_cfg = match parsed.ui {
-        Some(raw_ui) => Some(ui::validate_raw_ui_config(raw_ui)?),
-        None => None,
-    };
 
     let diff = match parsed.diff {
         Some(raw_diff) => {
@@ -130,7 +139,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
     };
 
     Ok(KanteiConfig {
-        ui: ui_cfg,
+        raw_ui: parsed.ui,
         diff,
         static_gates,
     })
@@ -186,7 +195,7 @@ command = "echo ok"
 blocking = false
 "#;
         let cfg = parse_kantei_config(raw).unwrap();
-        let ui = cfg.ui.unwrap();
+        let ui = cfg.validate_ui().unwrap().unwrap();
         assert_eq!(ui.command, "npm run dev");
         assert_eq!(ui.routes, vec!["/", "/settings"]);
         assert_eq!(cfg.diff.exclude_globs, vec!["docs/generated/**", "*.snap.json"]);
@@ -210,5 +219,23 @@ blocking = false
             parse_kantei_config("[[static_gates.checks]]\nname = \"lint\"\ncommand = \"   \"\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_invalid_ui_section_deferred_until_validate_ui() {
+        let raw = r#"
+[ui]
+command = "npm run dev"
+ready_url = "http://127.0.0.1:5173"
+viewports = ["mobile"]
+
+[diff]
+exclude_globs = ["*.snap"]
+"#;
+        // Loading config succeeds when UI validation is skipped
+        let cfg = parse_kantei_config(raw).unwrap();
+        assert_eq!(cfg.diff.exclude_globs, vec!["*.snap"]);
+        // Validating UI rejects the invalid viewport shorthand
+        assert!(cfg.validate_ui().is_err());
     }
 }

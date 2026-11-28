@@ -1,5 +1,6 @@
 use crate::config::{StaticGateCheckConfig, StaticGatesConfig};
 use crate::git::{self, ChangedFile};
+use crate::repro::{self, SandboxMode};
 use crate::types::{BlockingFinding, FindingProof, StaticCheckResult, StaticGateReport};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,15 @@ fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<Workt
     })
 }
 
+struct ContainerGuard(String);
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "--force", &self.0])
+            .output();
+    }
+}
+
 pub fn matching_changed_files<'a>(
     check: &StaticGateCheckConfig,
     changed_files: &'a [ChangedFile],
@@ -59,17 +69,27 @@ pub fn matching_changed_files<'a>(
     }
     changed_files
         .iter()
-        .filter(|f| check.paths.iter().any(|pat| git::glob_match(pat, &f.path)))
+        .filter(|f| {
+            check.paths.iter().any(|pat| {
+                git::glob_match(pat, &f.path)
+                    || f.old_path
+                        .as_deref()
+                        .is_some_and(|old| git::glob_match(pat, old))
+            })
+        })
         .map(|f| f.path.as_str())
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_static_gates(
     repo: &Path,
     head_sha: &str,
     changed_files: &[ChangedFile],
     config: &StaticGatesConfig,
     skip: bool,
+    sandbox: SandboxMode,
+    sandbox_image: &str,
     deadline: Instant,
 ) -> StaticGatesOutcome {
     if skip {
@@ -160,12 +180,14 @@ pub fn run_static_gates(
         }
     };
 
+    let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
+    let effective_sandbox = repro::resolve_effective_sandbox(sandbox, is_ci);
     let mut results = Vec::with_capacity(matched.len());
     let mut blocking_findings = Vec::new();
     let mut any_failed = false;
     let mut infra_error = false;
 
-    for (check, matched_files) in matched {
+    for (idx, (check, matched_files)) in matched.into_iter().enumerate() {
         let rem_secs = deadline
             .saturating_duration_since(Instant::now())
             .as_secs();
@@ -183,12 +205,56 @@ pub fn run_static_gates(
         }
         let timeout = Duration::from_secs(check.timeout_secs.min(rem_secs).max(1));
         let secs_str = timeout.as_secs().to_string();
-        let out = Command::new("timeout")
-            .args(["--kill-after=5", &secs_str, "sh", "-c", &check.command])
-            .current_dir(&guard.path)
-            .output();
+        let mut oom_killed = false;
+        let out = match effective_sandbox {
+            SandboxMode::Container => {
+                let cname = format!("kantei-gate-{run_id}-{idx}");
+                let _cguard = ContainerGuard(cname.clone());
+                let res = Command::new("docker")
+                    .args([
+                        "run",
+                        "--name",
+                        &cname,
+                        "--network",
+                        "none",
+                        "--cap-drop",
+                        "ALL",
+                        "--security-opt",
+                        "no-new-privileges",
+                        "--pids-limit",
+                        "512",
+                        "--memory",
+                        "4g",
+                        "--entrypoint",
+                        "",
+                        "-v",
+                        &format!("{}:/work:rw", guard.path.display()),
+                        "-w",
+                        "/work",
+                        sandbox_image,
+                        "timeout",
+                        "--kill-after=5",
+                        &secs_str,
+                        "sh",
+                        "-c",
+                        &check.command,
+                    ])
+                    .output();
+                if let Ok(insp) = Command::new("docker")
+                    .args(["inspect", "--format", "{{.State.OOMKilled}}", &cname])
+                    .output()
+                {
+                    oom_killed = String::from_utf8_lossy(&insp.stdout).trim() == "true";
+                }
+                res
+            }
+            SandboxMode::Auto | SandboxMode::Worktree => Command::new("timeout")
+                .args(["--kill-after=5", &secs_str, "sh", "-c", &check.command])
+                .current_dir(&guard.path)
+                .output(),
+        };
 
-        let (passed, exit_code, excerpt) = match out {
+        let (passed, exit_code, excerpt, check_infra_err) = match out {
             Ok(o) => {
                 let code = o.status.code().unwrap_or(1);
                 let combined = format!(
@@ -212,17 +278,17 @@ pub fn run_static_gates(
                     }
                     ex.truncate(cut);
                 }
-                (o.status.success(), code, ex)
+                let is_infra = oom_killed || matches!(code, 124 | 126 | 127 | 137);
+                (o.status.success(), code, ex, is_infra)
             }
-            Err(e) => {
-                infra_error = true;
-                (false, 127, format!("spawn static gate failed: {e}"))
-            }
+            Err(e) => (false, 127, format!("spawn static gate failed: {e}"), true),
         };
 
         if !passed {
             any_failed = true;
-            if check.blocking {
+            if check_infra_err {
+                infra_error = true;
+            } else if check.blocking {
                 let target_file = matched_files
                     .first()
                     .copied()
@@ -319,6 +385,7 @@ mod tests {
     fn test_static_gates_skip_and_not_configured() {
         let changed = vec![ChangedFile {
             path: "src/main.rs".to_string(),
+            old_path: None,
             status: "M".to_string(),
             is_test: false,
             added: 1,
@@ -327,11 +394,29 @@ mod tests {
         let empty_cfg = StaticGatesConfig::default();
         let deadline = Instant::now() + Duration::from_secs(30);
 
-        let skipped = run_static_gates(Path::new("."), "HEAD", &changed, &empty_cfg, true, deadline);
+        let skipped = run_static_gates(
+            Path::new("."),
+            "HEAD",
+            &changed,
+            &empty_cfg,
+            true,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            deadline,
+        );
         assert_eq!(skipped.report.status, "skipped");
         assert!(skipped.blocking_findings.is_empty());
 
-        let not_cfg = run_static_gates(Path::new("."), "HEAD", &changed, &empty_cfg, false, deadline);
+        let not_cfg = run_static_gates(
+            Path::new("."),
+            "HEAD",
+            &changed,
+            &empty_cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            deadline,
+        );
         assert_eq!(not_cfg.report.status, "not_configured");
         assert!(not_cfg.blocking_findings.is_empty());
     }
@@ -341,6 +426,7 @@ mod tests {
         let (repo, head_sha) = make_temp_git_repo();
         let changed = vec![ChangedFile {
             path: "src/main.rs".to_string(),
+            old_path: None,
             status: "M".to_string(),
             is_test: false,
             added: 2,
@@ -384,6 +470,8 @@ mod tests {
             &changed,
             &cfg,
             false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
             Instant::now() + Duration::from_secs(30),
         );
         assert_eq!(outcome.report.status, "failed");
@@ -404,5 +492,63 @@ mod tests {
             .collect();
         assert!(wt_entries.is_empty());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_static_gate_timeout_sets_infra_error_without_verified_finding() {
+        let (repo, head_sha) = make_temp_git_repo();
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".to_string(),
+            old_path: None,
+            status: "M".to_string(),
+            is_test: false,
+            added: 1,
+            deleted: 0,
+        }];
+        let cfg = StaticGatesConfig {
+            checks: vec![StaticGateCheckConfig {
+                name: "slow-check".to_string(),
+                command: "sleep 10".to_string(),
+                paths: vec!["src/**".to_string()],
+                timeout_secs: 1,
+                blocking: true,
+            }],
+        };
+        let outcome = run_static_gates(
+            &repo,
+            &head_sha,
+            &changed,
+            &cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            Instant::now() + Duration::from_secs(30),
+        );
+        assert_eq!(outcome.report.status, "failed");
+        assert!(outcome.infra_error);
+        assert!(outcome.blocking_findings.is_empty());
+        assert_eq!(outcome.report.checks[0].exit_code, 124);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_static_gate_matches_rename_old_path() {
+        let check = StaticGateCheckConfig {
+            name: "core-check".to_string(),
+            command: "true".to_string(),
+            paths: vec!["packages/core/**".to_string()],
+            timeout_secs: 10,
+            blocking: true,
+        };
+        let renamed = vec![ChangedFile {
+            path: "packages/shared/src/format.ts".to_string(),
+            old_path: Some("packages/core/src/format.ts".to_string()),
+            status: "R100".to_string(),
+            is_test: false,
+            added: 0,
+            deleted: 0,
+        }];
+        let matched = matching_changed_files(&check, &renamed);
+        assert_eq!(matched, vec!["packages/shared/src/format.ts"]);
     }
 }

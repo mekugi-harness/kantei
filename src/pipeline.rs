@@ -506,7 +506,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     } else if opts.skip_browser {
         (Vec::new(), UiRequirement::SkippedByFlag.skipped_meta())
     } else {
-        match ui::evaluate_ui_requirement(&files, kantei_cfg.ui.clone(), opts.skip_browser) {
+        let ui_cfg = kantei_cfg.validate_ui()?;
+        match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
             UiRequirement::Required(cfg) => {
                 let repo_c = opts.repo.clone();
                 let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
@@ -537,8 +538,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let sg_files = files.clone();
     let sg_cfg = kantei_cfg.static_gates.clone();
     let sg_skip = opts.no_static_gates;
+    let sg_sandbox = opts.sandbox;
+    let sg_sandbox_image = opts.sandbox_image.clone();
     let static_gates_outcome = tokio::task::spawn_blocking(move || {
-        static_gates::run_static_gates(&sg_repo, &sg_head, &sg_files, &sg_cfg, sg_skip, run_deadline)
+        static_gates::run_static_gates(
+            &sg_repo,
+            &sg_head,
+            &sg_files,
+            &sg_cfg,
+            sg_skip,
+            sg_sandbox,
+            &sg_sandbox_image,
+            run_deadline,
+        )
     })
     .await?;
 
@@ -603,6 +615,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         kagami: kagami.clone(),
     });
     let mut total_usage = UsageSummary::default();
+    if !shard_plan.overflow_prod_files.is_empty() {
+        had_stage_error = true;
+        stage_diagnostics.push(StageDiagnostic {
+            stage: "shard_overflow".to_string(),
+            status: "error".to_string(),
+            message: format!(
+                "{} production file(s) exceeded MAX_SHARDS and could not be assigned to a blocking critic: {}",
+                shard_plan.overflow_prod_files.len(),
+                shard_plan.overflow_prod_files.join(", ")
+            ),
+        });
+    }
 
     let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
     let file_manifest = build_manifest(&files, &generated_set);
@@ -748,7 +772,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }
                         match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                             Ok(parsed) => {
-                                out.shards_completed += 1;
+                                if !stage_out.budget_exhausted {
+                                    out.shards_completed += 1;
+                                }
                                 for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                     out.candidates.push(ShardCandidate {
                                         origin_shard_id: Some(shard_id),
@@ -1152,11 +1178,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let round_number = dlog.rounds + 1;
         let prod_added = metrics.prod_lines_added;
         let approach_mode = opts.approach_mode;
-        let gate_eval_ref = &gate_eval;
-        let kdead_ref = kagami_dead.as_ref();
-        let ksim_ref = kagami_similar.as_ref();
+        let gate_eval_owned = gate_eval;
+        let kdead_owned = kagami_dead;
+        let ksim_owned = kagami_similar;
         async move {
-            if gate_eval_ref.decision.triggered {
+            if gate_eval_owned.decision.triggered {
                 let outcome = approach::run_approach_pipeline(
                     &auth,
                     &model,
@@ -1164,9 +1190,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     &effort,
                     read_ctx,
                     &pr_ctx,
-                    gate_eval_ref,
-                    kdead_ref,
-                    ksim_ref,
+                    &gate_eval_owned,
+                    kdead_owned.as_ref(),
+                    ksim_owned.as_ref(),
                     round_number,
                     prod_added,
                     run_deadline,
@@ -1203,7 +1229,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         } else {
                             "gated_out".to_string()
                         },
-                        gate: gate_eval_ref.decision.clone(),
+                        gate: gate_eval_owned.decision.clone(),
                         ..Default::default()
                     },
                     Vec::new(),
@@ -1215,25 +1241,22 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let (s1a, s1b, adv, aud, (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag)) =
-        tokio::join!(stage1a_fut, stage1b_fut, advisory_fut, auditor_fut, approach_fut);
+    // Spawn optional stages independently so slow advisory/auditor/approach work never blocks
+    // mandatory candidate deduplication and Stage 2->3 falsification/repro.
+    let adv_handle = tokio::spawn(advisory_fut);
+    let aud_handle = tokio::spawn(auditor_fut);
+    let approach_handle = tokio::spawn(approach_fut);
+
+    let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
 
     add_usage(&mut total_usage, &s1a.usage);
     add_usage(&mut total_usage, &s1b.usage);
-    add_usage(&mut total_usage, &adv.usage);
-    add_usage(&mut total_usage, &aud.usage);
-    add_usage(&mut total_usage, &approach_usage);
 
-    if s1a.had_stage_error || s1b.had_stage_error || approach_fatal {
+    if s1a.had_stage_error || s1b.had_stage_error {
         had_stage_error = true;
     }
     stage_diagnostics.extend(s1a.diagnostics);
     stage_diagnostics.extend(s1b.diagnostics);
-    stage_diagnostics.extend(adv.diagnostics);
-    stage_diagnostics.extend(aud.diagnostics);
-    if let Some(d) = approach_diag {
-        stage_diagnostics.push(d);
-    }
 
     // Deduplicate candidates across shards + cross-boundary BEFORE LCF per-file cap (3) and Stage 2
     let mut raw_candidates = s1a.candidates;
@@ -1725,6 +1748,105 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     }
 
+    // Collect optional advisory, auditor, and approach stages after mandatory verification completes
+    let opt_wait = run_deadline.saturating_duration_since(std::time::Instant::now());
+    let (adv, aud, (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag)) =
+        match tokio::time::timeout(opt_wait, async {
+            let (adv_res, aud_res, app_res) = tokio::join!(adv_handle, aud_handle, approach_handle);
+            let adv = adv_res.unwrap_or_else(|e| AdvisoryOutcome {
+                doc_findings: Vec::new(),
+                perf_findings: Vec::new(),
+                test_quality_findings: Vec::new(),
+                diagnostics: vec![StageDiagnostic {
+                    stage: "advisory_critic".to_string(),
+                    status: "error".to_string(),
+                    message: format!("task join error (fail-open): {e}"),
+                }],
+                usage: UsageSummary::default(),
+            });
+            let aud = aud_res.unwrap_or_else(|e| AuditorOutcome {
+                bloat_candidates: Vec::new(),
+                diagnostics: vec![StageDiagnostic {
+                    stage: "subtractive_auditor".to_string(),
+                    status: "error".to_string(),
+                    message: format!("task join error (fail-open): {e}"),
+                }],
+                usage: UsageSummary::default(),
+            });
+            let app = app_res.unwrap_or_else(|e| {
+                (
+                    Vec::new(),
+                    ApproachMeta {
+                        status: "skipped_error".to_string(),
+                        error: Some(format!("task join error: {e}")),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    UsageSummary::default(),
+                    opts.approach_mode == ApproachMode::ForceOn,
+                    Some(StageDiagnostic {
+                        stage: "approach_challenger".to_string(),
+                        status: "error".to_string(),
+                        message: format!("task join error: {e}"),
+                    }),
+                )
+            });
+            (adv, aud, app)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => (
+                AdvisoryOutcome {
+                    doc_findings: Vec::new(),
+                    perf_findings: Vec::new(),
+                    test_quality_findings: Vec::new(),
+                    diagnostics: vec![StageDiagnostic {
+                        stage: "advisory_critic".to_string(),
+                        status: "skipped".to_string(),
+                        message: "optional stage did not finish before deadline (fail-open)".to_string(),
+                    }],
+                    usage: UsageSummary::default(),
+                },
+                AuditorOutcome {
+                    bloat_candidates: Vec::new(),
+                    diagnostics: vec![StageDiagnostic {
+                        stage: "subtractive_auditor".to_string(),
+                        status: "skipped".to_string(),
+                        message: "optional stage did not finish before deadline (fail-open)".to_string(),
+                    }],
+                    usage: UsageSummary::default(),
+                },
+                (
+                    Vec::new(),
+                    ApproachMeta {
+                        status: "skipped_error".to_string(),
+                        error: Some("optional stage did not finish before deadline".to_string()),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    UsageSummary::default(),
+                    opts.approach_mode == ApproachMode::ForceOn,
+                    Some(StageDiagnostic {
+                        stage: "approach_challenger".to_string(),
+                        status: "skipped".to_string(),
+                        message: "optional stage did not finish before deadline".to_string(),
+                    }),
+                ),
+            ),
+        };
+
+    add_usage(&mut total_usage, &adv.usage);
+    add_usage(&mut total_usage, &aud.usage);
+    add_usage(&mut total_usage, &approach_usage);
+    if approach_fatal {
+        had_stage_error = true;
+    }
+    stage_diagnostics.extend(adv.diagnostics);
+    stage_diagnostics.extend(aud.diagnostics);
+    if let Some(d) = approach_diag {
+        stage_diagnostics.push(d);
+    }
     new_log_entries.extend(approach_dropped_entries);
 
     if let Some(p) = &opts.decision_log_path {
