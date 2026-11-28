@@ -123,7 +123,7 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
         for a in &r.approach_findings {
             out.push_str(&format!(
-                "- **{}** — {}\n  - Current cost ({} prod LoC in {}): {}\n  - Failure class risk: {}\n  - Proposed alternative ({}): {} (primitives: {})\n  - Estimated reduction: ~{}% LoC, ~{}% state, eliminates failure class={} — {}\n  - Steelman defense considered: {} -> {}\n",
+                "- **{}** — {}\n  - Current cost ({} prod LoC in {}): {}\n  - Failure class risk: {}\n  - Proposed alternative ({}): {} (primitives: {})\n  - Implementation sketch: {}\n  - Trade-offs: {}\n  - Estimated reduction: ~{}% LoC, ~{}% state, eliminates failure class={} — {}\n  - Steelman defense considered: {} -> {}\n",
                 a.id,
                 a.problem_statement,
                 a.current_approach_cost.prod_loc,
@@ -133,6 +133,8 @@ fn render_markdown(r: &ReviewReport) -> String {
                 a.proposed_alternative.abstraction_boundary,
                 a.proposed_alternative.summary,
                 a.proposed_alternative.grounded_primitives.join(", "),
+                a.proposed_alternative.implementation_sketch,
+                if a.tradeoffs.is_empty() { "none stated".to_string() } else { a.tradeoffs.join("; ") },
                 a.estimated_reduction.loc_reduction_pct,
                 a.estimated_reduction.state_reduction_pct,
                 a.estimated_reduction.eliminates_failure_class,

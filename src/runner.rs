@@ -147,7 +147,7 @@ pub async fn run_stage_with_profile(
     let mut usage = UsageSummary { stage_calls: 1, ..Default::default() };
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
-    let timeout = std::time::Duration::from_millis(cfg.timeout_ms.max(15_000));
+    let timeout = std::time::Duration::from_millis(cfg.timeout_ms.max(1_000));
     let loop_res = tokio::time::timeout(timeout, async {
         while let Some(line) = reader.next_line().await? {
             if line.trim().is_empty() { continue; }

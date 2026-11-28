@@ -99,8 +99,12 @@ pub fn parse_added_lines_from_diff(raw_diff: &str) -> HashMap<String, Vec<String
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let mut current_file: Option<String> = None;
     for line in raw_diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_file = Some(rest.to_string());
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            continue;
+        }
+        if let Some(path) = parse_diff_plus_header(line) {
+            current_file = Some(path);
             continue;
         }
         if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@") {
@@ -113,6 +117,50 @@ pub fn parse_added_lines_from_diff(raw_diff: &str) -> HashMap<String, Vec<String
         }
     }
     map
+}
+
+fn parse_diff_plus_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("+++ ")?;
+    if rest == "/dev/null" {
+        return None;
+    }
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let unquoted = unescape_git_quoted_path(quoted)?;
+        return Some(unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string());
+    }
+    let cleaned = rest.trim_end_matches('\t');
+    Some(cleaned.strip_prefix("b/").unwrap_or(cleaned).to_string())
+}
+
+fn unescape_git_quoted_path(s: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => return String::from_utf8(bytes).ok(),
+            b'\\' if i + 1 < raw.len() => {
+                i += 1;
+                match raw[i] {
+                    b'n' => bytes.push(b'\n'),
+                    b't' => bytes.push(b'\t'),
+                    b'r' => bytes.push(b'\r'),
+                    b'\\' => bytes.push(b'\\'),
+                    b'"' => bytes.push(b'"'),
+                    b'0'..=b'7' if i + 2 < raw.len() => {
+                        let oct = std::str::from_utf8(&raw[i..i + 3]).ok()?;
+                        let val = u8::from_str_radix(oct, 8).ok()?;
+                        bytes.push(val);
+                        i += 2;
+                    }
+                    other => bytes.push(other),
+                }
+            }
+            other => bytes.push(other),
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn evaluate_gate_for_repo(
@@ -444,9 +492,12 @@ fn parse_type_decl_name(trimmed: &str, keyword: &str) -> Option<String> {
 /// Counts top-level fields/variants inside a { ... } block starting at start_idx.
 /// Returns (member_count, next_index_after_block).
 fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usize) {
-    let mut depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
     let mut seen_open = false;
     let mut members: usize = 0;
+    let mut has_token_in_member = false;
 
     for (offset, line) in lines[start_idx..].iter().enumerate() {
         let trimmed = line.trim();
@@ -455,30 +506,57 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
             || trimmed.starts_with("/*")
             || trimmed.starts_with('*')
             || trimmed.starts_with("#[");
-
-        if seen_open
-            && depth == 1
-            && !is_comment_or_attr
-            && !trimmed.starts_with('}')
-            && !trimmed.starts_with('{')
-        {
-            members += 1;
+        if is_comment_or_attr && seen_open {
+            continue;
         }
 
-        for ch in trimmed.chars() {
+        // Strip trailing line comment for member scanning
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        for ch in code.chars() {
             match ch {
                 '{' => {
-                    depth += 1;
+                    brace_depth += 1;
                     seen_open = true;
                 }
                 '}' => {
-                    depth -= 1;
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && has_token_in_member {
+                        members += 1;
+                        has_token_in_member = false;
+                    }
+                    brace_depth -= 1;
+                }
+                '(' if seen_open => {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                        has_token_in_member = true;
+                    }
+                    paren_depth += 1;
+                }
+                ')' if seen_open => {
+                    paren_depth = (paren_depth - 1).max(0);
+                }
+                '[' if seen_open => {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                        has_token_in_member = true;
+                    }
+                    bracket_depth += 1;
+                }
+                ']' if seen_open => {
+                    bracket_depth = (bracket_depth - 1).max(0);
+                }
+                ',' | ';' if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+                    if has_token_in_member {
+                        members += 1;
+                        has_token_in_member = false;
+                    }
+                }
+                c if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && !c.is_whitespace() => {
+                    has_token_in_member = true;
                 }
                 _ => {}
             }
         }
 
-        if seen_open && depth <= 0 {
+        if seen_open && brace_depth <= 0 {
             return (members, start_idx + offset + 1);
         }
         // Single-line tuple/unit struct/enum without braces
@@ -657,5 +735,42 @@ mod tests {
         let off = evaluate_gate(ApproachMode::ForceOff, &big, &HashMap::new());
         assert!(!off.triggered);
         assert_eq!(off.override_mode, "force_off");
+    }
+
+    #[test]
+    fn test_diff_header_with_spaces_and_quotes() {
+        let raw = "diff --git a/src/Preview Engine.ts b/src/Preview Engine.ts\n\
++++ b/src/Preview Engine.ts\t\n\
+@@ -0,0 +1,2 @@\n\
++const bytes = input.as_bytes();\n\
++const in_quote = false;\n\
+diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
++++ \"b/src/dir\\tquoted.rs\"\n\
+@@ -0,0 +1,1 @@\n\
++let x = 1;\n";
+        let parsed = parse_added_lines_from_diff(raw);
+        assert_eq!(parsed.get("src/Preview Engine.ts").map(Vec::len), Some(2));
+        assert_eq!(parsed.get("src/dir\tquoted.rs").map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn test_compact_single_line_types_trigger_surface_expansion() {
+        let mut added = HashMap::new();
+        added.insert(
+            "src/compact.ts".to_string(),
+            vec![
+                "enum A { One, Two, Three }".to_string(),
+                "enum B { Alpha, Beta, Gamma }".to_string(),
+                "struct C { x: u8, y: u8, z: u8 }".to_string(),
+            ],
+        );
+        let files = vec![
+            prod_file("src/compact.ts", "A", 30, 0),
+            prod_file("src/caller.ts", "M", 5, 1),
+        ];
+        let d = evaluate_gate(ApproachMode::Auto, &files, &added);
+        assert!(d.triggered);
+        assert!(d.reasons.contains(&"surface_expansion".to_string()));
+        assert_eq!(d.metrics.surface_expansion_files, 1);
     }
 }

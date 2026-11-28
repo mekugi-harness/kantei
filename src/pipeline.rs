@@ -154,7 +154,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.1".to_string(),
+            schema_version: "0.2".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
@@ -165,7 +165,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.1".to_string(),
+            schema_version: "0.2".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
@@ -226,7 +226,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Stage 2: Parallel Per-Finding Skeptical Falsifier
     let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
-    let decision_log_json = serde_json::to_string_pretty(&dlog)?;
+    // Exclude approach_dropped entries so architectural drops do not pollute correctness falsification
+    let mut correctness_dlog = dlog.clone();
+    correctness_dlog.entries.retain(|e| e.outcome != "approach_dropped");
+    let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
     let mut handles = Vec::new();
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     for (idx, cand) in capped_candidates.into_iter().enumerate() {
@@ -401,7 +404,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Verdict::Clean
     };
     Ok(ReviewReport {
-        schema_version: "0.1".to_string(),
+        schema_version: "0.2".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
         bloat_candidates, rejected_findings, approach_findings, approach_meta, usage: total_usage,

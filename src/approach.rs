@@ -71,9 +71,17 @@ struct StageAResponse {
     candidates: Vec<ApproachCandidate>,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+enum StageBDecision {
+    #[serde(rename = "UPHOLD")]
+    Uphold,
+    #[serde(rename = "DROP")]
+    Drop,
+}
+
 #[derive(Debug, Deserialize)]
 struct StageBResponse {
-    decision: String, // "UPHOLD" | "DROP"
+    decision: StageBDecision,
     #[serde(default)]
     drop_reason: String,
     steelman_defense_considered: ApproachSteelmanDefense,
@@ -100,9 +108,9 @@ fn promote_stage_b_candidate(
     cand: ApproachCandidate,
     stage_b: StageBResponse,
 ) -> Result<ApproachFinding, String> {
-    if stage_b.decision != "UPHOLD" {
+    if stage_b.decision != StageBDecision::Uphold {
         let reason = if stage_b.drop_reason.trim().is_empty() {
-            format!("stage B decision={}", stage_b.decision)
+            "stage B decision=DROP".to_string()
         } else {
             stage_b.drop_reason
         };
@@ -169,7 +177,7 @@ pub fn build_new_surface_inventory(
             || path.ends_with("go.mod");
         for raw in lines {
             let t = raw.trim();
-            if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
+            if t.is_empty() || t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#[")) {
                 continue;
             }
             if is_manifest {
@@ -315,6 +323,33 @@ pub fn serialize_bounded_packet(
     if encoded.len() > max_bytes {
         packet.repo_primitives.manifests.clear();
         packet.pr_intent.commit_subjects.truncate(10);
+        encoded = serde_json::to_string(packet)?;
+    }
+    // Final deterministic pruning loop to guarantee <= max_bytes even on huge surface inventories
+    while encoded.len() > max_bytes {
+        if !packet.new_surface_inventory.manifest_deltas.is_empty() {
+            packet.new_surface_inventory.manifest_deltas.pop();
+        } else if !packet.new_surface_inventory.routes.is_empty() {
+            packet.new_surface_inventory.routes.pop();
+        } else if !packet.new_surface_inventory.unsafe_and_syscalls.is_empty() {
+            packet.new_surface_inventory.unsafe_and_syscalls.pop();
+        } else if !packet.new_surface_inventory.public_types.is_empty() {
+            packet.new_surface_inventory.public_types.pop();
+        } else if !packet.pr_intent.commit_subjects.is_empty() {
+            packet.pr_intent.commit_subjects.pop();
+        } else if packet.file_concentration.len() > 1 {
+            packet.file_concentration.pop();
+        } else if !packet.pr_intent.pr_context.is_empty() {
+            packet.pr_intent.pr_context.clear();
+        } else if !packet.file_concentration.is_empty() {
+            packet.file_concentration.clear();
+        } else {
+            bail!(
+                "ApproachContextPacket still exceeds {} bytes ({} bytes) after pruning",
+                max_bytes,
+                encoded.len()
+            );
+        }
         encoded = serde_json::to_string(packet)?;
     }
     Ok(encoded)
@@ -788,7 +823,7 @@ mod tests {
     fn test_promote_stage_b_enforces_invariant_and_steelman() {
         let weak_cand = sample_candidate(30, 20, false);
         let uphold = StageBResponse {
-            decision: "UPHOLD".to_string(),
+            decision: StageBDecision::Uphold,
             drop_reason: String::new(),
             steelman_defense_considered: ApproachSteelmanDefense {
                 strongest_defense: "Users like live previews".to_string(),
@@ -800,7 +835,7 @@ mod tests {
 
         let strong_cand = sample_candidate(80, 90, true);
         let uphold2 = StageBResponse {
-            decision: "UPHOLD".to_string(),
+            decision: StageBDecision::Uphold,
             drop_reason: String::new(),
             steelman_defense_considered: ApproachSteelmanDefense {
                 strongest_defense: "Users like live previews".to_string(),
@@ -811,6 +846,10 @@ mod tests {
         let promoted = promote_stage_b_candidate("A-001".to_string(), strong_cand, uphold2).unwrap();
         assert!(!promoted.blocking);
         assert_eq!(promoted.id, "A-001");
+
+        // Unknown decision strings must fail deserialization (fail-closed under --approach)
+        let bad_json = r#"{"decision":"uphold","drop_reason":"","steelman_defense_considered":{"strongest_defense":"a","why_alternative_still_wins":"b"},"refined_reduction":null}"#;
+        assert!(serde_json::from_str::<StageBResponse>(bad_json).is_err());
     }
 
     #[test]
@@ -826,8 +865,8 @@ mod tests {
                 similar_implementations: json!({ "blob": "s".repeat(12000) }),
             },
             new_surface_inventory: NewSurfaceInventory {
-                public_types: vec!["pub struct Foo".to_string(); 40],
-                unsafe_and_syscalls: Vec::new(),
+                public_types: vec!["a/very/long/path/to/some/module/file.rs: pub struct Foo".repeat(3); 40],
+                unsafe_and_syscalls: vec!["b/very/long/path/to/some/module/file.rs: unsafe { libc::openat() }".repeat(3); 30],
                 routes: Vec::new(),
                 manifest_deltas: Vec::new(),
             },
@@ -837,5 +876,21 @@ mod tests {
         };
         let serialized = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES).unwrap();
         assert!(serialized.len() <= MAX_CONTEXT_PACKET_BYTES);
+    }
+
+    #[test]
+    fn test_surface_inventory_captures_attribute_routes() {
+        let mut map = HashMap::new();
+        map.insert(
+            "src/http.rs".to_string(),
+            vec![
+                "#[get(\"/api/items\")]".to_string(),
+                "pub struct ItemResponse { id: u64 }".to_string(),
+            ],
+        );
+        let inv = build_new_surface_inventory(&map);
+        assert_eq!(inv.routes.len(), 1);
+        assert!(inv.routes[0].contains("#[get("));
+        assert_eq!(inv.public_types.len(), 1);
     }
 }
