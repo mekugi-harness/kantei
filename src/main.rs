@@ -1,0 +1,161 @@
+mod auth;
+mod decision_log;
+mod git;
+mod kagami;
+mod pipeline;
+mod prompts;
+mod repro;
+mod runner;
+mod types;
+
+use crate::pipeline::{RunOptions, VerifyReproMode};
+use crate::repro::SandboxMode;
+use crate::types::{ReviewReport, Verdict};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "kantei", version, about = "Proof-gated, anti-bloat code review harness")]
+struct Cli { #[command(subcommand)] command: Commands }
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Review a git diff range (base..head) read-only and emit a structured verdict
+    Run {
+        #[arg(long, default_value = ".")] repo: PathBuf,
+        #[arg(long)] base: Option<String>,
+        #[arg(long, default_value = "HEAD")] head: String,
+        #[arg(long)] pr_context: Option<PathBuf>,
+        #[arg(long)] decision_log: Option<PathBuf>,
+        #[arg(long)] kagami_bin: Option<String>,
+        #[arg(long, value_enum, default_value = "json")] format: OutputFormat,
+        #[arg(long, value_enum, default_value = "auto")] verify_repro: ReproArg,
+        #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
+        #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
+        #[arg(long)] no_static_gates: bool,
+        #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
+        #[arg(long)] falsifier_model: Option<String>,
+        #[arg(long)] auditor_model: Option<String>,
+        #[arg(long, default_value = "medium")] thinking_effort: String,
+        #[arg(long, default_value_t = 12)] max_critic_steps: usize,
+        #[arg(long, default_value_t = 8)] max_falsifier_steps: usize,
+        #[arg(long, default_value_t = 180)] timeout_secs: u64,
+        #[arg(long)] base_url: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)] enum OutputFormat { Json, Markdown }
+#[derive(Clone, Copy, ValueEnum)] enum ReproArg { Auto, Always, Never }
+#[derive(Clone, Copy, ValueEnum)] enum SandboxArg { Auto, Worktree, Container }
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
+            let resolved_auth = match auth::resolve_auth(base_url.as_deref()) {
+                Ok(a) => a,
+                Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
+            };
+            let opts = RunOptions {
+                repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log, kagami_bin,
+                verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
+                sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
+                sandbox_image,
+                no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
+            };
+            match pipeline::run_review(opts).await {
+                Ok(report) => {
+                    match format {
+                        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                        OutputFormat::Markdown => print!("{}", render_markdown(&report)),
+                    }
+                    match report.verdict {
+                        Verdict::Clean => ExitCode::from(0),
+                        Verdict::Blocking | Verdict::CircuitBreaker => ExitCode::from(1),
+                        Verdict::Incomplete => ExitCode::from(3),
+                    }
+                }
+                Err(e) => { eprintln!("kantei error: {e:#}"); ExitCode::from(3) }
+            }
+        }
+    }
+}
+
+fn render_markdown(r: &ReviewReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n", r.verdict, r.target.base_ref, r.target.head_ref, &r.target.base_sha[..8.min(r.target.base_sha.len())], &r.target.head_sha[..8.min(r.target.head_sha.len())], r.diff_metrics.files_changed, r.diff_metrics.prod_lines_added, r.diff_metrics.prod_lines_deleted, r.diff_metrics.prod_net_loc_delta, r.diff_metrics.test_lines_added, r.diff_metrics.test_lines_deleted, r.diff_metrics.branch_delta, r.usage.total_tokens, r.usage.cached_input_tokens, r.usage.stage_calls, r.usage.code_mode_calls));
+    if !r.blocking_findings.is_empty() {
+        out.push_str("## Blocking Findings\n\n");
+        for f in &r.blocking_findings {
+            out.push_str(&format!("- **{} [{} / {}]** {}:{}-{} — {}\n  - Proof ({}, verified={}): {}\n", f.id, f.severity, f.channel, f.file, f.lines[0], f.lines[1], f.summary, f.proof.proof_type, f.proof.verified, f.proof.evidence));
+        }
+        out.push('\n');
+    }
+    if !r.bloat_candidates.is_empty() {
+        out.push_str("## Bloat Candidates (Non-Blocking)\n\n");
+        for b in &r.bloat_candidates {
+            out.push_str(&format!("- **{} [{}]** {}:{}-{} (~{} LoC) — {}\n", b.id, b.kind, b.file, b.lines[0], b.lines[1], b.estimated_loc_saved, b.rationale));
+        }
+        out.push('\n');
+    }
+    if !r.doc_and_wording_findings.is_empty() {
+        out.push_str("## Doc & Wording Notes (Non-Blocking)\n\n");
+        for d in &r.doc_and_wording_findings {
+            out.push_str(&format!("- **{}** {}:{}-{} — {}\n", d.id, d.file, d.lines[0], d.lines[1], d.summary));
+        }
+        out.push('\n');
+    }
+    if !r.rejected_findings.is_empty() {
+        out.push_str("## Rejected by Falsifier\n\n");
+        for rej in &r.rejected_findings {
+            out.push_str(&format!("- **{} [{}]** {} — {} ({})\n", rej.id, rej.rejection_reason, rej.file, rej.summary, rej.notes));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
+
+    #[test]
+    fn test_is_test_path() {
+        assert!(git::is_test_path("src/foo_test.go"));
+        assert!(git::is_test_path("tests/integration.rs"));
+        assert!(git::is_test_path("app/src/lib/a.test.ts"));
+        assert!(!git::is_test_path("codex-rs/core/src/lib.rs"));
+    }
+
+    #[test]
+    fn test_circuit_breaker_triggers_after_three_non_repro_rounds() {
+        let mut log = DecisionLog::default();
+        for round in 1..=3 {
+            decision_log::append_round_entries(&mut log, 100, vec![DecisionEntry {
+                round, file: "src/rewriter.rs".to_string(), summary: "edge case".to_string(),
+                outcome: "fixed".to_string(), had_repro: false, prod_loc_added: 100 + round * 10,
+                recorded_at: "2026-11-27T00:00:00Z".to_string(),
+            }]);
+        }
+        let metrics = DiffMetrics { prod_lines_added: 130, ..Default::default() };
+        let flagged = decision_log::check_circuit_breaker(&log, &metrics);
+        assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
+    }
+
+    #[test]
+    fn test_sandbox_auto_uses_container_in_ci() {
+        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Auto, true), SandboxMode::Container);
+        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Auto, false), SandboxMode::Worktree);
+        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Worktree, true), SandboxMode::Worktree);
+    }
+
+    #[test]
+    fn test_reachability_trace_policy_enforces_local_control_flow_repro() {
+        assert!(!pipeline::is_reachability_trace_allowed("local_control_flow", VerifyReproMode::Auto));
+        assert!(pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Auto));
+        assert!(!pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Always));
+        assert!(pipeline::is_reachability_trace_allowed("local_control_flow", VerifyReproMode::Never));
+    }
+}

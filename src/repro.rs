@@ -1,0 +1,230 @@
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode { Auto, Worktree, Container }
+
+pub fn resolve_effective_sandbox(mode: SandboxMode, is_ci: bool) -> SandboxMode {
+    match mode {
+        SandboxMode::Auto => if is_ci { SandboxMode::Container } else { SandboxMode::Worktree },
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReproProposal {
+    pub finding_id: String,
+    pub target_file: String,
+    pub test_patch: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReproOutcome {
+    pub verified: bool,
+    pub infra_error: bool,
+    pub evidence: String,
+    pub failure_reason: Option<String>,
+}
+
+struct WorktreeGuard { repo: PathBuf, path: PathBuf }
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("git").arg("-C").arg(&self.repo).args(["worktree", "remove", "--force"]).arg(&self.path).output();
+        if self.path.exists() { let _ = std::fs::remove_dir_all(&self.path); }
+    }
+}
+
+struct ContainerGuard(String);
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "--force", &self.0]).output();
+    }
+}
+
+pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &ReproProposal, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration) -> ReproOutcome {
+    if proposal.test_patch.trim().is_empty() {
+        return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
+    }
+    let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let repo = repo.as_path();
+    let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
+    let effective_sandbox = resolve_effective_sandbox(sandbox, is_ci);
+    let run_id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let wt_root = repo.join(".worktrees");
+    if let Err(e) = std::fs::create_dir_all(&wt_root) {
+        return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create .worktrees dir: {e}")) };
+    }
+    let head_wt_path = wt_root.join(format!("kantei-{run_id}-{}-head", sanitize_id(&proposal.finding_id)));
+    let head_guard = match create_detached_worktree(repo, &head_wt_path, head_sha) {
+        Ok(g) => g,
+        Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
+    };
+    if let Err(e) = apply_patch(&head_guard.path, &proposal.test_patch) {
+        return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
+    }
+    // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
+    let Some(cmd_str) = discover_targeted_test_cmd(&head_guard.path, &proposal.target_file) else {
+        return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
+    };
+    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-head"));
+    if head_res.infra_or_compile_error {
+        return ReproOutcome { verified: false, infra_error: head_res.infra_error, evidence: head_res.excerpt, failure_reason: Some("repro failed to compile or hit infra/timeout/OOM error on head".into()) };
+    }
+    if head_res.exit_code == 0 {
+        return ReproOutcome { verified: false, infra_error: false, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
+    }
+    // Differential check on base: fail closed if base worktree cannot be created (F-003)
+    let base_wt_path = wt_root.join(format!("kantei-{run_id}-{}-base", sanitize_id(&proposal.finding_id)));
+    let base_guard = match create_detached_worktree(repo, &base_wt_path, base_sha) {
+        Ok(g) => g,
+        Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
+    };
+    let base_status = if let Err(apply_err) = apply_patch(&base_guard.path, &proposal.test_patch) {
+        let existed_on_base = file_exists_at_ref(repo, base_sha, &proposal.target_file);
+        if !existed_on_base {
+            "inapplicable_new_code (target file absent on base)".to_string()
+        } else {
+            return ReproOutcome {
+                verified: false,
+                infra_error: false,
+                evidence: head_res.excerpt,
+                failure_reason: Some(format!("repro patch did not apply on base where target file exists: {apply_err}")),
+            };
+        }
+    } else {
+        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-base"));
+        if base_res.exit_code == 0 {
+            "passed on base".to_string()
+        } else if base_res.infra_or_compile_error && !base_res.infra_error && !file_exists_at_ref(repo, base_sha, &proposal.target_file) {
+            "inapplicable_new_code (target file absent on base; standalone repro references new code)".to_string()
+        } else {
+            return ReproOutcome {
+                verified: false,
+                infra_error: base_res.infra_error,
+                evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
+                failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
+            };
+        }
+    };
+    ReproOutcome {
+        verified: true,
+        infra_error: false,
+        evidence: format!("cmd: {cmd_str}\nhead: FAILED (exit {})\nbase: {base_status}\nexcerpt:\n{}", head_res.exit_code, head_res.excerpt),
+        failure_reason: None,
+    }
+}
+
+fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
+    Command::new("git").arg("-C").arg(repo).args(["cat-file", "-e", &format!("{git_ref}:{path}")]).status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn sanitize_id(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
+    let out = Command::new("git").arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach"]).arg(path).arg(sha).output().context("spawn git worktree add")?;
+    if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
+    Ok(WorktreeGuard { repo: repo.to_path_buf(), path: path.to_path_buf() })
+}
+
+fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
+    let mut child = Command::new("git").arg("-C").arg(worktree).args(["apply", "--whitespace=nowarn", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("spawn git apply")?;
+    use std::io::Write;
+    if let Some(mut stdin) = child.stdin.take() { stdin.write_all(patch.as_bytes())?; }
+    let out = child.wait_with_output()?;
+    if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
+    Ok(())
+}
+
+pub fn discover_targeted_test_cmd(worktree: &Path, target_file: &str) -> Option<String> {
+    let full = worktree.join(target_file);
+    let mut cur = full.parent()?;
+    while cur.starts_with(worktree) {
+        if cur.join("Cargo.toml").exists() {
+            if let Some(pkg) = parse_cargo_pkg_name(&cur.join("Cargo.toml")) {
+                return Some(format!("cargo test -p {pkg} -- --nocapture"));
+            }
+            return Some("cargo test -- --nocapture".to_string());
+        }
+        if cur.join("go.mod").exists() {
+            let rel_mod = cur.strip_prefix(worktree).ok()?;
+            let rel_dir = full.parent()?.strip_prefix(cur).ok()?;
+            let pkg_path = if rel_dir.as_os_str().is_empty() { ".".to_string() } else { format!("./{}", rel_dir.to_string_lossy()) };
+            let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
+            return Some(format!("{cd_prefix}go test -race -count=1 {pkg_path}"));
+        }
+        if cur.join("package.json").exists() {
+            let rel_mod = cur.strip_prefix(worktree).ok()?;
+            let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
+            if cur.join("node_modules/.bin/vitest").exists() {
+                return Some(format!("{cd_prefix}./node_modules/.bin/vitest run"));
+            }
+            return Some(format!("{cd_prefix}bun test"));
+        }
+        if cur.join("pyproject.toml").exists() || cur.join("pytest.ini").exists() {
+            let rel_mod = cur.strip_prefix(worktree).ok()?;
+            let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
+            if cur.join(".venv/bin/pytest").exists() {
+                return Some(format!("{cd_prefix}.venv/bin/pytest -q"));
+            }
+            return Some(format!("{cd_prefix}pytest -q"));
+        }
+        if cur == worktree { break; }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn parse_cargo_pkg_name(cargo_toml: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(cargo_toml).ok()?;
+    let mut in_pkg = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') { in_pkg = t == "[package]"; continue; }
+        if in_pkg && let Some(rest) = t.strip_prefix("name") && let Some((_, val)) = rest.split_once('=') {
+            return Some(val.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+
+struct CmdRunResult { exit_code: i32, excerpt: String, infra_or_compile_error: bool, infra_error: bool }
+
+fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
+    let secs = timeout.as_secs().max(5).to_string();
+    let mut oom_killed = false;
+    let output = match sandbox {
+        SandboxMode::Container => {
+            let _guard = ContainerGuard(container_name.to_string());
+            let out = Command::new("docker").args([
+                "run", "--name", container_name, "--network", "none", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "4g",
+                "--entrypoint", "",
+                "-v", &format!("{}:/work:rw", worktree.display()), "-w", "/work",
+                sandbox_image, "timeout", &secs, "sh", "-c", cmd_str,
+            ]).output();
+            if let Ok(insp) = Command::new("docker").args(["inspect", "--format", "{{.State.OOMKilled}}", container_name]).output() {
+                oom_killed = String::from_utf8_lossy(&insp.stdout).trim() == "true";
+            }
+            out
+        }
+        SandboxMode::Auto | SandboxMode::Worktree => Command::new("timeout").args(["--kill-after=5", &secs, "sh", "-c", cmd_str]).current_dir(worktree).output(),
+    };
+    match output {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(1);
+            let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            let lower = combined.to_ascii_lowercase();
+            let infra_error = oom_killed || code == 124 || code == 126 || code == 127 || code == 137 || lower.contains("command not found") || lower.contains("no such file or directory");
+            let compile_error = lower.contains("could not compile") || lower.contains("build failed") || lower.contains("syntaxerror:") || lower.contains("cannot find module");
+            CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error }
+        }
+        Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true },
+    }
+}

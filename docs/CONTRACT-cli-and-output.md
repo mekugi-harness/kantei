@@ -1,0 +1,115 @@
+# CONTRACT: CLI & Output Schema
+
+> **Status:** Planned (draft contract; subject to change before v0.1 implementation).
+
+## 1. Planned CLI Surface
+
+```text
+kantei run [options]
+```
+
+### Core Options (Planned)
+- `--repo <path>`: Path to the target git repository (default: current working directory).
+- `--base <ref>`: Base git ref for comparison (default: repository default branch).
+- `--head <ref>`: Head git ref for comparison (default: `HEAD`).
+- `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
+- `--decision-log <path>`: Optional path to persist and read prior-round accepted trade-offs and resolved/dismissed findings (prevents multi-push self-contradiction).
+- `--kagami-bin <path>`: Optional path to `kagami` binary for cross-language blast-radius, dead-code, and similarity context (auto-detected on `PATH` if omitted).
+- `--format <json|markdown>`: Output format (default: `json`).
+- `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
+- `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
+- `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
+
+### Side-Effect Guarantees
+- `kantei run` is **read-only** with respect to the user's working tree and git index.
+- When `--verify-repro` executes tests, it must operate inside an isolated temporary worktree and remove it on exit.
+- When `--decision-log` is provided, only that explicit state file is updated.
+
+## 2. Exit Codes (Planned)
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Clean verdict: zero blocking findings. |
+| `1` | Blocking verdict: one or more proof-backed blocking findings detected. |
+| `2` | Usage, configuration, or invalid git ref error. |
+| `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
+
+## 3. JSON Output Schema (Planned `v0.1`)
+
+```json
+{
+  "schema_version": "0.1",
+  "target": {
+    "repo": "/path/to/repo",
+    "base_ref": "main",
+    "head_ref": "HEAD",
+    "base_sha": "...",
+    "head_sha": "..."
+  },
+  "verdict": "clean | blocking | circuit_breaker | incomplete",
+  "static_gates": {
+    "status": "passed | failed | skipped",
+    "checks": []
+  },
+  "diff_metrics": {
+    "files_changed": 0,
+    "prod_lines_added": 0,
+    "prod_lines_deleted": 0,
+    "prod_net_loc_delta": 0,
+    "test_lines_added": 0,
+    "test_lines_deleted": 0,
+    "branch_delta": 0,
+    "circuit_breaker_triggered": false,
+    "circuit_breaker_files": []
+  },
+  "blocking_findings": [
+    {
+      "id": "F-001",
+      "channel": "cross_file_contract | concurrency_lifecycle | security | local_control_flow | ci_build_or_config",
+      "category": "correctness | concurrency | data_loss | security | contract_regression | performance_cliff",
+      "severity": "P0 | P1",
+      "file": "path/to/file",
+      "lines": [10, 24],
+      "summary": "Concrete defect description",
+      "proof": {
+        "type": "repro_test | reachability_trace",
+        "verified": true,
+        "evidence": "Failing test command + output OR entry_point -> call_path -> failing_state"
+      },
+      "falsifier_notes": "Why the finding survived falsification"
+    }
+  ],
+  "doc_and_wording_findings": [],
+  "bloat_candidates": [
+    {
+      "id": "B-001",
+      "source": "kagami_dead | kagami_similar | subtractive_auditor",
+      "file": "path/to/file",
+      "lines": [40, 62],
+      "kind": "redundant_validation | dead_branch | speculative_abstraction | defensive_wrapper | duplicate_helper",
+      "rationale": "Why this code is unnecessary given existing invariants",
+      "estimated_loc_saved": 18
+    }
+  ],
+  "rejected_findings": [
+    {
+      "id": "R-001",
+      "summary": "Dropped candidate finding",
+      "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
+    }
+  ]
+}
+```
+
+## 4. Finding & Proof Invariants
+
+- **No proof, no block:** Any finding lacking a verified `repro_test` or concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
+- **Non-blocking channel isolation:** `doc_and_wording_findings` and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`.
+- **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
+- **Circuit-breaker invariant:** When a file triggers the spiral guardrail (e.g., $\ge 3$ edge-case fix rounds or $>15\%$ production LoC inflation during review fixes without repro tests), `verdict` reports `circuit_breaker` and lists affected files in `diff_metrics.circuit_breaker_files`.
+- **Banned categories:** Style nits, formatting, speculative future-proofing, and defensive checks on trusted internal paths are rejected by schema/policy and recorded only under `rejected_findings` if emitted by the critic.
+
+## 5. Versioning & Compatibility
+
+- `schema_version` follows `major.minor`. Additive fields increment `minor`; breaking renames or semantic changes increment `major`.
+- Consumers should ignore unknown fields and branch strictly on `verdict` and `blocking_findings`.
