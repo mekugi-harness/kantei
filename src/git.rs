@@ -126,6 +126,8 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "-e", &format!("{git_ref}:{path}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -189,7 +191,7 @@ pub fn compute_metrics(repo: &Path, base_sha: &str, head_sha: &str, files: &[Cha
     Ok(m)
 }
 
-fn count_branches(line: &str) -> usize {
+pub fn count_branches(line: &str) -> usize {
     let trimmed = line.trim();
     if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
         return 0;
@@ -203,6 +205,20 @@ fn count_branches(line: &str) -> usize {
     count += trimmed.matches("&&").count();
     count += trimmed.matches("||").count();
     count
+}
+
+pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize) -> Vec<String> {
+    let range = format!("{base_sha}..{head_sha}");
+    git_stdout(repo, &["log", "--format=%s", &range])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(limit)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usize, end_line: usize) -> Result<String> {

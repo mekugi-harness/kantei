@@ -105,6 +105,102 @@ pub struct UsageSummary {
     pub code_mode_calls: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApproachGateMetrics {
+    pub prod_added_loc: usize,
+    pub prod_deleted_loc: usize,
+    pub prod_net_loc: isize,
+    pub max_file_added_loc: usize,
+    pub max_branch_density: f64,
+    pub custom_mechanism_hits: usize,
+    pub surface_expansion_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachGateDecision {
+    pub triggered: bool,
+    pub override_mode: String, // "auto" | "force_on" | "force_off"
+    pub reasons: Vec<String>,
+    pub metrics: ApproachGateMetrics,
+}
+
+impl Default for ApproachGateDecision {
+    fn default() -> Self {
+        Self {
+            triggered: false,
+            override_mode: "auto".to_string(),
+            reasons: Vec::new(),
+            metrics: ApproachGateMetrics::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachMeta {
+    pub status: String, // "ran" | "gated_out" | "disabled" | "skipped_error"
+    pub gate: ApproachGateDecision,
+    pub candidates_proposed: usize,
+    pub candidates_upheld: usize,
+    pub candidates_dropped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for ApproachMeta {
+    fn default() -> Self {
+        Self {
+            status: "gated_out".to_string(),
+            gate: ApproachGateDecision::default(),
+            candidates_proposed: 0,
+            candidates_upheld: 0,
+            candidates_dropped: 0,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachCurrentCost {
+    pub prod_loc: usize,
+    pub files: Vec<String>,
+    pub complexity_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachProposedAlternative {
+    pub summary: String,
+    pub abstraction_boundary: String,
+    pub grounded_primitives: Vec<String>,
+    pub implementation_sketch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachEstimatedReduction {
+    pub loc_reduction_pct: u32,
+    pub state_reduction_pct: u32,
+    pub eliminates_failure_class: bool,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachSteelmanDefense {
+    pub strongest_defense: String,
+    pub why_alternative_still_wins: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproachFinding {
+    pub id: String,
+    pub blocking: bool,
+    pub problem_statement: String,
+    pub current_approach_cost: ApproachCurrentCost,
+    pub failure_class_risk: String,
+    pub proposed_alternative: ApproachProposedAlternative,
+    pub tradeoffs: Vec<String>,
+    pub estimated_reduction: ApproachEstimatedReduction,
+    pub steelman_defense_considered: ApproachSteelmanDefense,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub schema_version: String,
@@ -116,6 +212,8 @@ pub struct ReviewReport {
     pub doc_and_wording_findings: Vec<DocWordingFinding>,
     pub bloat_candidates: Vec<BloatCandidate>,
     pub rejected_findings: Vec<RejectedFinding>,
+    pub approach_findings: Vec<ApproachFinding>,
+    pub approach_meta: ApproachMeta,
     pub usage: UsageSummary,
 }
 

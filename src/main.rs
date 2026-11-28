@@ -1,3 +1,5 @@
+mod approach;
+mod approach_gate;
 mod auth;
 mod decision_log;
 mod git;
@@ -8,6 +10,7 @@ mod repro;
 mod runner;
 mod types;
 
+use crate::approach_gate::ApproachMode;
 use crate::pipeline::{RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
@@ -34,6 +37,8 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
         #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
         #[arg(long)] no_static_gates: bool,
+        #[arg(long, conflicts_with = "no_approach")] approach: bool,
+        #[arg(long, conflicts_with = "approach")] no_approach: bool,
         #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
         #[arg(long)] falsifier_model: Option<String>,
         #[arg(long)] auditor_model: Option<String>,
@@ -53,17 +58,24 @@ enum Commands {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
+        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, approach, no_approach, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
             let resolved_auth = match auth::resolve_auth(base_url.as_deref()) {
                 Ok(a) => a,
                 Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
+            };
+            let approach_mode = if approach {
+                ApproachMode::ForceOn
+            } else if no_approach {
+                ApproachMode::ForceOff
+            } else {
+                ApproachMode::Auto
             };
             let opts = RunOptions {
                 repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log, kagami_bin,
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
+                no_static_gates, approach_mode, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -104,6 +116,32 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("## Doc & Wording Notes (Non-Blocking)\n\n");
         for d in &r.doc_and_wording_findings {
             out.push_str(&format!("- **{}** {}:{}-{} — {}\n", d.id, d.file, d.lines[0], d.lines[1], d.summary));
+        }
+        out.push('\n');
+    }
+    if !r.approach_findings.is_empty() {
+        out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
+        for a in &r.approach_findings {
+            out.push_str(&format!(
+                "- **{}** — {}\n  - Current cost ({} prod LoC in {}): {}\n  - Failure class risk: {}\n  - Proposed alternative ({}): {} (primitives: {})\n  - Implementation sketch: {}\n  - Trade-offs: {}\n  - Estimated reduction: ~{}% LoC, ~{}% state, eliminates failure class={} — {}\n  - Steelman defense considered: {} -> {}\n",
+                a.id,
+                a.problem_statement,
+                a.current_approach_cost.prod_loc,
+                a.current_approach_cost.files.join(", "),
+                a.current_approach_cost.complexity_summary,
+                a.failure_class_risk,
+                a.proposed_alternative.abstraction_boundary,
+                a.proposed_alternative.summary,
+                a.proposed_alternative.grounded_primitives.join(", "),
+                a.proposed_alternative.implementation_sketch,
+                if a.tradeoffs.is_empty() { "none stated".to_string() } else { a.tradeoffs.join("; ") },
+                a.estimated_reduction.loc_reduction_pct,
+                a.estimated_reduction.state_reduction_pct,
+                a.estimated_reduction.eliminates_failure_class,
+                a.estimated_reduction.rationale,
+                a.steelman_defense_considered.strongest_defense,
+                a.steelman_defense_considered.why_alternative_still_wins,
+            ));
         }
         out.push('\n');
     }
@@ -157,5 +195,12 @@ mod tests {
         assert!(pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Auto));
         assert!(!pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Always));
         assert!(pipeline::is_reachability_trace_allowed("local_control_flow", VerifyReproMode::Never));
+    }
+
+    #[test]
+    fn test_approach_flags_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["kantei", "run", "--approach"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--no-approach"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--approach", "--no-approach"]).is_err());
     }
 }
