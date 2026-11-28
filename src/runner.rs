@@ -85,7 +85,7 @@ pub fn read_only_tool_defs() -> Vec<(&'static str, &'static str)> {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_stage(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
-    enable_code_mode: bool, schema_name: &str, schema: Value, cache_key: String,
+    enable_code_mode: bool, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
 ) -> Result<StageOutput> {
     let runtime_file = write_temp_runtime()?;
     let mut child = Command::new("node").arg(&runtime_file.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("spawn node runtime (requires Node.js >= 22.12)")?;
@@ -105,11 +105,21 @@ pub async fn run_stage(
         },
         instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
-        text_format: Some(TextFormat { name: schema_name.to_string(), schema, strict: true }),
+        text_format: match (schema_name, schema) {
+            (Some(name), Some(s)) => Some(TextFormat { name: name.to_string(), schema: s, strict: true }),
+            _ => None,
+        },
     };
     let start_line = serde_json::to_string(&start)? + "\n";
     stdin.write_all(start_line.as_bytes()).await?;
     stdin.flush().await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if stdin.write_all(msg.as_bytes()).await.is_err() { break; }
+            if stdin.flush().await.is_err() { break; }
+        }
+    });
     let mut reader = BufReader::new(stdout).lines();
     let mut usage = UsageSummary { stage_calls: 1, ..Default::default() };
     let mut final_text: Option<String> = None;
@@ -122,11 +132,16 @@ pub async fn run_stage(
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
                     let ctx_clone = Arc::clone(&ctx);
-                    let res = tokio::task::spawn_blocking(move || dispatch_tool(&ctx_clone, &name, &args)).await.unwrap_or_else(|e| Err(format!("tool worker panicked: {e}")));
-                    let reply = match res { Ok(val) => json!({ "id": id, "result": val }), Err(err) => json!({ "id": id, "error": err }) };
-                    let msg = serde_json::to_string(&reply)? + "\n";
-                    stdin.write_all(msg.as_bytes()).await?;
-                    stdin.flush().await?;
+                    let tx_clone = tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || dispatch_tool(&ctx_clone, &name, &args))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("tool worker panicked: {e}")));
+                        let reply = match res { Ok(val) => json!({ "id": id, "result": val }), Err(err) => json!({ "id": id, "error": err }) };
+                        if let Ok(line) = serde_json::to_string(&reply) {
+                            let _ = tx_clone.send(line + "\n");
+                        }
+                    });
                 }
                 RuntimeEvent::Usage { usage: u } => {
                     let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
@@ -144,6 +159,8 @@ pub async fn run_stage(
         }
         Ok::<(), anyhow::Error>(())
     }).await;
+    drop(tx);
+    writer_task.abort();
     let _ = child.kill().await;
     let mut stderr_buf = String::new();
     let _ = tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(stderr), &mut stderr_buf).await;

@@ -32,6 +32,7 @@ enum Commands {
         #[arg(long, value_enum, default_value = "json")] format: OutputFormat,
         #[arg(long, value_enum, default_value = "auto")] verify_repro: ReproArg,
         #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
+        #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
         #[arg(long)] no_static_gates: bool,
         #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
         #[arg(long)] falsifier_model: Option<String>,
@@ -52,7 +53,7 @@ enum Commands {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
+        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
             let resolved_auth = match auth::resolve_auth(base_url.as_deref()) {
                 Ok(a) => a,
                 Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
@@ -61,6 +62,7 @@ async fn main() -> ExitCode {
                 repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log, kagami_bin,
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
+                sandbox_image,
                 no_static_gates, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
             };
             match pipeline::run_review(opts).await {

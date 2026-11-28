@@ -30,6 +30,7 @@ pub struct RunOptions {
     pub kagami_bin: Option<String>,
     pub verify_repro: VerifyReproMode,
     pub sandbox: SandboxMode,
+    pub sandbox_image: String,
     pub no_static_gates: bool,
     pub model: String,
     pub falsifier_model: Option<String>,
@@ -53,7 +54,7 @@ struct CriticResponse { candidates: Vec<CriticCandidate>, doc_and_wording_findin
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
     decision: String, rejection_reason: String, notes: String,
-    proof_type: String, evidence: String, test_patch: String, test_command: String,
+    proof_type: String, evidence: String, test_patch: String,
 }
 #[derive(Debug, Deserialize)]
 struct AuditorCandidate {
@@ -104,7 +105,25 @@ fn is_generated_or_lock(path: &str) -> bool {
         || path.ends_with("dist/runtime.mjs")
 }
 
+fn extract_json_object(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```json")
+        && let Some(end) = rest.rfind("```")
+    {
+        return rest[..end].trim();
+    } else if let Some(rest) = s.strip_prefix("```")
+        && let Some(end) = rest.rfind("```")
+    {
+        return rest[..end].trim();
+    }
+    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}')) && end > start {
+        return &s[start..=end];
+    }
+    s
+}
+
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
+    let run_deadline = std::time::Instant::now() + Duration::from_secs(opts.timeout_secs.max(30));
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
     let base_sha = git::rev_parse(&opts.repo, &base_ref).with_context(|| format!("resolve base ref {base_ref}"))?;
     let head_sha = git::rev_parse(&opts.repo, &opts.head_ref).with_context(|| format!("resolve head ref {}", opts.head_ref))?;
@@ -158,12 +177,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let shared_diff_prefix = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
 
     // Stage 1: Scoped Critic (blind to pr_context and decision_log)
-    let critic_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}", prompts::CRITIC_INSTRUCTIONS);
-    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: opts.timeout_secs * 1000 };
-    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), critic_input, true, "critic_output", prompts::critic_schema(), shared_cache_key.clone()).await.context("critic stage failed")?;
+    let critic_schema_str = serde_json::to_string(&prompts::critic_schema())?;
+    let critic_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{critic_schema_str}", prompts::CRITIC_INSTRUCTIONS);
+    let remaining_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(15_000) as u64;
+    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: remaining_ms };
+    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), critic_input, true, None, None, shared_cache_key.clone()).await.context("critic stage failed")?;
     add_usage(&mut total_usage, &critic_out.usage);
     let mut had_stage_error = critic_out.budget_exhausted;
-    let critic_parsed: CriticResponse = serde_json::from_str(&critic_out.text).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
+    let critic_parsed: CriticResponse = serde_json::from_str(extract_json_object(&critic_out.text)).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
     let doc_findings: Vec<DocWordingFinding> = critic_parsed.doc_and_wording_findings.into_iter().enumerate().map(|(i, d)| DocWordingFinding { id: format!("D-{:03}", i + 1), file: d.file, lines: d.lines, summary: d.summary }).collect();
 
     let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
@@ -183,22 +204,28 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Stage 2: Parallel Per-Finding Skeptical Falsifier
     let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
-    let falsifier_cfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model, thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: opts.timeout_secs * 1000 };
+    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
     let decision_log_json = serde_json::to_string_pretty(&dlog)?;
     let mut handles = Vec::new();
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     for (idx, cand) in capped_candidates.into_iter().enumerate() {
         let permit = sem.clone().acquire_owned().await?;
-        let fcfg = falsifier_cfg.clone();
+        let rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+        if rem_ms < 5_000 {
+            had_stage_error = true;
+            break;
+        }
+        let fcfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: rem_ms };
         let rctx = Arc::clone(&read_ctx);
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
         let diff_prefix = shared_diff_prefix.clone();
         let ckey = shared_cache_key.clone();
+        let fschema = falsifier_schema_str.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let f_input = format!("{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}", prompts::FALSIFIER_INSTRUCTIONS, cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
-            let out = runner::run_stage(&fcfg, rctx, prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), f_input, true, "falsifier_output", prompts::falsifier_schema(), ckey).await;
+            let f_input = format!("{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}", prompts::FALSIFIER_INSTRUCTIONS, cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
+            let out = runner::run_stage(&fcfg, rctx, prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), f_input, true, None, None, ckey).await;
             (cand, out)
         }));
     }
@@ -221,7 +248,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         };
         add_usage(&mut total_usage, &out.usage);
         if out.budget_exhausted { had_stage_error = true; }
-        let parsed: FalsifierResponse = match serde_json::from_str(&out.text) {
+        let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
             Ok(p) => p,
             Err(e) => {
                 had_stage_error = true;
@@ -239,9 +266,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             match opts.verify_repro {
                 VerifyReproMode::Never => ("repro_test".to_string(), false, parsed.evidence, None),
                 VerifyReproMode::Auto | VerifyReproMode::Always => {
-                    let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone(), test_command: if parsed.test_command.trim().is_empty() { None } else { Some(parsed.test_command.clone()) } };
+                    let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone() };
                     let repo_c = opts.repo.clone(); let bsha = base_sha.clone(); let hsha = head_sha.clone(); let sb = opts.sandbox;
-                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, Duration::from_secs(90))).await?;
+                    let sb_img = opts.sandbox_image.clone();
+                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, &sb_img, Duration::from_secs(90))).await?;
                     if outcome.verified {
                         ("repro_test".to_string(), true, outcome.evidence, None)
                     } else {
@@ -254,9 +282,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
             if !is_reachability_trace_allowed(&cand.channel, opts.verify_repro) {
                 ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("channel {} requires an executable repro_test under current --verify-repro mode", cand.channel)))
+            } else if !git::file_exists_at_ref(&opts.repo, &head_sha, &cand.file) {
+                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("cited file {} does not exist at head", cand.file)))
             } else {
-                // Reachability traces are statically traced (verified=false when --verify-repro never)
-                ("reachability_trace".to_string(), opts.verify_repro != VerifyReproMode::Never, parsed.evidence, None)
+                // Reachability traces are statically traced (only executable repro_test sets verified=true)
+                ("reachability_trace".to_string(), false, parsed.evidence, None)
             }
         } else {
             ("reachability_trace".to_string(), false, String::new(), Some("missing concrete proof".to_string()))
@@ -272,12 +302,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
-    let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: opts.timeout_secs * 1000 };
-    let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
+    let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
+    let aud_rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(15_000) as u64;
+    let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: aud_rem_ms };
+    let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
     let mut bloat_candidates = Vec::new();
-    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, "auditor_output", prompts::auditor_schema(), shared_cache_key).await {
+    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, None, None, shared_cache_key).await {
         add_usage(&mut total_usage, &aud_out.usage);
-        if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(&aud_out.text) {
+        if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
             bloat_candidates = parsed.bloat_candidates.into_iter().enumerate().map(|(i, b)| BloatCandidate { id: format!("B-{:03}", i + 1), source: b.source, file: b.file, lines: b.lines, kind: b.kind, rationale: b.rationale, estimated_loc_saved: b.estimated_loc_saved }).collect();
         }
     }
@@ -285,10 +317,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         decision_log::append_round_entries(&mut dlog, metrics.prod_lines_added, new_log_entries);
         decision_log::save(p, &dlog)?;
     }
-    let verdict = if !blocking_findings.is_empty() {
-        Verdict::Blocking
-    } else if had_stage_error {
+    let verdict = if had_stage_error {
         Verdict::Incomplete
+    } else if !blocking_findings.is_empty() {
+        Verdict::Blocking
     } else {
         Verdict::Clean
     };

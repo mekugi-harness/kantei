@@ -27,6 +27,9 @@ struct CodexTokens {
 }
 
 pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
+    let custom_non_codex = base_url_override
+        .is_some_and(|u| !u.starts_with("https://chatgpt.com"));
+
     if let Some(auth_path) = codex_auth_path()
         && auth_path.exists()
     {
@@ -34,7 +37,8 @@ pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
             .with_context(|| format!("read {}", auth_path.display()))?;
         let parsed: CodexAuthFile = serde_json::from_str(&raw)
             .with_context(|| format!("parse {}", auth_path.display()))?;
-        if let Some(tokens) = parsed.tokens
+        if !custom_non_codex
+            && let Some(tokens) = parsed.tokens
             && let Some(access_token) = tokens.access_token.filter(|s| !s.trim().is_empty())
         {
             return Ok(ResolvedAuth {

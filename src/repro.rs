@@ -18,7 +18,6 @@ pub struct ReproProposal {
     pub finding_id: String,
     pub target_file: String,
     pub test_patch: String,
-    pub test_command: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +43,12 @@ impl Drop for ContainerGuard {
     }
 }
 
-pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &ReproProposal, sandbox: SandboxMode, timeout: Duration) -> ReproOutcome {
+pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &ReproProposal, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration) -> ReproOutcome {
     if proposal.test_patch.trim().is_empty() {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
     }
+    let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let repo = repo.as_path();
     let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
     let effective_sandbox = resolve_effective_sandbox(sandbox, is_ci);
     let run_id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -63,10 +64,11 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
     if let Err(e) = apply_patch(&head_guard.path, &proposal.test_patch) {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
-    let Some(cmd_str) = proposal.test_command.clone().filter(|s| !s.trim().is_empty()).or_else(|| discover_targeted_test_cmd(&head_guard.path, &proposal.target_file)) else {
+    // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
+    let Some(cmd_str) = discover_targeted_test_cmd(&head_guard.path, &proposal.target_file) else {
         return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
-    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, timeout, &format!("kantei-{run_id}-head"));
+    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-head"));
     if head_res.infra_or_compile_error {
         return ReproOutcome { verified: false, infra_error: head_res.infra_error, evidence: head_res.excerpt, failure_reason: Some("repro failed to compile or hit infra/timeout/OOM error on head".into()) };
     }
@@ -92,9 +94,11 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
             };
         }
     } else {
-        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, timeout, &format!("kantei-{run_id}-base"));
+        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-base"));
         if base_res.exit_code == 0 {
             "passed on base".to_string()
+        } else if base_res.infra_or_compile_error && !base_res.infra_error && !file_exists_at_ref(repo, base_sha, &proposal.target_file) {
+            "inapplicable_new_code (target file absent on base; standalone repro references new code)".to_string()
         } else {
             return ReproOutcome {
                 verified: false,
@@ -183,7 +187,7 @@ fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 struct CmdRunResult { exit_code: i32, excerpt: String, infra_or_compile_error: bool, infra_error: bool }
 
-fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, timeout: Duration, container_name: &str) -> CmdRunResult {
+fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
     let secs = timeout.as_secs().max(5).to_string();
     let mut oom_killed = false;
     let output = match sandbox {
@@ -193,7 +197,7 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, timeou
                 "run", "--name", container_name, "--network", "none", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "4g",
                 "-v", &format!("{}:/work:rw", worktree.display()), "-w", "/work",
-                "ubuntu:24.04", "timeout", &secs, "sh", "-c", cmd_str,
+                sandbox_image, "timeout", &secs, "sh", "-c", cmd_str,
             ]).output();
             if let Ok(insp) = Command::new("docker").args(["inspect", "--format", "{{.State.OOMKilled}}", container_name]).output() {
                 oom_killed = String::from_utf8_lossy(&insp.stdout).trim() == "true";

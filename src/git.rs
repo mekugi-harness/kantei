@@ -71,27 +71,44 @@ pub fn is_test_path(path: &str) -> bool {
 
 pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
     let range = format!("{base_sha}..{head_sha}");
-    let status_out = git_stdout(repo, &["diff", "--name-status", &range])?;
-    let numstat_out = git_stdout(repo, &["diff", "--numstat", &range])?;
+    let status_out = git_stdout(repo, &["diff", "--name-status", "-z", &range])?;
+    let numstat_out = git_stdout(repo, &["diff", "--numstat", "-z", &range])?;
 
     let mut statuses = std::collections::HashMap::new();
-    for line in status_out.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 2 {
-            let path = parts.last().unwrap().to_string();
-            statuses.insert(path, parts[0].to_string());
+    let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
+    while let Some(code) = st_tokens.next() {
+        let is_rename_or_copy = code.starts_with('R') || code.starts_with('C');
+        if is_rename_or_copy {
+            let _old = st_tokens.next();
+            if let Some(new_path) = st_tokens.next() {
+                statuses.insert(new_path.to_string(), code.to_string());
+            }
+        } else if let Some(path) = st_tokens.next() {
+            statuses.insert(path.to_string(), code.to_string());
         }
     }
 
     let mut files = Vec::new();
-    for line in numstat_out.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
+    let mut ns_tokens = numstat_out.split('\0');
+    while let Some(entry) = ns_tokens.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = entry.split('\t').collect();
         if parts.len() < 3 {
             continue;
         }
         let added = parts[0].parse::<usize>().unwrap_or(0);
         let deleted = parts[1].parse::<usize>().unwrap_or(0);
-        let path = parts[2].to_string();
+        let path = if parts[2].is_empty() {
+            let _old = ns_tokens.next();
+            match ns_tokens.next() {
+                Some(new_p) => new_p.to_string(),
+                None => continue,
+            }
+        } else {
+            parts[2].to_string()
+        };
         let status = statuses.get(&path).cloned().unwrap_or_else(|| "M".to_string());
         files.push(ChangedFile {
             is_test: is_test_path(&path),
@@ -102,6 +119,16 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
         });
     }
     Ok(files)
+}
+
+pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{git_ref}:{path}")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>, max_bytes: usize) -> Result<String> {
