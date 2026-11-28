@@ -34,7 +34,7 @@ enum Commands {
         /// Output format for the diagnostics report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
-        /// Path to the target git repository (used to check .kantei.toml UI config)
+        /// Path to the target git repository (used to resolve local Playwright packages)
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
@@ -45,7 +45,7 @@ struct RunArgs {
     /// Path to the target git repository
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Base git ref for comparison (defaults to repository default branch)
+    /// Base git ref for comparison (defaults to origin/HEAD, main, master, or HEAD~1)
     #[arg(long)]
     base: Option<String>,
     /// Head git ref for comparison
@@ -72,7 +72,7 @@ struct RunArgs {
     /// Docker image used when running repro verification in container mode
     #[arg(long, default_value = "ubuntu:24.04")]
     sandbox_image: String,
-    /// Skip repository static checks
+    /// Mark repository static gates as skipped in the report
     #[arg(long)]
     no_static_gates: bool,
     /// Skip Playwright browser UI/UX checks even when UI files changed
@@ -99,16 +99,16 @@ struct RunArgs {
     /// Provider service tier (fast maps to OpenAI priority)
     #[arg(long, value_enum, default_value = "fast")]
     service_tier: ServiceTierArg,
-    /// Maximum tool-call steps allowed for the Critic stage
+    /// Maximum model turns allowed for the Critic stage
     #[arg(long, default_value_t = 12)]
     max_critic_steps: usize,
-    /// Maximum tool-call steps allowed per Falsifier evaluation
+    /// Maximum model turns allowed per Falsifier evaluation
     #[arg(long, default_value_t = 8)]
     max_falsifier_steps: usize,
-    /// Total wall-clock budget in seconds for the review run (minimum 30)
+    /// Target wall-clock budget in seconds for the review run (minimum 30; soft budget)
     #[arg(long, default_value_t = 180)]
     timeout_secs: u64,
-    /// Override the LLM API base URL (defaults to ChatGPT Codex backend or OPENAI_BASE_URL)
+    /// Override the LLM API base URL (defaults to ChatGPT Codex backend, OpenAI API, or OPENAI_BASE_URL)
     #[arg(long)]
     base_url: Option<String>,
 }
