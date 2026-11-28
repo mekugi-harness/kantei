@@ -39,11 +39,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.6`)
+## 3. JSON Output Schema (`v0.7`)
 
 ```json
 {
-  "schema_version": "0.6",
+  "schema_version": "0.7",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -62,7 +62,7 @@ kantei run [options]
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",
   "static_gates": {
-    "status": "passed | failed | skipped",
+    "status": "passed | failed | skipped | not_configured",
     "checks": []
   },
   "diff_metrics": {
@@ -86,7 +86,7 @@ kantei run [options]
       "lines": [10, 24],
       "summary": "Concrete defect description",
       "proof": {
-        "type": "repro_test | reachability_trace",
+        "type": "repro_test | reachability_trace | static_gate",
         "verified": true,
         "evidence": "Failing test command + output OR entry_point -> call_path -> failing_state"
       },
@@ -133,7 +133,21 @@ kantei run [options]
       "summary": "Dropped candidate finding",
       "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
     }
-  ]
+  ],
+  "coverage": {
+    "shards_total": 1,
+    "shards_completed": 1,
+    "prod_files_included": 0,
+    "truncated_prod_files": [],
+    "excluded_generated_files": [],
+    "stage_diagnostics": [
+      {
+        "stage": "advisory_critic",
+        "status": "ok | error | skipped",
+        "message": ""
+      }
+    ]
+  }
 }
 ```
 

@@ -504,6 +504,7 @@ pub async fn run_approach_pipeline(
     round_number: usize,
     prod_lines_added: usize,
     overall_deadline: Instant,
+    llm_sem: Arc<tokio::sync::Semaphore>,
 ) -> ApproachOutcome {
     let mut total_usage = UsageSummary::default();
     let approach_deadline =
@@ -522,6 +523,7 @@ pub async fn run_approach_pipeline(
         round_number,
         prod_lines_added,
         approach_deadline,
+        llm_sem,
         &mut total_usage,
     )
     .await;
@@ -583,6 +585,7 @@ async fn run_approach_inner(
     round_number: usize,
     prod_lines_added: usize,
     approach_deadline: Instant,
+    llm_sem: Arc<tokio::sync::Semaphore>,
     total_usage: &mut UsageSummary,
 ) -> Result<(Vec<ApproachFinding>, usize, usize, Vec<DecisionEntry>, bool)> {
     let mut packet = build_context_packet(
@@ -614,19 +617,22 @@ async fn run_approach_inner(
         "Gate Reasons: {:?}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
         gate_eval.decision.reasons
     );
-    let stage_a_out = runner::run_stage_with_profile(
-        &stage_a_cfg,
-        Arc::clone(&read_ctx),
-        STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
-        stage_a_input,
-        true,
-        ToolProfile::ApproachStageA,
-        None,
-        None,
-        format!("kantei-approach-a-{}", read_ctx.head_sha),
-    )
-    .await
-    .context("Approach Challenger Stage A failed")?;
+    let stage_a_out = {
+        let _permit = llm_sem.clone().acquire_owned().await?;
+        runner::run_stage_with_profile(
+            &stage_a_cfg,
+            Arc::clone(&read_ctx),
+            STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
+            stage_a_input,
+            true,
+            ToolProfile::ApproachStageA,
+            None,
+            None,
+            format!("kantei-approach-a-{}", read_ctx.head_sha),
+        )
+        .await
+        .context("Approach Challenger Stage A failed")?
+    };
     add_usage(total_usage, &stage_a_out.usage);
     let mut had_err = stage_a_out.budget_exhausted;
 
@@ -663,7 +669,12 @@ async fn run_approach_inner(
         let sb_schema = schema_b_str.clone();
         let cand_json = serde_json::to_string_pretty(&cand)?;
         let head_sha = read_ctx.head_sha.clone();
+        let sem_b = Arc::clone(&llm_sem);
         handles.push(tokio::spawn(async move {
+            let _permit = match sem_b.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => return (cand, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
+            };
             let input_b = format!(
                 "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
             );

@@ -68,7 +68,8 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
     let Some(cmd_str) = discover_targeted_test_cmd(&head_guard.path, &proposal.target_file) else {
         return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
-    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-head"));
+    let head_container = container_name(run_id, &proposal.finding_id, "head");
+    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &head_container);
     if head_res.infra_or_compile_error {
         return ReproOutcome { verified: false, infra_error: head_res.infra_error, evidence: head_res.excerpt, failure_reason: Some("repro failed to compile or hit infra/timeout/OOM error on head".into()) };
     }
@@ -94,7 +95,8 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
             };
         }
     } else {
-        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &format!("kantei-{run_id}-base"));
+        let base_container = container_name(run_id, &proposal.finding_id, "base");
+        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &base_container);
         if base_res.exit_code == 0 {
             "passed on base".to_string()
         } else if base_res.infra_or_compile_error && !base_res.infra_error && !file_exists_at_ref(repo, base_sha, &proposal.target_file) {
@@ -122,6 +124,10 @@ fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
 
 fn sanitize_id(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+pub fn container_name(run_id: u128, finding_id: &str, side: &str) -> String {
+    format!("kantei-{run_id}-{}-{side}", sanitize_id(finding_id))
 }
 
 fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
@@ -226,5 +232,22 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error }
         }
         Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_container_name_includes_sanitized_finding_id() {
+        let a = container_name(1700000000, "F-001", "head");
+        let b = container_name(1700000000, "F-002", "head");
+        let c = container_name(1700000000, "F-001", "base");
+        assert_eq!(a, "kantei-1700000000-F_001-head");
+        assert_eq!(b, "kantei-1700000000-F_002-head");
+        assert_eq!(c, "kantei-1700000000-F_001-base");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }

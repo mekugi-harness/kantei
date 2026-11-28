@@ -1,6 +1,7 @@
 mod approach;
 mod approach_gate;
 mod auth;
+mod config;
 mod decision_log;
 mod doctor;
 mod git;
@@ -9,6 +10,8 @@ mod pipeline;
 mod prompts;
 mod repro;
 mod runner;
+mod shard;
+mod static_gates;
 mod types;
 mod ui;
 
@@ -224,7 +227,7 @@ async fn main() -> ExitCode {
 fn render_markdown(r: &ReviewReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n",
+        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n",
         r.verdict,
         r.target.base_ref,
         r.target.head_ref,
@@ -244,11 +247,43 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.diff_metrics.test_lines_added,
         r.diff_metrics.test_lines_deleted,
         r.diff_metrics.branch_delta,
+        r.coverage.shards_completed,
+        r.coverage.shards_total,
+        r.coverage.prod_files_included,
+        r.coverage.truncated_prod_files.len(),
+        r.coverage.excluded_generated_files.len(),
         r.usage.total_tokens,
         r.usage.cached_input_tokens,
         r.usage.stage_calls,
         r.usage.code_mode_calls,
     ));
+    if !r.static_gates.checks.is_empty() {
+        out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
+        for c in &r.static_gates.checks {
+            let icon = if c.passed { "PASS" } else { "FAIL" };
+            out.push_str(&format!("- **[{}] {}** (`{}`) — exit {}\n", icon, c.name, c.command, c.exit_code));
+        }
+        out.push('\n');
+    }
+    let non_ok_diags: Vec<_> = r
+        .coverage
+        .stage_diagnostics
+        .iter()
+        .filter(|d| d.status != "ok")
+        .collect();
+    if !r.coverage.truncated_prod_files.is_empty() || !non_ok_diags.is_empty() {
+        out.push_str("### Coverage & Stage Diagnostics\n\n");
+        if !r.coverage.truncated_prod_files.is_empty() {
+            out.push_str(&format!(
+                "- Truncated prod files: {}\n",
+                r.coverage.truncated_prod_files.join(", ")
+            ));
+        }
+        for d in non_ok_diags {
+            out.push_str(&format!("- **{} [{}]**: {}\n", d.stage, d.status, d.message));
+        }
+        out.push('\n');
+    }
     if !r.blocking_findings.is_empty() {
         out.push_str("## Blocking Findings\n\n");
         for f in &r.blocking_findings {
@@ -402,7 +437,7 @@ mod tests {
     #[test]
     fn test_render_markdown_ui_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.6".to_string(),
+            schema_version: "0.7".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -432,6 +467,7 @@ mod tests {
             approach_meta: crate::types::ApproachMeta::default(),
             ui_findings: vec![],
             ui_meta: crate::types::UiMeta::default(),
+            coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
         assert!(!render_markdown(&report).contains("### UI & Browser Checks"));
@@ -453,7 +489,7 @@ mod tests {
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.6".to_string(),
+            schema_version: "0.7".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -483,6 +519,7 @@ mod tests {
             approach_meta: crate::types::ApproachMeta::default(),
             ui_findings: vec![],
             ui_meta: crate::types::UiMeta::default(),
+            coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
         assert!(!render_markdown(&report).contains("### Performance & Hot-Path Notes (Advisory — Non-Blocking)"));
@@ -551,9 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn test_review_report_v05_routing_serialization() {
+    fn test_review_report_v07_serialization_and_coverage_markdown() {
         let report = ReviewReport {
-            schema_version: "0.6".to_string(),
+            schema_version: "0.7".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -575,21 +612,41 @@ mod tests {
             approach_meta: crate::types::ApproachMeta::default(),
             ui_findings: vec![],
             ui_meta: crate::types::UiMeta::default(),
+            coverage: crate::types::CoverageSummary {
+                shards_total: 2,
+                shards_completed: 2,
+                prod_files_included: 5,
+                truncated_prod_files: vec![],
+                excluded_generated_files: vec!["Cargo.lock".to_string()],
+                stage_diagnostics: vec![crate::types::StageDiagnostic {
+                    stage: "advisory_critic".to_string(),
+                    status: "error".to_string(),
+                    message: "timeout".to_string(),
+                }],
+            },
             usage: crate::types::UsageSummary::default(),
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.6");
+        assert_eq!(json["schema_version"], "0.7");
         assert_eq!(json["routing"]["critic_model"], "gpt-6.1-terra");
         assert_eq!(json["routing"]["critic_effort"], "xhigh");
         assert_eq!(json["routing"]["falsifier_effort"], "xhigh");
         assert_eq!(json["routing"]["auditor_effort"], "low");
         assert_eq!(json["routing"]["service_tier"], "fast");
+        assert_eq!(json["coverage"]["shards_total"], 2);
+        assert_eq!(json["coverage"]["shards_completed"], 2);
+        assert_eq!(json["coverage"]["prod_files_included"], 5);
+        assert_eq!(json["coverage"]["excluded_generated_files"][0], "Cargo.lock");
+        let md = render_markdown(&report);
+        assert!(md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)"));
+        assert!(md.contains("### Coverage & Stage Diagnostics"));
+        assert!(md.contains("advisory_critic [error]"));
     }
 
     #[test]
     fn test_render_markdown_test_quality_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.6".to_string(),
+            schema_version: "0.7".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -611,6 +668,7 @@ mod tests {
             approach_meta: crate::types::ApproachMeta::default(),
             ui_findings: vec![],
             ui_meta: crate::types::UiMeta::default(),
+            coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
         assert!(!render_markdown(&report).contains("### Test Quality Notes (Advisory — Non-Blocking)"));
