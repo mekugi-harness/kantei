@@ -53,7 +53,7 @@ Before computing structural signals, the Rust core strips non-production noise f
 
 - Test files (using existing `prod_*` vs. `test_*` classification).
 - Lockfiles, vendored/generated assets, snapshots, docs (`*.md`), and pure formatting/config changes.
-- Pure file moves/renames (`git diff -M90%` similarity `>= 90%`).
+- Pure file moves/renames with zero content edits (`R100` / 100% similarity only; edited renames keep their added/deleted hunks).
 
 If `prod_added_loc == 0` after stripping, or if `prod_net_loc < 0` with zero Signal 3 hits, the gate immediately returns `triggered: false`.
 
@@ -119,12 +119,12 @@ Promoted findings are emitted under a dedicated top-level `approach_findings[]` 
 - `failure_class_risk` (string): Structural failure class inherent to the current abstraction boundary.
 - `proposed_alternative` (`{ summary, abstraction_boundary, grounded_primitives[], implementation_sketch }`): Concrete simpler design grounded in verified repo/OS/ecosystem primitives.
 - `tradeoffs` (`string[]`): Honest limitations or UX/capability trade-offs.
-- `estimated_reduction` (`{ loc_reduction_pct, eliminates_failure_class, rationale }`): Rust core enforces `loc_reduction_pct >= 50 || eliminates_failure_class == true`.
+- `estimated_reduction` (`{ loc_reduction_pct, state_reduction_pct, eliminates_failure_class, rationale }`): Rust core enforces `loc_reduction_pct >= 50 || state_reduction_pct >= 50 || eliminates_failure_class == true`.
 - `steelman_defense_considered` (`{ strongest_defense, why_alternative_still_wins }`): Strongest defense of the PR author's design and why the alternative still wins.
 
 ## 6. Calibration Criteria
 
-Before enabling the Approach Challenger by default, it must pass the extended `mekugi` golden suite across 3 consecutive runs:
+Before enabling the Approach Challenger by default, it must pass the extended `mekugi` golden suite (pinning additional revisions for `#10`, `#54`, `#46`, and `#13` alongside the existing v0.1 cases in `BENCHMARK-golden-suite.md`) across 3 consecutive runs:
 
 | PR | Role | Expected Gate | Expected Outcome |
 | :--- | :--- | :--- | :--- |
