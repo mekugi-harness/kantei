@@ -16,6 +16,14 @@
     "quickjs-emscripten-core": "0.32.0",
     "zod": "^4.6.7"
   },
+  "peerDependencies": {
+    "playwright-core": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "esbuild": "0.28.2",

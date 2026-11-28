@@ -63,8 +63,11 @@ pub fn is_test_path(path: &str) -> bool {
         || p.ends_with(".test.ts")
         || p.ends_with(".test.tsx")
         || p.ends_with(".test.js")
+        || p.ends_with(".test.jsx")
         || p.ends_with(".spec.ts")
+        || p.ends_with(".spec.tsx")
         || p.ends_with(".spec.js")
+        || p.ends_with(".spec.jsx")
         || p.ends_with("_test.py")
         || p.starts_with("test_")
 }

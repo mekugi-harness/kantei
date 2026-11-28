@@ -28,6 +28,7 @@ Bare adversarial review by prompting creates a one-way additive ratchet: reviewe
 
 - [SPEC-0001: Product & Architecture](docs/SPEC-0001-product-and-architecture.md) — Intent, scope, `kagami` boundary, non-goals, user journeys, pipeline stages, and calibration strategy.
 - [SPEC-0002: Approach Challenger Pipeline](docs/SPEC-0002-approach-challenger.md) — Zoom-out, trigger-gated architectural design review pipeline with Steelman Falsifier.
+- [SPEC-0003: `kantei doctor` & Browser UI/UX Phase](docs/SPEC-0003-doctor-and-browser-ui.md) — Single-pass host prerequisite diagnostics, `.kantei.toml` `[ui]` config, Stage-0 fail-fast preflight, and Playwright DOM/UX checks.
 - [CONTRACT: CLI & Output Schema](docs/CONTRACT-cli-and-output.md) — Planned CLI interface, JSON verdict schema, proof invariants, and exit codes.
 - [ADR-0001: Critic/Falsifier Model Routing & Independence](docs/ADR-0001-critic-falsifier-routing.md) — Cross-family routing, context asymmetry, channel proof tax, runaway guards, and decision-log schema.
 - [ADR-0002: Repro Sandboxing & Polyglot Test Discovery](docs/ADR-0002-repro-sandboxing-and-execution.md) — Two-tier `./.worktrees` vs. Docker isolation, polyglot targeted test runners, and differential proof verification.

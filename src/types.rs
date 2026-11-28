@@ -202,6 +202,37 @@ pub struct ApproachFinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiFinding {
+    pub id: String,
+    pub kind: String, // "console_error" | "page_error" | "failed_request" | "horizontal_overflow" | "clipped_control" | "low_contrast"
+    pub severity: String,
+    pub route: String,
+    pub viewport: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiMeta {
+    pub status: String, // "skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" | "ran"
+    pub routes_checked: usize,
+    pub viewports_checked: usize,
+}
+
+impl Default for UiMeta {
+    fn default() -> Self {
+        Self {
+            status: "skipped_no_ui_changes".to_string(),
+            routes_checked: 0,
+            viewports_checked: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub schema_version: String,
     pub target: TargetInfo,
@@ -214,6 +245,8 @@ pub struct ReviewReport {
     pub rejected_findings: Vec<RejectedFinding>,
     pub approach_findings: Vec<ApproachFinding>,
     pub approach_meta: ApproachMeta,
+    pub ui_findings: Vec<UiFinding>,
+    pub ui_meta: UiMeta,
     pub usage: UsageSummary,
 }
 
