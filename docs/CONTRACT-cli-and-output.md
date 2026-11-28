@@ -53,9 +53,11 @@ kantei run [options]
   },
   "routing": {
     "critic_model": "gpt-6.1-terra",
+    "critic_effort": "xhigh",
     "falsifier_model": "gpt-6.1-terra",
+    "falsifier_effort": "xhigh",
     "auditor_model": "gpt-6.1-terra",
-    "thinking_effort": "xhigh",
+    "auditor_effort": "low",
     "service_tier": "fast"
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",
