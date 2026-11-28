@@ -2,6 +2,7 @@ mod approach;
 mod approach_gate;
 mod auth;
 mod decision_log;
+mod doctor;
 mod git;
 mod kagami;
 mod pipeline;
@@ -9,12 +10,13 @@ mod prompts;
 mod repro;
 mod runner;
 mod types;
+mod ui;
 
 use crate::approach_gate::ApproachMode;
-use crate::pipeline::{RunOptions, VerifyReproMode};
+use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -25,29 +27,38 @@ struct Cli { #[command(subcommand)] command: Commands }
 #[derive(Subcommand)]
 enum Commands {
     /// Review a git diff range (base..head) read-only and emit a structured verdict
-    Run {
+    Run(Box<RunArgs>),
+    /// Check host prerequisites (git, node, auth, kagami, docker, Playwright/Chromium)
+    Doctor {
+        #[arg(long, value_enum, default_value = "markdown")] format: OutputFormat,
         #[arg(long, default_value = ".")] repo: PathBuf,
-        #[arg(long)] base: Option<String>,
-        #[arg(long, default_value = "HEAD")] head: String,
-        #[arg(long)] pr_context: Option<PathBuf>,
-        #[arg(long)] decision_log: Option<PathBuf>,
-        #[arg(long)] kagami_bin: Option<String>,
-        #[arg(long, value_enum, default_value = "json")] format: OutputFormat,
-        #[arg(long, value_enum, default_value = "auto")] verify_repro: ReproArg,
-        #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
-        #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
-        #[arg(long)] no_static_gates: bool,
-        #[arg(long, conflicts_with = "no_approach")] approach: bool,
-        #[arg(long, conflicts_with = "approach")] no_approach: bool,
-        #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
-        #[arg(long)] falsifier_model: Option<String>,
-        #[arg(long)] auditor_model: Option<String>,
-        #[arg(long, default_value = "medium")] thinking_effort: String,
-        #[arg(long, default_value_t = 12)] max_critic_steps: usize,
-        #[arg(long, default_value_t = 8)] max_falsifier_steps: usize,
-        #[arg(long, default_value_t = 180)] timeout_secs: u64,
-        #[arg(long)] base_url: Option<String>,
     },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[arg(long, default_value = ".")] repo: PathBuf,
+    #[arg(long)] base: Option<String>,
+    #[arg(long, default_value = "HEAD")] head: String,
+    #[arg(long)] pr_context: Option<PathBuf>,
+    #[arg(long)] decision_log: Option<PathBuf>,
+    #[arg(long)] kagami_bin: Option<String>,
+    #[arg(long, value_enum, default_value = "json")] format: OutputFormat,
+    #[arg(long, value_enum, default_value = "auto")] verify_repro: ReproArg,
+    #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
+    #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
+    #[arg(long)] no_static_gates: bool,
+    #[arg(long)] skip_browser: bool,
+    #[arg(long, conflicts_with = "no_approach")] approach: bool,
+    #[arg(long, conflicts_with = "approach")] no_approach: bool,
+    #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
+    #[arg(long)] falsifier_model: Option<String>,
+    #[arg(long)] auditor_model: Option<String>,
+    #[arg(long, default_value = "medium")] thinking_effort: String,
+    #[arg(long, default_value_t = 12)] max_critic_steps: usize,
+    #[arg(long, default_value_t = 8)] max_falsifier_steps: usize,
+    #[arg(long, default_value_t = 180)] timeout_secs: u64,
+    #[arg(long)] base_url: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)] enum OutputFormat { Json, Markdown }
@@ -58,7 +69,18 @@ enum Commands {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, approach, no_approach, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } => {
+        Commands::Doctor { format, repo } => {
+            let report = doctor::run_doctor(&repo);
+            match format {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                }
+                OutputFormat::Markdown => print!("{}", doctor::render_doctor_markdown(&report)),
+            }
+            if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
+        }
+        Commands::Run(args) => {
+            let RunArgs { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, base_url } = *args;
             let resolved_auth = match auth::resolve_auth(base_url.as_deref()) {
                 Ok(a) => a,
                 Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
@@ -75,7 +97,7 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, approach_mode, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
+                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -89,7 +111,15 @@ async fn main() -> ExitCode {
                         Verdict::Incomplete => ExitCode::from(3),
                     }
                 }
-                Err(e) => { eprintln!("kantei error: {e:#}"); ExitCode::from(3) }
+                Err(e) => {
+                    if let Some(pf) = e.downcast_ref::<PreflightError>() {
+                        eprintln!("{pf}");
+                        ExitCode::from(2)
+                    } else {
+                        eprintln!("kantei error: {e:#}");
+                        ExitCode::from(3)
+                    }
+                }
             }
         }
     }
@@ -142,6 +172,22 @@ fn render_markdown(r: &ReviewReport) -> String {
                 a.steelman_defense_considered.strongest_defense,
                 a.steelman_defense_considered.why_alternative_still_wins,
             ));
+        }
+        out.push('\n');
+    }
+    if !r.ui_findings.is_empty() {
+        out.push_str("### UI & Browser Checks\n\n");
+        for u in &r.ui_findings {
+            out.push_str(&format!(
+                "- **{} [{} / {}]** {} @ {} — {}\n",
+                u.id, u.severity, u.kind, u.route, u.viewport, u.summary
+            ));
+            if let Some(sel) = &u.selector {
+                out.push_str(&format!("  - Selector: `{sel}`\n"));
+            }
+            if let Some(det) = &u.details {
+                out.push_str(&format!("  - Details: {det}\n"));
+            }
         }
         out.push('\n');
     }
@@ -202,5 +248,53 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--no-approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--approach", "--no-approach"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_doctor_and_skip_browser_flags() {
+        assert!(Cli::try_parse_from(["kantei", "doctor"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "doctor", "--format", "json", "--repo", "."]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "doctor", "--ui"]).is_err());
+        assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
+    }
+
+    #[test]
+    fn test_render_markdown_ui_section_only_when_non_empty() {
+        let mut report = ReviewReport {
+            schema_version: "0.3".to_string(),
+            target: crate::types::TargetInfo {
+                repo: ".".to_string(),
+                base_ref: "main".to_string(),
+                head_ref: "HEAD".to_string(),
+                base_sha: "1234567890".to_string(),
+                head_sha: "abcdef1234".to_string(),
+            },
+            verdict: Verdict::Clean,
+            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            diff_metrics: DiffMetrics::default(),
+            blocking_findings: vec![],
+            doc_and_wording_findings: vec![],
+            bloat_candidates: vec![],
+            rejected_findings: vec![],
+            approach_findings: vec![],
+            approach_meta: crate::types::ApproachMeta::default(),
+            ui_findings: vec![],
+            ui_meta: crate::types::UiMeta::default(),
+            usage: crate::types::UsageSummary::default(),
+        };
+        assert!(!render_markdown(&report).contains("### UI & Browser Checks"));
+        report.ui_findings.push(crate::types::UiFinding {
+            id: "UI-001".to_string(),
+            kind: "horizontal_overflow".to_string(),
+            severity: "medium".to_string(),
+            route: "/".to_string(),
+            viewport: "mobile (390x844)".to_string(),
+            summary: "Horizontal overflow detected".to_string(),
+            selector: None,
+            details: Some("scrollWidth=440px".to_string()),
+        });
+        let md = render_markdown(&report);
+        assert!(md.contains("### UI & Browser Checks"));
+        assert!(md.contains("UI-001"));
     }
 }

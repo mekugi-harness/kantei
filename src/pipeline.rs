@@ -7,18 +7,31 @@ use crate::kagami::KagamiClient;
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
+use crate::ui::{self, UiRequirement};
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
     DocWordingFinding, FindingProof, RejectedFinding, ReviewReport, StaticGateReport, TargetInfo,
-    UsageSummary, Verdict,
+    UiMeta, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[derive(Debug)]
+pub struct PreflightError(pub String);
+
+impl fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PreflightError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyReproMode { Auto, Always, Never }
@@ -35,6 +48,7 @@ pub struct RunOptions {
     pub sandbox: SandboxMode,
     pub sandbox_image: String,
     pub no_static_gates: bool,
+    pub skip_browser: bool,
     pub approach_mode: ApproachMode,
     pub model: String,
     pub falsifier_model: Option<String>,
@@ -154,26 +168,56 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.2".to_string(),
+            schema_version: "0.3".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
             bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
+            ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
         });
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.2".to_string(),
+            schema_version: "0.3".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
             bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
+            ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
         });
     }
+
+    // Stage 0: Fail-fast browser preflight & deterministic UI/UX audit BEFORE spending any LLM tokens
+    let ui_cfg = ui::load_ui_config(&opts.repo, &head_sha)?;
+    let ui_req = ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser);
+    let (ui_findings, ui_meta) = match ui_req {
+        UiRequirement::Required(cfg) => {
+            let repo_c = opts.repo.clone();
+            let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
+            if !preflight.all_ok() {
+                return Err(PreflightError(preflight.format_stage0_error()).into());
+            }
+            let pw_path = preflight
+                .playwright_path
+                .clone()
+                .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
+            let repo_c2 = opts.repo.clone();
+            let hsha = head_sha.clone();
+            let ui_budget = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_secs(90));
+            tokio::task::spawn_blocking(move || {
+                ui::run_ui_audit(&repo_c2, &hsha, &cfg, &pw_path, ui_budget)
+            })
+            .await??
+        }
+        other => (Vec::new(), other.skipped_meta()),
+    };
+
     let kagami = KagamiClient::discover(opts.kagami_bin.as_deref());
     let prod_paths: Vec<String> = files.iter().filter(|f| !f.is_test).map(|f| f.path.clone()).collect();
     let kagami_dead = kagami.dead_for_paths(&opts.repo, &prod_paths);
@@ -404,10 +448,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Verdict::Clean
     };
     Ok(ReviewReport {
-        schema_version: "0.2".to_string(),
+        schema_version: "0.3".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
-        bloat_candidates, rejected_findings, approach_findings, approach_meta, usage: total_usage,
+        bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
     })
 }
 
