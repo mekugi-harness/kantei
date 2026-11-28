@@ -10,6 +10,7 @@ export interface ProviderConfig {
   thinking_effort: string;
   timeout_ms: number;
   max_steps: number;
+  initial_turn_state?: string;
 }
 
 function normalizeUsage(response: { usage?: unknown }) {
@@ -27,7 +28,7 @@ function normalizeUsage(response: { usage?: unknown }) {
 
 export function createClient(config: ProviderConfig, cacheKey: string) {
   const codex = Boolean(config.auth_account_id) && new URL(config.base_url).origin === 'https://chatgpt.com';
-  let turnState = '';
+  let turnState = config.initial_turn_state ?? '';
   const client: OpenAI = new OpenAI({
     apiKey: config.api_key,
     baseURL: config.base_url,
@@ -62,5 +63,5 @@ export function createClient(config: ProviderConfig, cacheKey: string) {
       normalizeUsage(result);
       return result;
     })) as typeof client.responses.create;
-  return client;
+  return { client, getTurnState: () => turnState };
 }

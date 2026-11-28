@@ -525,6 +525,7 @@ struct Stage1aOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
+    shard_turn_states: HashMap<usize, String>,
 }
 
 struct Stage1bOutcome {
@@ -532,6 +533,7 @@ struct Stage1bOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
+    turn_state: Option<String>,
 }
 
 struct AdvisoryOutcome {
@@ -918,6 +920,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         thinking_effort: effort,
                         max_steps,
                         timeout_ms: rem_ms,
+                        initial_turn_state: None,
                     };
                     let input = format!(
                         "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{sschema}",
@@ -944,6 +947,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
+                shard_turn_states: HashMap::new(),
             };
             while let Some(joined) = set.join_next().await {
                 match joined {
@@ -965,6 +969,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }
                     Ok((shard_id, Ok(stage_out))) => {
                         add_usage(&mut out.usage, &stage_out.usage);
+                        if let Some(ts) = stage_out.turn_state {
+                            out.shard_turn_states.insert(shard_id, ts);
+                        }
                         match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                             Ok(parsed) => {
                                 if stage_out.budget_exhausted {
@@ -1040,6 +1047,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
+                turn_state: None,
             };
             if !xbound_needed {
                 return out;
@@ -1079,6 +1087,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps,
                 timeout_ms: rem_ms,
+                initial_turn_state: None,
             };
             let input = format!(
                 "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
@@ -1098,6 +1107,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             {
                 Ok(stage_out) => {
                     add_usage(&mut out.usage, &stage_out.usage);
+                    out.turn_state = stage_out.turn_state;
                     match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
                             if stage_out.budget_exhausted {
@@ -1162,7 +1172,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let advisory_fut = {
+    let make_advisory_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
@@ -1174,7 +1184,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let ckey = advisory_plan.cache_key;
         let input = advisory_plan.user_input;
         let effort = advisory_plan.thinking_effort;
-        async move {
+        move |initial_turn_state: Option<String>| async move {
             let mut out = AdvisoryOutcome {
                 doc_findings: Vec::new(),
                 perf_findings: Vec::new(),
@@ -1215,6 +1225,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps: 6,
                 timeout_ms: rem_ms,
+                initial_turn_state,
             };
             match runner::run_stage(
                 &cfg,
@@ -1281,7 +1292,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let auditor_fut = {
+    let make_auditor_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
@@ -1290,7 +1301,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let effort = auditor_plan.thinking_effort;
         let ckey = auditor_plan.cache_key;
         let input = auditor_plan.user_input;
-        async move {
+        move |initial_turn_state: Option<String>| async move {
             let mut out = AuditorOutcome {
                 bloat_candidates: Vec::new(),
                 diagnostics: Vec::new(),
@@ -1329,6 +1340,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps: 2,
                 timeout_ms: rem_ms,
+                initial_turn_state,
             };
             match runner::run_stage(
                 &cfg,
@@ -1469,15 +1481,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Spawn any auxiliary stage that is not sharing Shard 0's cache immediately at t=0;
     // defer cache-sharing auxiliary stages until Stage 1a (Shard 0) completes so they hit
     // the warm `kantei-{head}-s0` prompt cache concurrently alongside Stage 2->3.
-    let mut adv_fut_opt = Some(advisory_fut);
-    let mut aud_fut_opt = Some(auditor_fut);
+    let mut adv_fn_opt = Some(make_advisory_fut);
+    let mut aud_fn_opt = Some(make_auditor_fut);
     let early_adv_handle = if !defer_adv_after_stage1a {
-        adv_fut_opt.take().map(tokio::spawn)
+        adv_fn_opt.take().map(|f| tokio::spawn(f(None)))
     } else {
         None
     };
     let early_aud_handle = if !defer_aud_after_stage1a {
-        aud_fut_opt.take().map(tokio::spawn)
+        aud_fn_opt.take().map(|f| tokio::spawn(f(None)))
     } else {
         None
     };
@@ -1485,8 +1497,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a || defer_aud_after_stage1a {
         let s1b_handle = tokio::spawn(stage1b_fut);
         let s1a = stage1a_fut.await;
-        let adv_handle = early_adv_handle.unwrap_or_else(|| tokio::spawn(adv_fut_opt.take().unwrap()));
-        let aud_handle = early_aud_handle.unwrap_or_else(|| tokio::spawn(aud_fut_opt.take().unwrap()));
+        let s0_turn_state = s1a.shard_turn_states.get(&0).cloned();
+        let adv_handle = early_adv_handle.unwrap_or_else(|| tokio::spawn(adv_fn_opt.take().unwrap()(s0_turn_state.clone())));
+        let aud_handle = early_aud_handle.unwrap_or_else(|| tokio::spawn(aud_fn_opt.take().unwrap()(s0_turn_state)));
         let s1b = match s1b_handle.await {
             Ok(v) => v,
             Err(e) => Stage1bOutcome {
@@ -1498,6 +1511,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     format!("xbound task join error: {e}"),
                 )],
                 usage: UsageSummary::default(),
+                turn_state: None,
             },
         };
         (adv_handle, aud_handle, s1a, s1b)
@@ -1553,6 +1567,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let repro_sem = Arc::new(Semaphore::new(REPRO_CONCURRENCY));
     let shard_prefixes_arc = Arc::new(shard_prefixes);
     let xbound_prefix_arc = Arc::new(xbound_prefix);
+    let shard_turn_states_arc = Arc::new(s1a.shard_turn_states);
+    let xbound_turn_state_arc = Arc::new(s1b.turn_state);
 
     let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
     for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
@@ -1570,6 +1586,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let fschema = falsifier_schema_str.clone();
         let prefixes = Arc::clone(&shard_prefixes_arc);
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
+        let s_turn_states = Arc::clone(&shard_turn_states_arc);
+        let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
         let repo_c = opts.repo.clone();
@@ -1582,12 +1600,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         stage23_set.spawn(async move {
             let mut task_usage = UsageSummary::default();
 
-            let (diff_prefix, cache_key) = match cand.origin_shard_id {
+            let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
                 Some(sid) if sid < prefixes.len() => (
                     prefixes[sid].as_str(),
                     format!("kantei-{head_sha_c}-s{sid}"),
+                    s_turn_states.get(&sid).cloned(),
                 ),
-                _ => (xb_prefix.as_str(), format!("kantei-{head_sha_c}-xbound")),
+                _ => (
+                    xb_prefix.as_str(),
+                    format!("kantei-{head_sha_c}-xbound"),
+                    xb_turn_state.as_ref().clone(),
+                ),
             };
 
             let falsifier_res = {
@@ -1658,6 +1681,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: f_effort,
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
+                    initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
                     "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",

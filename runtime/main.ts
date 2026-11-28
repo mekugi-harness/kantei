@@ -73,7 +73,7 @@ function rpc(type: string, value: Record<string, unknown> = {}, signal = control
 async function run(start: StartMessage) {
   activeConfig = start.config;
   setTracingDisabled(true);
-  const client = createClient(start.config, start.cache_key);
+  const { client, getTurnState } = createClient(start.config, start.cache_key);
   const session = new MemorySession();
   let calls = 0;
   let step = 0;
@@ -164,7 +164,15 @@ async function run(start: StartMessage) {
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
   const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
   const text = await generate(initial, allowTools, Math.max(1, start.max_steps));
-  emit({ type: 'result', text, tool_calls: calls, steps: step, budget_exhausted: budgetExhausted });
+  const turnState = getTurnState();
+  emit({
+    type: 'result',
+    text,
+    tool_calls: calls,
+    steps: step,
+    budget_exhausted: budgetExhausted,
+    ...(turnState ? { turn_state: turnState } : {}),
+  });
 }
 
 let started = false;
