@@ -67,7 +67,20 @@ fn create_self_contained_checkout(repo: &Path, path: &Path, sha: &str) -> Result
         is_git_worktree: false,
     };
     let run_git = |args: &[&str]| -> Result<()> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
             .arg("-C")
             .arg(path)
             .args(args)
@@ -81,7 +94,16 @@ fn create_self_contained_checkout(repo: &Path, path: &Path, sha: &str) -> Result
     run_git(&["init", "-q"])?;
     let repo_str = repo.to_string_lossy();
     run_git(&["fetch", "-q", "--no-tags", "--depth=1", &repo_str, sha])?;
-    run_git(&["-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", "FETCH_HEAD"])?;
+    run_git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "filter.lfs.required=false",
+        "checkout",
+        "-q",
+        "--detach",
+        "FETCH_HEAD",
+    ])?;
     Ok(guard)
 }
 
