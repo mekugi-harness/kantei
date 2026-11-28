@@ -382,7 +382,7 @@ fn build_auxiliary_prompt_plans(
                 "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
                 prompts::ADVISORY_CRITIC_INSTRUCTIONS
             ),
-            thinking_effort: "medium".to_string(),
+            thinking_effort: critic_effort.to_string(),
             defer_after_stage1a: false,
         }
     };
@@ -395,7 +395,7 @@ fn build_auxiliary_prompt_plans(
             "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
             prompts::AUDITOR_INSTRUCTIONS
             ),
-            thinking_effort: critic_effort.to_string(),
+            thinking_effort: auditor_effort.to_string(),
             defer_after_stage1a: true,
         }
     } else {
@@ -508,13 +508,16 @@ pub fn build_routing_info(
     let falsifier_effort = explicit_effort
         .map(str::to_string)
         .unwrap_or_else(|| auth::default_effort_for_model(falsifier_model).to_string());
+    let auditor_effort = explicit_effort
+        .map(str::to_string)
+        .unwrap_or_else(|| auth::default_effort_for_model(auditor_model).to_string());
     RoutingInfo {
         critic_model: critic_model.to_string(),
         critic_effort,
         falsifier_model: falsifier_model.to_string(),
         falsifier_effort,
         auditor_model: auditor_model.to_string(),
-        auditor_effort: "low".to_string(),
+        auditor_effort,
         service_tier: service_tier.as_cli_str().to_string(),
     }
 }
@@ -570,7 +573,7 @@ struct Stage23TaskOutput {
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
-    let mut routing = build_routing_info(
+    let routing = build_routing_info(
         &opts.model,
         &falsifier_model,
         &auditor_model,
@@ -871,7 +874,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     );
     let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
     let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
-    routing.auditor_effort = auditor_plan.thinking_effort.clone();
 
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
 
@@ -2425,7 +2427,7 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             "gpt-6.1-terra",
-            "low",
+            "xhigh",
         );
 
         assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
@@ -2464,13 +2466,13 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             "gpt-6.1-terra",
-            "low",
+            "xhigh",
         );
 
         assert_eq!(adv.cache_key, "kantei-deadbeef-advisory");
         assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
-        assert_eq!(adv.thinking_effort, "medium");
-        assert_eq!(aud.thinking_effort, "low");
+        assert_eq!(adv.thinking_effort, "xhigh");
+        assert_eq!(aud.thinking_effort, "xhigh");
         assert!(!adv.defer_after_stage1a);
         assert!(!aud.defer_after_stage1a);
         assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
@@ -2497,12 +2499,12 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             "gpt-5.4",
-            "low",
+            "medium",
         );
         assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
         assert!(adv.defer_after_stage1a);
         assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
-        assert_eq!(aud.thinking_effort, "low");
+        assert_eq!(aud.thinking_effort, "medium");
         assert!(!aud.defer_after_stage1a);
         assert!(aud.user_input.contains("FULL_AUDITOR_PREVIEW"));
 
@@ -2523,12 +2525,12 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             "gpt-6.1-terra",
-            "low",
+            "xhigh",
         );
         assert_eq!(adv_trunc.cache_key, "kantei-deadbeef-s0");
         assert!(adv_trunc.defer_after_stage1a);
         assert_eq!(aud_trunc.cache_key, "kantei-deadbeef-auditor");
-        assert_eq!(aud_trunc.thinking_effort, "low");
+        assert_eq!(aud_trunc.thinking_effort, "xhigh");
         assert!(!aud_trunc.defer_after_stage1a);
         assert!(aud_trunc.user_input.contains("FULL_AUDITOR_PREVIEW"));
     }

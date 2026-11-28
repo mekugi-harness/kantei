@@ -57,7 +57,7 @@ kantei run [options]
     "falsifier_model": "gpt-6.1-terra",
     "falsifier_effort": "xhigh",
     "auditor_model": "gpt-6.1-terra",
-    "auditor_effort": "low",
+    "auditor_effort": "xhigh",
     "service_tier": "fast"
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",

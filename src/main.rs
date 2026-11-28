@@ -580,7 +580,7 @@ mod tests {
                 );
                 assert_eq!(routing.critic_effort, "xhigh");
                 assert_eq!(routing.falsifier_effort, "xhigh");
-                assert_eq!(routing.auditor_effort, "low");
+                assert_eq!(routing.auditor_effort, "xhigh");
                 assert_eq!(routing.service_tier, "fast");
             }
             _ => panic!("expected Run command"),
@@ -596,19 +596,19 @@ mod tests {
         let r_gpt5 = pipeline::build_routing_info("gpt-5", "gpt-5", "gpt-5", None, ServiceTier::Default);
         assert_eq!(r_gpt5.critic_effort, "medium");
         assert_eq!(r_gpt5.falsifier_effort, "medium");
-        assert_eq!(r_gpt5.auditor_effort, "low");
+        assert_eq!(r_gpt5.auditor_effort, "medium");
 
         // Falsifier-only override to gpt-5 keeps Terra at xhigh and gpt-5 at medium
         let r_mixed = pipeline::build_routing_info("gpt-6.1-terra", "gpt-5", "gpt-6.1-terra", None, ServiceTier::Fast);
         assert_eq!(r_mixed.critic_effort, "xhigh");
         assert_eq!(r_mixed.falsifier_effort, "medium");
-        assert_eq!(r_mixed.auditor_effort, "low");
+        assert_eq!(r_mixed.auditor_effort, "xhigh");
 
-        // Explicit --thinking-effort overrides both Critic and Falsifier while Auditor stays low
+        // Explicit --thinking-effort overrides Critic, Falsifier, and Auditor uniformly
         let r_explicit = pipeline::build_routing_info("gpt-5", "gpt-5", "gpt-5", Some("high"), ServiceTier::Flex);
         assert_eq!(r_explicit.critic_effort, "high");
         assert_eq!(r_explicit.falsifier_effort, "high");
-        assert_eq!(r_explicit.auditor_effort, "low");
+        assert_eq!(r_explicit.auditor_effort, "high");
     }
 
     #[test]
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(json["routing"]["critic_model"], "gpt-6.1-terra");
         assert_eq!(json["routing"]["critic_effort"], "xhigh");
         assert_eq!(json["routing"]["falsifier_effort"], "xhigh");
-        assert_eq!(json["routing"]["auditor_effort"], "low");
+        assert_eq!(json["routing"]["auditor_effort"], "xhigh");
         assert_eq!(json["routing"]["service_tier"], "fast");
         assert_eq!(json["coverage"]["shards_total"], 2);
         assert_eq!(json["coverage"]["shards_completed"], 2);
