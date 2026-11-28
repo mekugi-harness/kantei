@@ -256,10 +256,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 continue;
             }
         };
-        if parsed.decision != "survived" {
-            let reason = if parsed.rejection_reason.is_empty() { "unreachable".to_string() } else { parsed.rejection_reason };
-            rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: reason, notes: parsed.notes });
-            continue;
+        match parsed.decision.as_str() {
+            "survived" => {}
+            "rejected" => {
+                let reason = if parsed.rejection_reason.is_empty() { "unreachable".to_string() } else { parsed.rejection_reason };
+                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: reason, notes: parsed.notes });
+                continue;
+            }
+            other => {
+                had_stage_error = true;
+                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Invalid falsifier decision: {other}") });
+                continue;
+            }
         }
         let finding_id = format!("F-{:03}", blocking_findings.len() + 1);
         let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
@@ -275,7 +283,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone() };
                     let repo_c = opts.repo.clone(); let bsha = base_sha.clone(); let hsha = head_sha.clone(); let sb = opts.sandbox;
                     let sb_img = opts.sandbox_image.clone();
-                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, &sb_img, Duration::from_secs(90))).await?;
+                    let repro_budget = run_deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(90));
+                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, &sb_img, repro_budget)).await?;
                     if outcome.verified {
                         ("repro_test".to_string(), true, outcome.evidence, None)
                     } else {
@@ -288,8 +297,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
             if !is_reachability_trace_allowed(&cand.channel, opts.verify_repro) {
                 ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("channel {} requires an executable repro_test under current --verify-repro mode", cand.channel)))
-            } else if !git::file_exists_at_ref(&opts.repo, &head_sha, &cand.file) {
-                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("cited file {} does not exist at head", cand.file)))
+            } else if !git::file_exists_at_ref(&opts.repo, &head_sha, &cand.file) && !git::file_exists_at_ref(&opts.repo, &base_sha, &cand.file) {
+                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("cited file {} does not exist at base or head", cand.file)))
             } else {
                 // Reachability traces are statically traced (only executable repro_test sets verified=true)
                 ("reachability_trace".to_string(), false, parsed.evidence, None)
@@ -309,14 +318,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
-    let aud_rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(15_000) as u64;
-    let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: aud_rem_ms };
+    let aud_rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
     let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
     let mut bloat_candidates = Vec::new();
-    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, None, None, shared_cache_key).await {
+    if aud_rem_ms >= 5_000 {
+        let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: aud_rem_ms };
+        if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, None, None, shared_cache_key).await {
         add_usage(&mut total_usage, &aud_out.usage);
         if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
             bloat_candidates = parsed.bloat_candidates.into_iter().enumerate().map(|(i, b)| BloatCandidate { id: format!("B-{:03}", i + 1), source: b.source, file: b.file, lines: b.lines, kind: b.kind, rationale: b.rationale, estimated_loc_saved: b.estimated_loc_saved }).collect();
+        }
         }
     }
     if let Some(p) = &opts.decision_log_path {

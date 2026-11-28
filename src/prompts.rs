@@ -90,15 +90,14 @@ pub fn critic_schema() -> Value {
 pub fn falsifier_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "required": ["decision", "rejection_reason", "notes", "proof_type", "evidence", "test_patch", "test_command"],
+        "required": ["decision", "rejection_reason", "notes", "proof_type", "evidence", "test_patch"],
         "properties": {
             "decision": { "type": "string", "enum": ["survived", "rejected"] },
             "rejection_reason": { "type": "string", "enum": ["", "unreachable", "already_enforced_at_boundary", "intentional_pr_scope", "contradicts_prior_round", "unverified_repro", "banned_category", "complexity_not_justified"] },
             "notes": { "type": "string" },
             "proof_type": { "type": "string", "enum": ["", "repro_test", "reachability_trace"] },
             "evidence": { "type": "string" },
-            "test_patch": { "type": "string" },
-            "test_command": { "type": "string" }
+            "test_patch": { "type": "string" }
         }
     })
 }

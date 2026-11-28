@@ -164,6 +164,14 @@ pub fn discover_targeted_test_cmd(worktree: &Path, target_file: &str) -> Option<
             }
             return Some(format!("{cd_prefix}bun test"));
         }
+        if cur.join("pyproject.toml").exists() || cur.join("pytest.ini").exists() {
+            let rel_mod = cur.strip_prefix(worktree).ok()?;
+            let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
+            if cur.join(".venv/bin/pytest").exists() {
+                return Some(format!("{cd_prefix}.venv/bin/pytest -q"));
+            }
+            return Some(format!("{cd_prefix}pytest -q"));
+        }
         if cur == worktree { break; }
         cur = cur.parent()?;
     }
@@ -196,6 +204,7 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             let out = Command::new("docker").args([
                 "run", "--name", container_name, "--network", "none", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "4g",
+                "--entrypoint", "",
                 "-v", &format!("{}:/work:rw", worktree.display()), "-w", "/work",
                 sandbox_image, "timeout", &secs, "sh", "-c", cmd_str,
             ]).output();
