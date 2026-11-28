@@ -98,16 +98,22 @@ pub fn extract_added_lines_by_file(
 pub fn parse_added_lines_from_diff(raw_diff: &str) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     let mut current_file: Option<String> = None;
+    let mut in_hunk = false;
     for line in raw_diff.lines() {
         if line.starts_with("diff --git ") {
             current_file = None;
+            in_hunk = false;
             continue;
         }
-        if let Some(path) = parse_diff_plus_header(line) {
+        if !in_hunk && let Some(path) = parse_diff_plus_header(line) {
             current_file = Some(path);
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@") {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk && (line.starts_with("+++ ") || line.starts_with("--- ")) {
             continue;
         }
         if let Some(code) = line.strip_prefix('+')
@@ -495,6 +501,7 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
     let mut brace_depth: i32 = 0;
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
+    let mut angle_depth: i32 = 0;
     let mut seen_open = false;
     let mut members: usize = 0;
     let mut has_token_in_member = false;
@@ -519,14 +526,14 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                     seen_open = true;
                 }
                 '}' => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && has_token_in_member {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 && has_token_in_member {
                         members += 1;
                         has_token_in_member = false;
                     }
                     brace_depth -= 1;
                 }
                 '(' if seen_open => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
                         has_token_in_member = true;
                     }
                     paren_depth += 1;
@@ -535,7 +542,7 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                     paren_depth = (paren_depth - 1).max(0);
                 }
                 '[' if seen_open => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
                         has_token_in_member = true;
                     }
                     bracket_depth += 1;
@@ -543,13 +550,22 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                 ']' if seen_open => {
                     bracket_depth = (bracket_depth - 1).max(0);
                 }
-                ',' | ';' if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+                '<' if seen_open => {
+                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                        has_token_in_member = true;
+                    }
+                    angle_depth += 1;
+                }
+                '>' if seen_open => {
+                    angle_depth = (angle_depth - 1).max(0);
+                }
+                ',' | ';' if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
                     if has_token_in_member {
                         members += 1;
                         has_token_in_member = false;
                     }
                 }
-                c if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && !c.is_whitespace() => {
+                c if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 && !c.is_whitespace() => {
                     has_token_in_member = true;
                 }
                 _ => {}

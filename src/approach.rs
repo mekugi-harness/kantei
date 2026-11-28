@@ -327,7 +327,9 @@ pub fn serialize_bounded_packet(
     }
     // Final deterministic pruning loop to guarantee <= max_bytes even on huge surface inventories
     while encoded.len() > max_bytes {
-        if !packet.new_surface_inventory.manifest_deltas.is_empty() {
+        if !packet.pr_intent.commit_subjects.is_empty() {
+            packet.pr_intent.commit_subjects.pop();
+        } else if !packet.new_surface_inventory.manifest_deltas.is_empty() {
             packet.new_surface_inventory.manifest_deltas.pop();
         } else if !packet.new_surface_inventory.routes.is_empty() {
             packet.new_surface_inventory.routes.pop();
@@ -335,8 +337,6 @@ pub fn serialize_bounded_packet(
             packet.new_surface_inventory.unsafe_and_syscalls.pop();
         } else if !packet.new_surface_inventory.public_types.is_empty() {
             packet.new_surface_inventory.public_types.pop();
-        } else if !packet.pr_intent.commit_subjects.is_empty() {
-            packet.pr_intent.commit_subjects.pop();
         } else if packet.file_concentration.len() > 1 {
             packet.file_concentration.pop();
         } else if !packet.pr_intent.pr_context.is_empty() {
