@@ -1,11 +1,13 @@
 use crate::types::DiffMetrics;
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ChangedFile {
     pub path: String,
+    pub old_path: Option<String>,
     pub status: String,
     pub is_test: bool,
     pub added: usize,
@@ -57,6 +59,14 @@ pub fn is_test_path(path: &str) -> bool {
     p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/__tests__/")
+        || p.starts_with("__tests__/")
+        || p.contains("/testdata/")
+        || p.starts_with("testdata/")
+        || p.contains("/__snapshots__/")
+        || p.starts_with("__snapshots__/")
+        || p.contains("/snapshots/")
+        || p.starts_with("snapshots/")
+        || p.ends_with(".snap")
         || p.ends_with("_test.go")
         || p.ends_with("_test.rs")
         || p.ends_with("_tests.rs")
@@ -64,12 +74,248 @@ pub fn is_test_path(path: &str) -> bool {
         || p.ends_with(".test.tsx")
         || p.ends_with(".test.js")
         || p.ends_with(".test.jsx")
+        || p.ends_with(".test.mjs")
+        || p.ends_with(".test.cjs")
         || p.ends_with(".spec.ts")
         || p.ends_with(".spec.tsx")
         || p.ends_with(".spec.js")
         || p.ends_with(".spec.jsx")
+        || p.ends_with(".spec.mjs")
+        || p.ends_with(".spec.cjs")
         || p.ends_with("_test.py")
         || p.starts_with("test_")
+}
+
+/// Matches a path against a glob pattern supporting `*`, `**`, and `?`.
+/// If the pattern contains no `/` and no `**`, it matches against either the
+/// full normalized path or its file basename.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.strip_prefix("./").unwrap_or(&pat);
+    let pat = pat.strip_prefix('/').unwrap_or(pat);
+    if pat.is_empty() {
+        return false;
+    }
+    let norm = path.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let norm = norm.strip_prefix('/').unwrap_or(norm);
+
+    if !pat.contains('/') && !pat.contains("**") {
+        let base = norm.rsplit('/').next().unwrap_or(norm);
+        return glob_match_segments(&[pat], &[norm]) || glob_match_segment(pat, base);
+    }
+    let pat_segs: Vec<&str> = pat.split('/').collect();
+    let path_segs: Vec<&str> = norm.split('/').collect();
+    glob_match_segments(&pat_segs, &path_segs)
+}
+
+fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+    let mut dp = vec![vec![false; path.len() + 1]; pat.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pat.len() {
+        if pat[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+            for j in 1..=path.len() {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            }
+        } else {
+            for j in 1..=path.len() {
+                if dp[i - 1][j - 1] && glob_match_segment(pat[i - 1], path[j - 1]) {
+                    dp[i][j] = true;
+                }
+            }
+        }
+    }
+    dp[pat.len()][path.len()]
+}
+
+fn glob_match_segment(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+            for j in 1..=t.len() {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            }
+        } else {
+            for j in 1..=t.len() {
+                if dp[i - 1][j - 1] && (p[i - 1] == '?' || p[i - 1] == t[j - 1]) {
+                    dp[i][j] = true;
+                }
+            }
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
+    let norm = path.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let norm = norm.strip_prefix('/').unwrap_or(norm);
+    let lower = norm.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+
+    let builtin = lower.ends_with(".lock")
+        || base == "cargo.lock"
+        || base == "package-lock.json"
+        || base == "pnpm-lock.yaml"
+        || base == "yarn.lock"
+        || base == "go.sum"
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower == "dist/runtime.mjs"
+        || lower.ends_with("/dist/runtime.mjs")
+        || lower == "dist/ui_probe.mjs"
+        || lower.ends_with("/dist/ui_probe.mjs")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".pb.go")
+        || base.contains(".generated.")
+        || lower.contains("/schema/json/")
+        || lower.starts_with("schema/json/")
+        || lower.contains("/schema/typescript/")
+        || lower.starts_with("schema/typescript/")
+        || lower.contains("/schema/precomputed/")
+        || lower.starts_with("schema/precomputed/");
+
+    if builtin {
+        return true;
+    }
+    extra_globs.iter().any(|g| glob_match(g, norm))
+}
+
+pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashMap<String, String>> {
+    let range = format!("{base_sha}..{head_sha}");
+    let raw = git_stdout(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            &range,
+        ],
+    )?;
+    Ok(parse_diff_by_file(&raw))
+}
+
+pub fn parse_diff_by_file(raw: &str) -> HashMap<String, String> {
+    let mut sections: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            sections.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() || line.starts_with("diff --git ") {
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+
+    let mut out = HashMap::with_capacity(sections.len());
+    for sec in sections {
+        if let Some(path) = extract_diff_section_path(&sec) {
+            out.insert(path, sec);
+        }
+    }
+    out
+}
+
+fn extract_diff_section_path(section: &str) -> Option<String> {
+    let mut minus_path: Option<String> = None;
+    let mut rename_to: Option<String> = None;
+    let mut header_line: Option<&str> = None;
+
+    for line in section.lines() {
+        if header_line.is_none() && line.starts_with("diff --git ") {
+            header_line = Some(line);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let cleaned = strip_diff_prefix(rest, "b/");
+            if cleaned != "/dev/null" && !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let cleaned = strip_diff_prefix(rest, "a/");
+            if cleaned != "/dev/null" && !cleaned.is_empty() {
+                minus_path = Some(cleaned);
+            }
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            rename_to = Some(unquote_git_path(rest.trim()));
+        } else if line.starts_with("@@ ") {
+            break;
+        }
+    }
+
+    if let Some(r) = rename_to {
+        return Some(r);
+    }
+    if let Some(m) = minus_path {
+        return Some(m);
+    }
+    header_line.and_then(parse_diff_git_header_b_path)
+}
+
+fn strip_diff_prefix(raw: &str, prefix: &str) -> String {
+    // Strip optional trailing tab + timestamp on git diff header lines
+    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted = unquote_git_path(trimmed);
+    unquoted
+        .strip_prefix(prefix)
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+fn unquote_git_path(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    if let Some(idx) = rest.rfind(" b/") {
+        return Some(rest[idx + 3..].trim().to_string());
+    }
+    if let Some(idx) = rest.rfind(" \"b/") {
+        let quoted = &rest[idx + 1..];
+        let unquoted = unquote_git_path(quoted.trim());
+        return Some(unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string());
+    }
+    None
 }
 
 pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
@@ -78,12 +324,18 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
     let numstat_out = git_stdout(repo, &["diff", "--numstat", "-z", &range])?;
 
     let mut statuses = std::collections::HashMap::new();
+    let mut rename_old_paths = std::collections::HashMap::new();
     let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
     while let Some(code) = st_tokens.next() {
         let is_rename_or_copy = code.starts_with('R') || code.starts_with('C');
         if is_rename_or_copy {
-            let _old = st_tokens.next();
+            let old = st_tokens.next();
             if let Some(new_path) = st_tokens.next() {
+                if code.starts_with('R')
+                    && let Some(old_p) = old
+                {
+                    rename_old_paths.insert(new_path.to_string(), old_p.to_string());
+                }
                 statuses.insert(new_path.to_string(), code.to_string());
             }
         } else if let Some(path) = st_tokens.next() {
@@ -113,9 +365,11 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
             parts[2].to_string()
         };
         let status = statuses.get(&path).cloned().unwrap_or_else(|| "M".to_string());
+        let old_path = rename_old_paths.remove(&path);
         files.push(ChangedFile {
             is_test: is_test_path(&path),
             path,
+            old_path,
             status,
             added,
             deleted,
@@ -280,4 +534,73 @@ pub fn list_files_at_ref(repo: &Path, git_ref: &str, prefix: Option<&str>, limit
     }
     let out = git_stdout(repo, &args)?;
     Ok(out.lines().take(limit.clamp(1, 500)).map(str::to_string).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_test_path_extended() {
+        assert!(is_test_path("runtime/foo.test.mjs"));
+        assert!(is_test_path("runtime/foo.spec.mjs"));
+        assert!(is_test_path("pkg/bar.test.cjs"));
+        assert!(is_test_path("pkg/bar.spec.cjs"));
+        assert!(is_test_path("server/testdata/fixture.json"));
+        assert!(is_test_path("testdata/input.txt"));
+        assert!(is_test_path("web/src/__snapshots__/app.snap"));
+        assert!(is_test_path("crates/core/snapshots/foo.txt"));
+        assert!(is_test_path("crates/core/foo.snap"));
+        assert!(!is_test_path("crates/core/src/snapshot_manager.rs"));
+    }
+
+    #[test]
+    fn test_is_generated_or_artifact() {
+        let extra = vec!["docs/generated/**".to_string(), "*.golden".to_string()];
+        assert!(is_generated_or_artifact("Cargo.lock", &[]));
+        assert!(is_generated_or_artifact("web/package-lock.json", &[]));
+        assert!(is_generated_or_artifact("pnpm-lock.yaml", &[]));
+        assert!(is_generated_or_artifact("yarn.lock", &[]));
+        assert!(is_generated_or_artifact("server/go.sum", &[]));
+        assert!(is_generated_or_artifact("web/static/app.min.js", &[]));
+        assert!(is_generated_or_artifact("web/static/app.min.css", &[]));
+        assert!(is_generated_or_artifact("src/dist/runtime.mjs", &[]));
+        assert!(is_generated_or_artifact("src/dist/ui_probe.mjs", &[]));
+        assert!(is_generated_or_artifact("assets/model.zst", &[]));
+        assert!(is_generated_or_artifact("proto/api.pb.go", &[]));
+        assert!(is_generated_or_artifact("web/src/api.generated.ts", &[]));
+        assert!(is_generated_or_artifact("codex-rs/protocol/schema/json/v2.json", &[]));
+        assert!(is_generated_or_artifact("codex-rs/protocol/schema/typescript/v2.ts", &[]));
+        assert!(is_generated_or_artifact("schema/precomputed/index.json", &[]));
+        assert!(is_generated_or_artifact("docs/generated/api/v1.md", &extra));
+        assert!(is_generated_or_artifact("fixtures/foo.golden", &extra));
+        assert!(!is_generated_or_artifact("src/pipeline.rs", &extra));
+        assert!(!is_generated_or_artifact("server/go.mod", &extra));
+    }
+
+    #[test]
+    fn test_parse_diff_by_file_modified_deleted_and_binary() {
+        let raw = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 111..222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/src/deleted.rs b/src/deleted.rs\n",
+            "deleted file mode 100644\n",
+            "--- a/src/deleted.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+            "diff --git a/assets/logo.png b/assets/logo.png\n",
+            "Binary files a/assets/logo.png and b/assets/logo.png differ\n",
+        );
+        let map = parse_diff_by_file(raw);
+        assert_eq!(map.len(), 3);
+        assert!(map["src/a.rs"].contains("+new"));
+        assert!(map["src/deleted.rs"].contains("-bye"));
+        assert!(map["assets/logo.png"].contains("Binary files"));
+    }
 }

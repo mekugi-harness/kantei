@@ -39,11 +39,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.6`)
+## 3. JSON Output Schema (`v0.7`)
 
 ```json
 {
-  "schema_version": "0.6",
+  "schema_version": "0.7",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -62,7 +62,7 @@ kantei run [options]
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",
   "static_gates": {
-    "status": "passed | failed | skipped",
+    "status": "passed | failed | skipped | not_configured",
     "checks": []
   },
   "diff_metrics": {
@@ -86,7 +86,7 @@ kantei run [options]
       "lines": [10, 24],
       "summary": "Concrete defect description",
       "proof": {
-        "type": "repro_test | reachability_trace",
+        "type": "repro_test | reachability_trace | static_gate",
         "verified": true,
         "evidence": "Failing test command + output OR entry_point -> call_path -> failing_state"
       },
@@ -133,13 +133,27 @@ kantei run [options]
       "summary": "Dropped candidate finding",
       "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
     }
-  ]
+  ],
+  "coverage": {
+    "shards_total": 1,
+    "shards_completed": 1,
+    "prod_files_included": 0,
+    "truncated_prod_files": [],
+    "excluded_generated_files": [],
+    "stage_diagnostics": [
+      {
+        "stage": "advisory_critic",
+        "status": "ok | error | skipped",
+        "message": ""
+      }
+    ]
+  }
 }
 ```
 
 ## 4. Finding & Proof Invariants
 
-- **No proof, no block:** Any finding lacking a verified `repro_test` or concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
+- **No proof, no block:** Any finding lacking a verified `repro_test`, a verified `static_gate` failure (deterministic executable check in an isolated `head_sha` worktree/container, which also satisfies `--verify-repro always`), or a concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
 - **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped); tautological, change-detector, redundant, or unnecessarily slow tests go to `test_quality_findings` (entries whose `file` does not exist at `head_sha` or `base_sha`, whose `test_name` or `summary` is empty, or whose `kind` is unrecognized are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
 - **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
 - **Circuit-breaker invariant:** When a file triggers the spiral guardrail (e.g., $\ge 3$ edge-case fix rounds or $>15\%$ production LoC inflation during review fixes without repro tests), `verdict` reports `circuit_breaker` and lists affected files in `diff_metrics.circuit_breaker_files`.

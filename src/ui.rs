@@ -1,4 +1,4 @@
-use crate::git::{self, ChangedFile};
+use crate::git::ChangedFile;
 use crate::types::{UiFinding, UiMeta};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -35,18 +35,13 @@ enum ViewportSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct KanteiToml {
-    ui: Option<RawUiConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RawUiConfig {
-    command: String,
-    ready_url: String,
+pub(crate) struct RawUiConfig {
+    pub(crate) command: String,
+    pub(crate) ready_url: String,
     #[serde(default = "default_ready_timeout_secs")]
-    ready_timeout_secs: u64,
+    pub(crate) ready_timeout_secs: u64,
     #[serde(default = "default_routes")]
-    routes: Vec<String>,
+    pub(crate) routes: Vec<String>,
     #[serde(default)]
     viewports: Option<Vec<ViewportSpec>>,
 }
@@ -83,11 +78,12 @@ pub fn default_viewports() -> Vec<Viewport> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn parse_kantei_toml(raw: &str) -> Result<Option<UiConfig>> {
-    let parsed: KanteiToml = toml::from_str(raw).context("parse .kantei.toml")?;
-    let Some(ui) = parsed.ui else {
-        return Ok(None);
-    };
+    crate::config::parse_kantei_config(raw)?.validate_ui()
+}
+
+pub(crate) fn validate_raw_ui_config(ui: RawUiConfig) -> Result<UiConfig> {
     if ui.command.trim().is_empty() {
         bail!("[ui].command in .kantei.toml must not be empty");
     }
@@ -139,13 +135,13 @@ pub fn parse_kantei_toml(raw: &str) -> Result<Option<UiConfig>> {
             out
         }
     };
-    Ok(Some(UiConfig {
+    Ok(UiConfig {
         command: ui.command.trim().to_string(),
         ready_url,
         ready_timeout_secs: ui.ready_timeout_secs.max(1),
         routes,
         viewports,
-    }))
+    })
 }
 
 fn parse_viewport_shorthand(s: &str) -> Result<(u32, u32)> {
@@ -167,23 +163,9 @@ fn parse_viewport_shorthand(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
+#[allow(dead_code)]
 pub fn load_ui_config(repo: &Path, head_sha: &str) -> Result<Option<UiConfig>> {
-    if let Ok(raw) = git::git_stdout(repo, &["show", &format!("{head_sha}:.kantei.toml")]) {
-        return parse_kantei_toml(&raw);
-    }
-    // Only fall back to working-tree .kantei.toml when reviewing the checked-out HEAD commit
-    let head_is_checked_out = git::rev_parse(repo, "HEAD")
-        .map(|h| h == head_sha)
-        .unwrap_or(false);
-    if head_is_checked_out {
-        let disk_path = repo.join(".kantei.toml");
-        if disk_path.exists() {
-            let raw = std::fs::read_to_string(&disk_path)
-                .with_context(|| format!("read {}", disk_path.display()))?;
-            return parse_kantei_toml(&raw);
-        }
-    }
-    Ok(None)
+    crate::config::load_kantei_config(repo, head_sha)?.validate_ui()
 }
 
 pub fn is_ui_file(path: &str) -> bool {
@@ -988,6 +970,7 @@ mod tests {
     fn mk_file(path: &str, is_test: bool) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
+            old_path: None,
             status: "M".to_string(),
             is_test,
             added: 10,

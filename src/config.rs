@@ -1,0 +1,241 @@
+use crate::git;
+use crate::ui::{self, UiConfig};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffConfig {
+    pub exclude_globs: Vec<String>,
+    pub max_shard_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticGateCheckConfig {
+    pub name: String,
+    pub command: String,
+    pub paths: Vec<String>,
+    pub timeout_secs: u64,
+    pub blocking: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaticGatesConfig {
+    pub checks: Vec<StaticGateCheckConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KanteiConfig {
+    raw_ui: Option<toml::Value>,
+    pub diff: DiffConfig,
+    pub static_gates: StaticGatesConfig,
+}
+
+impl KanteiConfig {
+    pub fn validate_ui(&self) -> Result<Option<UiConfig>> {
+        let Some(raw) = &self.raw_ui else {
+            return Ok(None);
+        };
+        let parsed: ui::RawUiConfig = raw
+            .clone()
+            .try_into()
+            .context("parse [ui] section in .kantei.toml")?;
+        Ok(Some(ui::validate_raw_ui_config(parsed)?))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawKanteiToml {
+    ui: Option<toml::Value>,
+    #[serde(default)]
+    diff: Option<RawDiffConfig>,
+    #[serde(default)]
+    static_gates: Option<RawStaticGatesConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawDiffConfig {
+    #[serde(default)]
+    exclude_globs: Vec<String>,
+    #[serde(default)]
+    max_shard_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawStaticGatesConfig {
+    #[serde(default)]
+    checks: Vec<RawStaticGateCheck>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawStaticGateCheck {
+    name: String,
+    command: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default = "default_static_gate_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_static_gate_blocking")]
+    blocking: bool,
+}
+
+fn default_static_gate_timeout_secs() -> u64 {
+    120
+}
+
+fn default_static_gate_blocking() -> bool {
+    true
+}
+
+pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
+    let parsed: RawKanteiToml = toml::from_str(raw).context("parse .kantei.toml")?;
+
+    let diff = match parsed.diff {
+        Some(raw_diff) => {
+            if raw_diff.max_shard_bytes == Some(0) {
+                bail!("[diff].max_shard_bytes in .kantei.toml must be > 0");
+            }
+            DiffConfig {
+                exclude_globs: raw_diff
+                    .exclude_globs
+                    .into_iter()
+                    .map(|g| g.trim().to_string())
+                    .filter(|g| !g.is_empty())
+                    .collect(),
+                max_shard_bytes: raw_diff.max_shard_bytes,
+            }
+        }
+        None => DiffConfig::default(),
+    };
+
+    let static_gates = match parsed.static_gates {
+        Some(raw_sg) => {
+            let mut checks = Vec::with_capacity(raw_sg.checks.len());
+            for c in raw_sg.checks {
+                let name = c.name.trim().to_string();
+                if name.is_empty() {
+                    bail!("[[static_gates.checks]].name in .kantei.toml must not be empty");
+                }
+                let command = c.command.trim().to_string();
+                if command.is_empty() {
+                    bail!("[[static_gates.checks]].command in .kantei.toml must not be empty");
+                }
+                checks.push(StaticGateCheckConfig {
+                    name,
+                    command,
+                    paths: c
+                        .paths
+                        .into_iter()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
+                    timeout_secs: c.timeout_secs.max(1),
+                    blocking: c.blocking,
+                });
+            }
+            StaticGatesConfig { checks }
+        }
+        None => StaticGatesConfig::default(),
+    };
+
+    Ok(KanteiConfig {
+        raw_ui: parsed.ui,
+        diff,
+        static_gates,
+    })
+}
+
+pub fn load_kantei_config(repo: &Path, head_sha: &str) -> Result<KanteiConfig> {
+    if git::file_exists_at_ref(repo, head_sha, ".kantei.toml") {
+        let raw = git::git_stdout(repo, &["show", &format!("{head_sha}:.kantei.toml")])
+            .context("read .kantei.toml from head_sha")?;
+        return parse_kantei_config(&raw);
+    }
+    // Fall back to working-tree .kantei.toml only when reviewing the checked-out HEAD commit
+    let head_is_checked_out = git::rev_parse(repo, "HEAD")
+        .map(|h| h == head_sha)
+        .unwrap_or(false);
+    if head_is_checked_out {
+        let disk_path = repo.join(".kantei.toml");
+        if disk_path.exists() {
+            let raw = std::fs::read_to_string(&disk_path)
+                .with_context(|| format!("read {}", disk_path.display()))?;
+            return parse_kantei_config(&raw);
+        }
+    }
+    Ok(KanteiConfig::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_unified_kantei_config() {
+        let raw = r#"
+[ui]
+command = "npm run dev"
+ready_url = "http://127.0.0.1:5173"
+routes = ["/", "/settings"]
+
+[diff]
+exclude_globs = ["docs/generated/**", "*.snap.json"]
+max_shard_bytes = 65536
+
+[[static_gates.checks]]
+name = "cargo-check"
+command = "cargo check --all-targets"
+paths = ["src/**", "Cargo.toml"]
+timeout_secs = 90
+blocking = true
+
+[[static_gates.checks]]
+name = "docs-lint"
+command = "echo ok"
+blocking = false
+"#;
+        let cfg = parse_kantei_config(raw).unwrap();
+        let ui = cfg.validate_ui().unwrap().unwrap();
+        assert_eq!(ui.command, "npm run dev");
+        assert_eq!(ui.routes, vec!["/", "/settings"]);
+        assert_eq!(cfg.diff.exclude_globs, vec!["docs/generated/**", "*.snap.json"]);
+        assert_eq!(cfg.diff.max_shard_bytes, Some(65536));
+        assert_eq!(cfg.static_gates.checks.len(), 2);
+        assert_eq!(cfg.static_gates.checks[0].name, "cargo-check");
+        assert_eq!(cfg.static_gates.checks[0].timeout_secs, 90);
+        assert!(cfg.static_gates.checks[0].blocking);
+        assert_eq!(cfg.static_gates.checks[1].timeout_secs, 120);
+        assert!(!cfg.static_gates.checks[1].blocking);
+    }
+
+    #[test]
+    fn test_invalid_configs_rejected() {
+        assert!(parse_kantei_config("[diff]\nmax_shard_bytes = 0\n").is_err());
+        assert!(
+            parse_kantei_config("[[static_gates.checks]]\nname = \"\"\ncommand = \"true\"\n")
+                .is_err()
+        );
+        assert!(
+            parse_kantei_config("[[static_gates.checks]]\nname = \"lint\"\ncommand = \"   \"\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_invalid_ui_section_deferred_until_validate_ui() {
+        let raw = r#"
+[ui]
+command = "npm run dev"
+ready_url = "http://127.0.0.1:5173"
+viewports = ["mobile"]
+
+[diff]
+exclude_globs = ["*.snap"]
+"#;
+        // Loading config succeeds when UI validation is skipped
+        let cfg = parse_kantei_config(raw).unwrap();
+        assert_eq!(cfg.diff.exclude_globs, vec!["*.snap"]);
+        // Validating UI rejects the invalid viewport shorthand
+        assert!(cfg.validate_ui().is_err());
+    }
+}

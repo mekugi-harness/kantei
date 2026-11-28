@@ -265,6 +265,23 @@ pub struct RoutingInfo {
     pub service_tier: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageDiagnostic {
+    pub stage: String,
+    pub status: String, // "ok" | "error" | "skipped"
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoverageSummary {
+    pub shards_total: usize,
+    pub shards_completed: usize,
+    pub prod_files_included: usize,
+    pub truncated_prod_files: Vec<String>,
+    pub excluded_generated_files: Vec<String>,
+    pub stage_diagnostics: Vec<StageDiagnostic>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub schema_version: String,
@@ -283,6 +300,8 @@ pub struct ReviewReport {
     pub approach_meta: ApproachMeta,
     pub ui_findings: Vec<UiFinding>,
     pub ui_meta: UiMeta,
+    #[serde(default)]
+    pub coverage: CoverageSummary,
     pub usage: UsageSummary,
 }
 

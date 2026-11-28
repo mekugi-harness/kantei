@@ -590,6 +590,7 @@ mod tests {
     fn prod_file(path: &str, status: &str, added: usize, deleted: usize) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
+            old_path: None,
             status: status.to_string(),
             is_test: git::is_test_path(path),
             added,

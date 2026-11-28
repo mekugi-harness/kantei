@@ -1,26 +1,37 @@
 use crate::approach;
 use crate::approach_gate::{self, ApproachMode};
 use crate::auth::{self, ResolvedAuth, ServiceTier};
+use crate::config;
 use crate::decision_log;
 use crate::git;
 use crate::kagami::KagamiClient;
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
-use crate::ui::{self, UiRequirement};
+use crate::shard::{self, ShardCandidate};
+use crate::static_gates;
 use crate::types::{
-    ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
-    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
-    StaticGateReport, TargetInfo, TestQualityFinding, UiMeta, UsageSummary, Verdict,
+    ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
+    DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
+    RoutingInfo, StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, UiMeta,
+    UsageSummary, Verdict,
 };
+use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+pub const SCHEMA_VERSION: &str = "0.7";
+const GLOBAL_LLM_CONCURRENCY: usize = 6;
+const FALSIFIER_CONCURRENCY: usize = 4;
+const REPRO_CONCURRENCY: usize = 2;
 
 #[derive(Debug)]
 pub struct PreflightError(pub String);
@@ -63,11 +74,27 @@ pub struct RunOptions {
 
 #[derive(Debug, Deserialize)]
 struct CriticCandidate {
-    channel: String, category: String, severity: String, file: String,
-    lines: [usize; 2], summary: String, initial_evidence: String,
+    channel: String,
+    category: String,
+    severity: String,
+    file: String,
+    lines: [usize; 2],
+    summary: String,
+    initial_evidence: String,
 }
+
 #[derive(Debug, Deserialize)]
-struct CriticDocNote { file: String, lines: [usize; 2], summary: String }
+struct BlockingCriticResponse {
+    candidates: Vec<CriticCandidate>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriticDocNote {
+    file: String,
+    lines: [usize; 2],
+    summary: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct CriticPerfNote {
     file: String,
@@ -77,6 +104,7 @@ struct CriticPerfNote {
     summary: String,
     suggested_fix: String,
 }
+
 #[derive(Debug, Deserialize)]
 struct CriticTestQualityNote {
     file: String,
@@ -86,27 +114,41 @@ struct CriticTestQualityNote {
     summary: String,
     suggested_fix: String,
 }
+
 #[derive(Debug, Deserialize)]
-struct CriticResponse {
-    candidates: Vec<CriticCandidate>,
+struct AdvisoryCriticResponse {
+    #[serde(default)]
     doc_and_wording_findings: Vec<CriticDocNote>,
     #[serde(default)]
     perf_findings: serde_json::Value,
     #[serde(default)]
     test_quality_findings: serde_json::Value,
 }
+
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
-    decision: String, rejection_reason: String, notes: String,
-    proof_type: String, evidence: String, test_patch: String,
+    decision: String,
+    rejection_reason: String,
+    notes: String,
+    proof_type: String,
+    evidence: String,
+    test_patch: String,
 }
+
 #[derive(Debug, Deserialize)]
 struct AuditorCandidate {
-    source: String, file: String, lines: [usize; 2], kind: String,
-    rationale: String, estimated_loc_saved: usize,
+    source: String,
+    file: String,
+    lines: [usize; 2],
+    kind: String,
+    rationale: String,
+    estimated_loc_saved: usize,
 }
+
 #[derive(Debug, Deserialize)]
-struct AuditorResponse { bloat_candidates: Vec<AuditorCandidate> }
+struct AuditorResponse {
+    bloat_candidates: Vec<AuditorCandidate>,
+}
 
 /// Enforces ADR-0002 proof policy for reachability_trace vs repro_test.
 pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bool {
@@ -114,6 +156,18 @@ pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bo
         VerifyReproMode::Always => false,
         VerifyReproMode::Auto => channel != "local_control_flow",
         VerifyReproMode::Never => true,
+    }
+}
+
+/// Computes the final verdict from fail-closed stage error state and blocking findings.
+/// Fail-open advisory diagnostics do not flip had_stage_error.
+pub fn resolve_verdict(had_stage_error: bool, blocking_count: usize) -> Verdict {
+    if had_stage_error {
+        Verdict::Incomplete
+    } else if blocking_count > 0 {
+        Verdict::Blocking
+    } else {
+        Verdict::Clean
     }
 }
 
@@ -195,46 +249,59 @@ where
         .collect()
 }
 
-fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_sha: &str, files: &[git::ChangedFile], budget: usize) -> Result<(String, Vec<String>, Vec<String>)> {
+fn build_diff_preview_from_map(
+    files: &[git::ChangedFile],
+    diffs: &HashMap<String, String>,
+    generated_set: &HashSet<String>,
+    include_tests: bool,
+    budget: usize,
+) -> String {
     let mut out = String::new();
-    let mut truncated_prod = Vec::new();
-    let mut truncated_tests = Vec::new();
-    // Production files first (skip lockfiles/generated), then tests
-    let mut ordered: Vec<&git::ChangedFile> = files.iter().collect();
-    ordered.sort_by_key(|f| (f.is_test, is_generated_or_lock(&f.path)));
+    let mut ordered: Vec<&git::ChangedFile> = files
+        .iter()
+        .filter(|f| !generated_set.contains(&f.path) && (include_tests || !f.is_test))
+        .collect();
+    ordered.sort_by_key(|f| (f.is_test, !shard::is_interface_or_entry(&f.path)));
     for f in ordered {
-        if is_generated_or_lock(&f.path) {
+        let Some(piece) = diffs.get(&f.path) else {
             continue;
-        }
+        };
         let remaining = budget.saturating_sub(out.len());
         if remaining < 512 {
-            if f.is_test {
-                truncated_tests.push(f.path.clone());
-            } else {
-                truncated_prod.push(f.path.clone());
-            }
-            continue;
+            break;
         }
-        let piece = git::diff_text(repo, base_sha, head_sha, Some(&f.path), remaining)?;
-        if piece.contains("[diff truncated;") {
-            if f.is_test {
-                truncated_tests.push(f.path.clone());
-            } else {
-                truncated_prod.push(f.path.clone());
+        if piece.len() > remaining {
+            let mut cut = remaining;
+            while cut > 0 && !piece.is_char_boundary(cut) {
+                cut -= 1;
             }
+            out.push_str(&piece[..cut]);
+            out.push_str("\n... [diff truncated; use tools.git_diff({ path })] ...\n");
+            break;
         }
-        out.push_str(&piece);
-        out.push('\n');
+        out.push_str(piece);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
     }
-    Ok((out, truncated_prod, truncated_tests))
+    out
 }
 
-fn is_generated_or_lock(path: &str) -> bool {
-    path.ends_with(".lock")
-        || path.ends_with("package-lock.json")
-        || path.ends_with(".min.js")
-        || path.ends_with("dist/runtime.mjs")
-        || path.ends_with("dist/ui_probe.mjs")
+fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
+    files
+        .iter()
+        .map(|f| {
+            let tag = if generated_set.contains(&f.path) {
+                ", generated"
+            } else if f.is_test {
+                ", test"
+            } else {
+                ""
+            };
+            format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, tag)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn extract_json_object(raw: &str) -> &str {
@@ -248,7 +315,9 @@ fn extract_json_object(raw: &str) -> &str {
     {
         return rest[..end].trim();
     }
-    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}')) && end > start {
+    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}'))
+        && end > start
+    {
         return &s[start..=end];
     }
     s
@@ -278,6 +347,52 @@ pub fn build_routing_info(
     }
 }
 
+struct Stage1aOutcome {
+    candidates: Vec<ShardCandidate>,
+    shards_completed: usize,
+    had_stage_error: bool,
+    diagnostics: Vec<StageDiagnostic>,
+    usage: UsageSummary,
+}
+
+struct Stage1bOutcome {
+    candidates: Vec<ShardCandidate>,
+    had_stage_error: bool,
+    diagnostics: Vec<StageDiagnostic>,
+    usage: UsageSummary,
+}
+
+struct AdvisoryOutcome {
+    doc_findings: Vec<DocWordingFinding>,
+    perf_findings: Vec<PerfFinding>,
+    test_quality_findings: Vec<TestQualityFinding>,
+    diagnostics: Vec<StageDiagnostic>,
+    usage: UsageSummary,
+}
+
+struct AuditorOutcome {
+    bloat_candidates: Vec<BloatCandidate>,
+    diagnostics: Vec<StageDiagnostic>,
+    usage: UsageSummary,
+}
+
+enum Stage23Result {
+    Promoted {
+        finding: Box<BlockingFinding>,
+        log_entry: Box<DecisionEntry>,
+    },
+    Rejected(RejectedFinding),
+    TimedOut,
+}
+
+struct Stage23TaskOutput {
+    cand_idx: usize,
+    result: Stage23Result,
+    had_stage_error: bool,
+    diagnostic: Option<StageDiagnostic>,
+    usage: UsageSummary,
+}
+
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
@@ -290,17 +405,29 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     );
     let run_deadline = std::time::Instant::now() + Duration::from_secs(opts.timeout_secs.max(30));
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
-    let base_sha = git::rev_parse(&opts.repo, &base_ref).with_context(|| format!("resolve base ref {base_ref}"))?;
-    let head_sha = git::rev_parse(&opts.repo, &opts.head_ref).with_context(|| format!("resolve head ref {}", opts.head_ref))?;
+    let base_sha = git::rev_parse(&opts.repo, &base_ref)
+        .with_context(|| format!("resolve base ref {base_ref}"))?;
+    let head_sha = git::rev_parse(&opts.repo, &opts.head_ref)
+        .with_context(|| format!("resolve head ref {}", opts.head_ref))?;
     let files = git::changed_files(&opts.repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&opts.repo, &base_sha, &head_sha, &files)?;
-    let mut dlog = match &opts.decision_log_path { Some(p) => decision_log::load(p)?, None => Default::default() };
+    let mut dlog = match &opts.decision_log_path {
+        Some(p) => decision_log::load(p)?,
+        None => Default::default(),
+    };
     let cb_files = decision_log::check_circuit_breaker(&dlog, &metrics);
     if !cb_files.is_empty() {
         metrics.circuit_breaker_triggered = true;
         metrics.circuit_breaker_files = cb_files;
     }
-    let static_gates = StaticGateReport { status: if opts.no_static_gates { "skipped".to_string() } else { "not_configured".to_string() }, checks: Vec::new() };
+    let default_static_gates = StaticGateReport {
+        status: if opts.no_static_gates {
+            "skipped".to_string()
+        } else {
+            "not_configured".to_string()
+        },
+        checks: Vec::new(),
+    };
     let default_approach_meta = ApproachMeta {
         status: if opts.approach_mode == ApproachMode::ForceOff {
             "disabled".to_string()
@@ -315,39 +442,71 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.6".to_string(),
-            target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            schema_version: SCHEMA_VERSION.to_string(),
+            target: TargetInfo {
+                repo: runner::repo_display(&opts.repo),
+                base_ref,
+                head_ref: opts.head_ref,
+                base_sha,
+                head_sha,
+            },
             routing,
-            verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
-            blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            perf_findings: Vec::new(), test_quality_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
-            approach_findings: Vec::new(), approach_meta: default_approach_meta,
-            ui_findings: Vec::new(), ui_meta: UiMeta::default(),
+            verdict: Verdict::CircuitBreaker,
+            static_gates: default_static_gates,
+            diff_metrics: metrics,
+            blocking_findings: Vec::new(),
+            doc_and_wording_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            bloat_candidates: Vec::new(),
+            rejected_findings: Vec::new(),
+            approach_findings: Vec::new(),
+            approach_meta: default_approach_meta,
+            ui_findings: Vec::new(),
+            ui_meta: UiMeta::default(),
+            coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         });
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.6".to_string(),
-            target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            schema_version: SCHEMA_VERSION.to_string(),
+            target: TargetInfo {
+                repo: runner::repo_display(&opts.repo),
+                base_ref,
+                head_ref: opts.head_ref,
+                base_sha,
+                head_sha,
+            },
             routing,
-            verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
-            blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            perf_findings: Vec::new(), test_quality_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
-            approach_findings: Vec::new(), approach_meta: default_approach_meta,
-            ui_findings: Vec::new(), ui_meta: UiMeta::default(),
+            verdict: Verdict::Clean,
+            static_gates: default_static_gates,
+            diff_metrics: metrics,
+            blocking_findings: Vec::new(),
+            doc_and_wording_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            bloat_candidates: Vec::new(),
+            rejected_findings: Vec::new(),
+            approach_findings: Vec::new(),
+            approach_meta: default_approach_meta,
+            ui_findings: Vec::new(),
+            ui_meta: UiMeta::default(),
+            coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
         });
     }
 
-    // Stage 0: Fail-fast browser preflight & deterministic UI/UX audit BEFORE spending any LLM tokens
-    // Decide no-UI-changes and explicit --skip-browser BEFORE loading/validating .kantei.toml
+    // Load unified .kantei.toml configuration once
+    let kantei_cfg = config::load_kantei_config(&opts.repo, &head_sha)?;
+
+    // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens
     let (ui_findings, ui_meta) = if !ui::has_prod_ui_changes(&files) {
         (Vec::new(), UiRequirement::SkippedNoUiChanges.skipped_meta())
     } else if opts.skip_browser {
         (Vec::new(), UiRequirement::SkippedByFlag.skipped_meta())
     } else {
-        let ui_cfg = ui::load_ui_config(&opts.repo, &head_sha)?;
+        let ui_cfg = kantei_cfg.validate_ui()?;
         match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
             UiRequirement::Required(cfg) => {
                 let repo_c = opts.repo.clone();
@@ -374,64 +533,750 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let kagami = KagamiClient::discover(opts.kagami_bin.as_deref());
-    let prod_paths: Vec<String> = files.iter().filter(|f| !f.is_test).map(|f| f.path.clone()).collect();
-    let kagami_dead = kagami.dead_for_paths(&opts.repo, &prod_paths);
-    let kagami_similar = kagami.similar_for_paths(&opts.repo, &prod_paths);
-    let gate_eval = approach_gate::evaluate_gate_for_repo(&opts.repo, &base_sha, &head_sha, opts.approach_mode, &files)?;
-    let (diff_preview, truncated_prod, truncated_tests) = build_prioritized_diff_preview(&opts.repo, &base_sha, &head_sha, &files, 96 * 1024)?;
+    let sg_repo = opts.repo.clone();
+    let sg_head = head_sha.clone();
+    let sg_files = files.clone();
+    let sg_cfg = kantei_cfg.static_gates.clone();
+    let sg_skip = opts.no_static_gates;
+    let sg_sandbox = opts.sandbox;
+    let sg_sandbox_image = opts.sandbox_image.clone();
+    let static_gates_outcome = tokio::task::spawn_blocking(move || {
+        static_gates::run_static_gates(
+            &sg_repo,
+            &sg_head,
+            &sg_files,
+            &sg_cfg,
+            sg_skip,
+            sg_sandbox,
+            &sg_sandbox_image,
+            run_deadline,
+        )
+    })
+    .await?;
+
+    let mut had_stage_error = static_gates_outcome.infra_error;
+    let mut stage_diagnostics: Vec<StageDiagnostic> = Vec::new();
+    if static_gates_outcome.infra_error {
+        stage_diagnostics.push(StageDiagnostic {
+            stage: "static_gates".to_string(),
+            status: "error".to_string(),
+            message: "static gates hit infrastructure or timeout error".to_string(),
+        });
+    }
+
+    // Blocking prep off the async runtime: single-pass diff_by_file + kagami + approach_gate + sharding
+    let prep_repo = opts.repo.clone();
+    let prep_base = base_sha.clone();
+    let prep_head = head_sha.clone();
+    let prep_files = files.clone();
+    let prep_kagami_bin = opts.kagami_bin.clone();
+    let prep_approach_mode = opts.approach_mode;
+    let prep_exclude_globs = kantei_cfg.diff.exclude_globs.clone();
+    let prep_max_shard_bytes = kantei_cfg.diff.max_shard_bytes;
+
+    let (kagami, kagami_dead, kagami_similar, gate_eval, diffs, shard_plan) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let kagami = KagamiClient::discover(prep_kagami_bin.as_deref());
+            let prod_paths: Vec<String> = prep_files
+                .iter()
+                .filter(|f| !f.is_test)
+                .map(|f| f.path.clone())
+                .collect();
+            let kagami_dead = kagami.dead_for_paths(&prep_repo, &prod_paths);
+            let kagami_similar = kagami.similar_for_paths(&prep_repo, &prod_paths);
+            let gate_eval = approach_gate::evaluate_gate_for_repo(
+                &prep_repo,
+                &prep_base,
+                &prep_head,
+                prep_approach_mode,
+                &prep_files,
+            )?;
+            let diffs = git::diff_by_file(&prep_repo, &prep_base, &prep_head)?;
+            let shard_plan = shard::build_shards(
+                &prep_repo,
+                &prep_head,
+                &prep_files,
+                &diffs,
+                &prep_exclude_globs,
+                prep_max_shard_bytes,
+            );
+            Ok((kagami, kagami_dead, kagami_similar, gate_eval, diffs, shard_plan))
+        })
+        .await??;
+
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
         None => String::new(),
     };
-    let read_ctx = Arc::new(RepoReadContext { repo: opts.repo.clone(), base_sha: base_sha.clone(), head_sha: head_sha.clone(), kagami: kagami.clone() });
+    let read_ctx = Arc::new(RepoReadContext {
+        repo: opts.repo.clone(),
+        base_sha: base_sha.clone(),
+        head_sha: head_sha.clone(),
+        kagami: kagami.clone(),
+    });
     let mut total_usage = UsageSummary::default();
+    if !shard_plan.overflow_prod_files.is_empty() {
+        had_stage_error = true;
+        stage_diagnostics.push(StageDiagnostic {
+            stage: "shard_overflow".to_string(),
+            status: "error".to_string(),
+            message: format!(
+                "{} production file(s) exceeded MAX_SHARDS and could not be assigned to a blocking critic: {}",
+                shard_plan.overflow_prod_files.len(),
+                shard_plan.overflow_prod_files.join(", ")
+            ),
+        });
+    }
 
-    // Shared cacheable prefix across ALL stages: identical instructions + tools + cache_key + diff prefix
-    let shared_cache_key = format!("kantei-{head_sha}");
-    let file_list = files.iter().map(|f| format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, if f.is_test { ", test" } else { "" })).collect::<Vec<_>>().join("\n");
-    let mut trunc_note = String::new();
-    if !truncated_prod.is_empty() {
-        trunc_note.push_str(&format!(
-            "\n\nTRUNCATED PRODUCTION FILES (fetch these via Promise.all(paths.map(p => tools.git_diff({{ path: p }}))) on turn 1):\n{}",
-            truncated_prod.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+    let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
+    let file_manifest = build_manifest(&files, &generated_set);
+    let shards_total = shard_plan.shards.len();
+
+    // Build per-shard cacheable prefixes & file->shard lookup for Falsifier prompt-cache reuse
+    let mut shard_prefixes: Vec<String> = Vec::with_capacity(shards_total);
+    let mut file_to_shard: HashMap<String, usize> = HashMap::new();
+    for s in &shard_plan.shards {
+        for f in &s.files {
+            file_to_shard.insert(shard::normalize_repo_path(f), s.id);
+        }
+        let shard_file_list = s.files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n");
+        shard_prefixes.push(format!(
+            "Target diff: {base_sha}..{head_sha}\n\nFull changed file manifest:\n{file_manifest}\n\nAssigned Shard {}/{} ({}):\n{shard_file_list}\n\nShard Unified Diff:\n{}",
+            s.id + 1,
+            shards_total,
+            s.label,
+            s.diff_text
         ));
     }
-    if !truncated_tests.is_empty() {
-        trunc_note.push_str(&format!(
-            "\n\nTRUNCATED TEST FILES (fetch via tools.git_diff({{ path }}) if needed for test_quality_findings):\n{}",
-            truncated_tests.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
-        ));
-    }
-    let shared_diff_prefix = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
 
-    // Stage 1: Scoped Critic (blind to pr_context and decision_log)
-    let critic_schema_str = serde_json::to_string(&prompts::critic_schema())?;
-    let critic_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{critic_schema_str}", prompts::CRITIC_INSTRUCTIONS);
-    let remaining_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(15_000) as u64;
-    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), service_tier: opts.service_tier, thinking_effort: routing.critic_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: remaining_ms };
-    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), critic_input, true, None, None, shared_cache_key.clone()).await.context("critic stage failed")?;
-    add_usage(&mut total_usage, &critic_out.usage);
-    let mut had_stage_error = critic_out.budget_exhausted;
-    let critic_parsed: CriticResponse = serde_json::from_str(extract_json_object(&critic_out.text)).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
-    let doc_findings: Vec<DocWordingFinding> = critic_parsed.doc_and_wording_findings.into_iter().enumerate().map(|(i, d)| DocWordingFinding { id: format!("D-{:03}", i + 1), file: d.file, lines: d.lines, summary: d.summary }).collect();
-    let perf_findings = filter_perf_findings(critic_parsed.perf_findings, |file| {
-        git::file_exists_at_ref(&opts.repo, &head_sha, file)
-            || git::file_exists_at_ref(&opts.repo, &base_sha, file)
-    });
-    let test_quality_findings = filter_test_quality_findings(critic_parsed.test_quality_findings, |file| {
-        git::file_exists_at_ref(&opts.repo, &head_sha, file)
-            || git::file_exists_at_ref(&opts.repo, &base_sha, file)
-    });
+    let xbound_needed = shards_total >= 2 || shard_plan.has_schema_or_protocol_changes;
+    let shard_map_summary = shard_plan
+        .shards
+        .iter()
+        .map(|s| format!("- Shard s{} ({}, {} bytes): {}", s.id, s.label, s.bytes, s.files.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let xbound_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 32 * 1024);
+    let xbound_prefix = format!(
+        "Target diff: {base_sha}..{head_sha}\n\nFull changed file manifest (note: [generated] files have 0 diff bytes so you can spot asymmetric updates):\n{file_manifest}\n\nShard Map:\n{shard_map_summary}\n\nInterface & Priority Diff Preview:\n{xbound_diff_preview}"
+    );
+
+    let advisory_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, true, 80 * 1024);
+    let auditor_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 80 * 1024);
+
+    let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
+    let advisory_schema_str = serde_json::to_string(&prompts::advisory_critic_schema())?;
+    let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
+
+    let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
+
+    // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
+    // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B)
+    let stage1a_fut = {
+        let llm_sem = Arc::clone(&llm_sem);
+        let read_ctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let model = opts.model.clone();
+        let service_tier = opts.service_tier;
+        let effort = routing.critic_effort.clone();
+        let max_steps = opts.max_critic_steps;
+        let head_sha = head_sha.clone();
+        let schema_str = blocking_schema_str.clone();
+        let prefixes = shard_prefixes.clone();
+        async move {
+            let mut set = JoinSet::new();
+            for (shard_id, prefix) in prefixes.into_iter().enumerate() {
+                let sem = Arc::clone(&llm_sem);
+                let rctx = Arc::clone(&read_ctx);
+                let auth = auth.clone();
+                let model = model.clone();
+                let effort = effort.clone();
+                let ckey = format!("kantei-{head_sha}-s{shard_id}");
+                let sschema = schema_str.clone();
+                set.spawn(async move {
+                    let rem_ms = run_deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64;
+                    if rem_ms < 5_000 {
+                        return (shard_id, Err(anyhow::anyhow!("review deadline exhausted before shard s{shard_id}")));
+                    }
+                    let _permit = match sem.acquire_owned().await {
+                        Ok(p) => p,
+                        Err(e) => return (shard_id, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
+                    };
+                    let rem_ms = run_deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .max(5_000) as u64;
+                    let cfg = StageConfig {
+                        auth,
+                        model,
+                        service_tier,
+                        thinking_effort: effort,
+                        max_steps,
+                        timeout_ms: rem_ms,
+                    };
+                    let input = format!(
+                        "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{sschema}",
+                        prompts::BLOCKING_CRITIC_INSTRUCTIONS
+                    );
+                    let res = runner::run_stage(
+                        &cfg,
+                        rctx,
+                        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                        input,
+                        true,
+                        None,
+                        None,
+                        ckey,
+                    )
+                    .await;
+                    (shard_id, res)
+                });
+            }
+
+            let mut out = Stage1aOutcome {
+                candidates: Vec::new(),
+                shards_completed: 0,
+                had_stage_error: false,
+                diagnostics: Vec::new(),
+                usage: UsageSummary::default(),
+            };
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Err(e) => {
+                        out.had_stage_error = true;
+                        out.diagnostics.push(StageDiagnostic {
+                            stage: "blocking_critic".to_string(),
+                            status: "error".to_string(),
+                            message: format!("shard task join error: {e}"),
+                        });
+                    }
+                    Ok((shard_id, Err(e))) => {
+                        out.had_stage_error = true;
+                        out.diagnostics.push(StageDiagnostic {
+                            stage: format!("blocking_critic_s{shard_id}"),
+                            status: "error".to_string(),
+                            message: format!("{e:#}"),
+                        });
+                    }
+                    Ok((shard_id, Ok(stage_out))) => {
+                        add_usage(&mut out.usage, &stage_out.usage);
+                        if stage_out.budget_exhausted {
+                            out.had_stage_error = true;
+                            out.diagnostics.push(StageDiagnostic {
+                                stage: format!("blocking_critic_s{shard_id}"),
+                                status: "error".to_string(),
+                                message: "step budget exhausted".to_string(),
+                            });
+                        }
+                        match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
+                            Ok(parsed) => {
+                                if !stage_out.budget_exhausted {
+                                    out.shards_completed += 1;
+                                }
+                                for (idx, c) in parsed.candidates.into_iter().enumerate() {
+                                    out.candidates.push(ShardCandidate {
+                                        origin_shard_id: Some(shard_id),
+                                        sort_shard_id: shard_id,
+                                        idx,
+                                        channel: c.channel,
+                                        category: c.category,
+                                        severity: c.severity,
+                                        file: c.file,
+                                        lines: c.lines,
+                                        summary: c.summary,
+                                        initial_evidence: c.initial_evidence,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                out.had_stage_error = true;
+                                out.diagnostics.push(StageDiagnostic {
+                                    stage: format!("blocking_critic_s{shard_id}"),
+                                    status: "error".to_string(),
+                                    message: format!("invalid JSON: {e}"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+    };
+
+    let stage1b_fut = {
+        let llm_sem = Arc::clone(&llm_sem);
+        let read_ctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let model = opts.model.clone();
+        let service_tier = opts.service_tier;
+        let effort = routing.critic_effort.clone();
+        let max_steps = opts.max_critic_steps;
+        let ckey = format!("kantei-{head_sha}-xbound");
+        let schema_str = blocking_schema_str.clone();
+        let prefix = xbound_prefix.clone();
+        let file_to_shard = file_to_shard.clone();
+        let xbound_sort_id = shards_total;
+        async move {
+            let mut out = Stage1bOutcome {
+                candidates: Vec::new(),
+                had_stage_error: false,
+                diagnostics: Vec::new(),
+                usage: UsageSummary::default(),
+            };
+            if !xbound_needed {
+                return out;
+            }
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if rem_ms < 5_000 {
+                out.had_stage_error = true;
+                out.diagnostics.push(StageDiagnostic {
+                    stage: "cross_boundary_critic".to_string(),
+                    status: "error".to_string(),
+                    message: "review deadline exhausted".to_string(),
+                });
+                return out;
+            }
+            let _permit = match llm_sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    out.had_stage_error = true;
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "cross_boundary_critic".to_string(),
+                        status: "error".to_string(),
+                        message: format!("llm semaphore closed: {e}"),
+                    });
+                    return out;
+                }
+            };
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .max(5_000) as u64;
+            let cfg = StageConfig {
+                auth,
+                model,
+                service_tier,
+                thinking_effort: effort,
+                max_steps,
+                timeout_ms: rem_ms,
+            };
+            let input = format!(
+                "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
+                prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS
+            );
+            match runner::run_stage(
+                &cfg,
+                read_ctx,
+                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                input,
+                true,
+                None,
+                None,
+                ckey,
+            )
+            .await
+            {
+                Ok(stage_out) => {
+                    add_usage(&mut out.usage, &stage_out.usage);
+                    if stage_out.budget_exhausted {
+                        out.had_stage_error = true;
+                        out.diagnostics.push(StageDiagnostic {
+                            stage: "cross_boundary_critic".to_string(),
+                            status: "error".to_string(),
+                            message: "step budget exhausted".to_string(),
+                        });
+                    }
+                    match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
+                        Ok(parsed) => {
+                            for (idx, c) in parsed.candidates.into_iter().enumerate() {
+                                let norm_f = shard::normalize_repo_path(&c.file);
+                                let origin_shard_id = file_to_shard.get(&norm_f).copied();
+                                out.candidates.push(ShardCandidate {
+                                    origin_shard_id,
+                                    sort_shard_id: xbound_sort_id,
+                                    idx,
+                                    channel: c.channel,
+                                    category: c.category,
+                                    severity: c.severity,
+                                    file: c.file,
+                                    lines: c.lines,
+                                    summary: c.summary,
+                                    initial_evidence: c.initial_evidence,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            out.had_stage_error = true;
+                            out.diagnostics.push(StageDiagnostic {
+                                stage: "cross_boundary_critic".to_string(),
+                                status: "error".to_string(),
+                                message: format!("invalid JSON: {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.had_stage_error = true;
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "cross_boundary_critic".to_string(),
+                        status: "error".to_string(),
+                        message: format!("{e:#}"),
+                    });
+                }
+            }
+            out
+        }
+    };
+
+    let advisory_fut = {
+        let llm_sem = Arc::clone(&llm_sem);
+        let read_ctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let model = opts.model.clone();
+        let service_tier = opts.service_tier;
+        let repo = opts.repo.clone();
+        let base_sha_c = base_sha.clone();
+        let head_sha_c = head_sha.clone();
+        let ckey = format!("kantei-{head_sha}-advisory");
+        let manifest = file_manifest.clone();
+        let diff_preview = advisory_diff_preview;
+        let schema_str = advisory_schema_str;
+        async move {
+            let mut out = AdvisoryOutcome {
+                doc_findings: Vec::new(),
+                perf_findings: Vec::new(),
+                test_quality_findings: Vec::new(),
+                diagnostics: Vec::new(),
+                usage: UsageSummary::default(),
+            };
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if rem_ms < 5_000 {
+                out.diagnostics.push(StageDiagnostic {
+                    stage: "advisory_critic".to_string(),
+                    status: "skipped".to_string(),
+                    message: "skipped: insufficient remaining deadline".to_string(),
+                });
+                return out;
+            }
+            let _permit = match llm_sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "advisory_critic".to_string(),
+                        status: "error".to_string(),
+                        message: format!("llm semaphore closed: {e}"),
+                    });
+                    return out;
+                }
+            };
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .max(5_000) as u64;
+            let cfg = StageConfig {
+                auth,
+                model,
+                service_tier,
+                thinking_effort: "medium".to_string(),
+                max_steps: 6,
+                timeout_ms: rem_ms,
+            };
+            let input = format!(
+                "Target diff: {base_sha_c}..{head_sha_c}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
+                prompts::ADVISORY_CRITIC_INSTRUCTIONS
+            );
+            match runner::run_stage(
+                &cfg,
+                read_ctx,
+                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                input,
+                true,
+                None,
+                None,
+                ckey,
+            )
+            .await
+            {
+                Ok(stage_out) => {
+                    add_usage(&mut out.usage, &stage_out.usage);
+                    match serde_json::from_str::<AdvisoryCriticResponse>(extract_json_object(&stage_out.text)) {
+                        Ok(parsed) => {
+                            out.doc_findings = parsed
+                                .doc_and_wording_findings
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, d)| DocWordingFinding {
+                                    id: format!("D-{:03}", i + 1),
+                                    file: d.file,
+                                    lines: d.lines,
+                                    summary: d.summary,
+                                })
+                                .collect();
+                            out.perf_findings = filter_perf_findings(parsed.perf_findings, |file| {
+                                git::file_exists_at_ref(&repo, &head_sha_c, file)
+                                    || git::file_exists_at_ref(&repo, &base_sha_c, file)
+                            });
+                            out.test_quality_findings =
+                                filter_test_quality_findings(parsed.test_quality_findings, |file| {
+                                    git::file_exists_at_ref(&repo, &head_sha_c, file)
+                                        || git::file_exists_at_ref(&repo, &base_sha_c, file)
+                                });
+                        }
+                        Err(e) => {
+                            out.diagnostics.push(StageDiagnostic {
+                                stage: "advisory_critic".to_string(),
+                                status: "error".to_string(),
+                                message: format!("invalid JSON (fail-open): {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "advisory_critic".to_string(),
+                        status: "error".to_string(),
+                        message: format!("stage error (fail-open): {e:#}"),
+                    });
+                }
+            }
+            out
+        }
+    };
+
+    let auditor_fut = {
+        let llm_sem = Arc::clone(&llm_sem);
+        let read_ctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let model = auditor_model.clone();
+        let service_tier = opts.service_tier;
+        let effort = routing.auditor_effort.clone();
+        let ckey = format!("kantei-{head_sha}-auditor");
+        let manifest = file_manifest.clone();
+        let diff_preview = auditor_diff_preview;
+        let base_sha_c = base_sha.clone();
+        let head_sha_c = head_sha.clone();
+        let dead_json = kagami_dead
+            .as_ref()
+            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+            .unwrap_or_else(|| "null".to_string());
+        let sim_json = kagami_similar
+            .as_ref()
+            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+            .unwrap_or_else(|| "null".to_string());
+        let schema_str = auditor_schema_str;
+        async move {
+            let mut out = AuditorOutcome {
+                bloat_candidates: Vec::new(),
+                diagnostics: Vec::new(),
+                usage: UsageSummary::default(),
+            };
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if rem_ms < 5_000 {
+                out.diagnostics.push(StageDiagnostic {
+                    stage: "subtractive_auditor".to_string(),
+                    status: "skipped".to_string(),
+                    message: "skipped: insufficient remaining deadline".to_string(),
+                });
+                return out;
+            }
+            let _permit = match llm_sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "subtractive_auditor".to_string(),
+                        status: "error".to_string(),
+                        message: format!("llm semaphore closed: {e}"),
+                    });
+                    return out;
+                }
+            };
+            let rem_ms = run_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .max(5_000) as u64;
+            let cfg = StageConfig {
+                auth,
+                model,
+                service_tier,
+                thinking_effort: effort,
+                max_steps: 2,
+                timeout_ms: rem_ms,
+            };
+            let input = format!(
+                "Target diff: {base_sha_c}..{head_sha_c}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
+                prompts::AUDITOR_INSTRUCTIONS
+            );
+            match runner::run_stage(
+                &cfg,
+                read_ctx,
+                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                input,
+                false,
+                None,
+                None,
+                ckey,
+            )
+            .await
+            {
+                Ok(aud_out) => {
+                    add_usage(&mut out.usage, &aud_out.usage);
+                    match serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
+                        Ok(parsed) => {
+                            out.bloat_candidates = parsed
+                                .bloat_candidates
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, b)| BloatCandidate {
+                                    id: format!("B-{:03}", i + 1),
+                                    source: b.source,
+                                    file: b.file,
+                                    lines: b.lines,
+                                    kind: b.kind,
+                                    rationale: b.rationale,
+                                    estimated_loc_saved: b.estimated_loc_saved,
+                                })
+                                .collect();
+                        }
+                        Err(e) => {
+                            out.diagnostics.push(StageDiagnostic {
+                                stage: "subtractive_auditor".to_string(),
+                                status: "error".to_string(),
+                                message: format!("invalid JSON (fail-open): {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.diagnostics.push(StageDiagnostic {
+                        stage: "subtractive_auditor".to_string(),
+                        status: "error".to_string(),
+                        message: format!("stage error (fail-open): {e:#}"),
+                    });
+                }
+            }
+            out
+        }
+    };
+
+    let approach_fut = {
+        let llm_sem = Arc::clone(&llm_sem);
+        let read_ctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let model = opts.model.clone();
+        let service_tier = opts.service_tier;
+        let effort = routing.critic_effort.clone();
+        let pr_ctx = pr_context_text.clone();
+        let round_number = dlog.rounds + 1;
+        let prod_added = metrics.prod_lines_added;
+        let approach_mode = opts.approach_mode;
+        let gate_eval_owned = gate_eval;
+        let kdead_owned = kagami_dead;
+        let ksim_owned = kagami_similar;
+        async move {
+            if gate_eval_owned.decision.triggered {
+                let outcome = approach::run_approach_pipeline(
+                    &auth,
+                    &model,
+                    service_tier,
+                    &effort,
+                    read_ctx,
+                    &pr_ctx,
+                    &gate_eval_owned,
+                    kdead_owned.as_ref(),
+                    ksim_owned.as_ref(),
+                    round_number,
+                    prod_added,
+                    run_deadline,
+                    llm_sem,
+                )
+                .await;
+                let diag = if outcome.had_error {
+                    Some(StageDiagnostic {
+                        stage: "approach_challenger".to_string(),
+                        status: "error".to_string(),
+                        message: outcome
+                            .meta
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "approach challenger error".to_string()),
+                    })
+                } else {
+                    None
+                };
+                (
+                    outcome.findings,
+                    outcome.meta,
+                    outcome.dropped_log_entries,
+                    outcome.usage,
+                    outcome.had_error && approach_mode == ApproachMode::ForceOn,
+                    diag,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    ApproachMeta {
+                        status: if approach_mode == ApproachMode::ForceOff {
+                            "disabled".to_string()
+                        } else {
+                            "gated_out".to_string()
+                        },
+                        gate: gate_eval_owned.decision.clone(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    UsageSummary::default(),
+                    false,
+                    None,
+                )
+            }
+        }
+    };
+
+    // Spawn optional stages independently so slow advisory/auditor/approach work never blocks
+    // mandatory candidate deduplication and Stage 2->3 falsification/repro.
+    let adv_handle = tokio::spawn(advisory_fut);
+    let aud_handle = tokio::spawn(auditor_fut);
+    let approach_handle = tokio::spawn(approach_fut);
+
+    let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
+
+    add_usage(&mut total_usage, &s1a.usage);
+    add_usage(&mut total_usage, &s1b.usage);
+
+    if s1a.had_stage_error || s1b.had_stage_error {
+        had_stage_error = true;
+    }
+    stage_diagnostics.extend(s1a.diagnostics);
+    stage_diagnostics.extend(s1b.diagnostics);
+
+    // Deduplicate candidates across shards + cross-boundary BEFORE LCF per-file cap (3) and Stage 2
+    let mut raw_candidates = s1a.candidates;
+    raw_candidates.extend(s1b.candidates);
+    let deduped_candidates = shard::deduplicate_candidates(raw_candidates);
 
     let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
     let mut capped_candidates = Vec::new();
     let mut rejected_findings = Vec::new();
-    for cand in critic_parsed.candidates {
+    for cand in deduped_candidates {
         if cand.channel == "local_control_flow" {
             let count = lcf_per_file.entry(cand.file.clone()).or_insert(0);
             if *count >= 3 {
-                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "complexity_not_justified".to_string(), notes: "Dropped by local_control_flow per-file cap (3)".to_string() });
+                rejected_findings.push(RejectedFinding {
+                    id: format!("R-{:03}", rejected_findings.len() + 1),
+                    file: cand.file,
+                    summary: cand.summary,
+                    rejection_reason: "complexity_not_justified".to_string(),
+                    notes: "Dropped by local_control_flow per-file cap (3)".to_string(),
+                });
                 continue;
             }
             *count += 1;
@@ -439,198 +1284,624 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         capped_candidates.push(cand);
     }
 
-    // Stage 2: Parallel Per-Finding Skeptical Falsifier
+    // Pipelined Stage 2 -> Stage 3 per deduplicated candidate via JoinSet
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
-    // Exclude approach_dropped entries so architectural drops do not pollute correctness falsification
     let mut correctness_dlog = dlog.clone();
     correctness_dlog.entries.retain(|e| e.outcome != "approach_dropped");
     let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
-    let mut handles = Vec::new();
-    let sem = Arc::new(tokio::sync::Semaphore::new(4));
-    for (idx, cand) in capped_candidates.into_iter().enumerate() {
-        let permit = sem.clone().acquire_owned().await?;
-        let rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-        if rem_ms < 5_000 {
-            had_stage_error = true;
-            break;
-        }
-        let fcfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model.clone(), service_tier: opts.service_tier, thinking_effort: routing.falsifier_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: rem_ms };
+
+    let falsifier_sem = Arc::new(Semaphore::new(FALSIFIER_CONCURRENCY));
+    let repro_sem = Arc::new(Semaphore::new(REPRO_CONCURRENCY));
+    let shard_prefixes_arc = Arc::new(shard_prefixes);
+    let xbound_prefix_arc = Arc::new(xbound_prefix);
+
+    let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
+    for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
+        let f_sem = Arc::clone(&falsifier_sem);
+        let l_sem = Arc::clone(&llm_sem);
+        let r_sem = Arc::clone(&repro_sem);
         let rctx = Arc::clone(&read_ctx);
+        let auth = opts.auth.clone();
+        let f_model = falsifier_model.clone();
+        let service_tier = opts.service_tier;
+        let f_effort = routing.falsifier_effort.clone();
+        let max_f_steps = opts.max_falsifier_steps;
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
-        let diff_prefix = shared_diff_prefix.clone();
-        let ckey = shared_cache_key.clone();
         let fschema = falsifier_schema_str.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let f_input = format!("{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}", prompts::FALSIFIER_INSTRUCTIONS, cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
-            let out = runner::run_stage(&fcfg, rctx, prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), f_input, true, None, None, ckey).await;
-            (cand, out)
-        }));
-    }
+        let prefixes = Arc::clone(&shard_prefixes_arc);
+        let xb_prefix = Arc::clone(&xbound_prefix_arc);
+        let head_sha_c = head_sha.clone();
+        let base_sha_c = base_sha.clone();
+        let repo_c = opts.repo.clone();
+        let verify_repro = opts.verify_repro;
+        let sandbox = opts.sandbox;
+        let sandbox_image = opts.sandbox_image.clone();
+        let round_num = dlog.rounds + 1;
+        let prod_added = metrics.prod_lines_added;
 
-    let mut blocking_findings = Vec::new();
-    let mut new_log_entries = Vec::new();
-    for handle in handles {
-        let (cand, res) = match handle.await {
-            Ok(pair) => pair,
-            Err(_) => { had_stage_error = true; continue; }
-        };
-        let out = match res {
-            Ok(o) => o,
-            Err(e) => {
-                // Fail closed per ADR-0001 (F-004): stage failure must yield Verdict::Incomplete
-                had_stage_error = true;
-                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Falsifier stage error: {e}") });
-                continue;
-            }
-        };
-        add_usage(&mut total_usage, &out.usage);
-        if out.budget_exhausted { had_stage_error = true; }
-        let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
-            Ok(p) => p,
-            Err(e) => {
-                had_stage_error = true;
-                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Invalid falsifier JSON: {e}") });
-                continue;
-            }
-        };
-        match parsed.decision.as_str() {
-            "survived" => {}
-            "rejected" => {
-                let reason = if parsed.rejection_reason.is_empty() { "unreachable".to_string() } else { parsed.rejection_reason };
-                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: reason, notes: parsed.notes });
-                continue;
-            }
-            other => {
-                had_stage_error = true;
-                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Invalid falsifier decision: {other}") });
-                continue;
-            }
-        }
-        let finding_id = format!("F-{:03}", blocking_findings.len() + 1);
-        let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
-            match opts.verify_repro {
-                VerifyReproMode::Never => {
-                    if parsed.evidence.trim().is_empty() && parsed.test_patch.trim().is_empty() {
-                        ("repro_test".to_string(), false, String::new(), Some("empty repro_test evidence and test_patch".to_string()))
-                    } else {
-                        ("repro_test".to_string(), false, parsed.evidence, None)
+        stage23_set.spawn(async move {
+            let mut task_usage = UsageSummary::default();
+
+            let (diff_prefix, cache_key) = match cand.origin_shard_id {
+                Some(sid) if sid < prefixes.len() => (
+                    prefixes[sid].as_str(),
+                    format!("kantei-{head_sha_c}-s{sid}"),
+                ),
+                _ => (xb_prefix.as_str(), format!("kantei-{head_sha_c}-xbound")),
+            };
+
+            let falsifier_res = {
+                let _f_permit = match f_sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Stage23TaskOutput {
+                            cand_idx,
+                            result: Stage23Result::Rejected(RejectedFinding {
+                                id: String::new(),
+                                file: cand.file,
+                                summary: cand.summary,
+                                rejection_reason: "unverified_repro".to_string(),
+                                notes: format!("Falsifier semaphore closed: {e}"),
+                            }),
+                            had_stage_error: true,
+                            diagnostic: Some(StageDiagnostic {
+                                stage: format!("falsifier_{cand_idx}"),
+                                status: "error".to_string(),
+                                message: format!("falsifier semaphore closed: {e}"),
+                            }),
+                            usage: task_usage,
+                        };
                     }
-                }
-                VerifyReproMode::Auto | VerifyReproMode::Always => {
-                    let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone() };
-                    let repo_c = opts.repo.clone(); let bsha = base_sha.clone(); let hsha = head_sha.clone(); let sb = opts.sandbox;
-                    let sb_img = opts.sandbox_image.clone();
-                    let repro_budget = run_deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(90));
-                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, &sb_img, repro_budget)).await?;
-                    if outcome.verified {
-                        ("repro_test".to_string(), true, outcome.evidence, None)
-                    } else {
-                        if outcome.infra_error { had_stage_error = true; }
-                        // F-002: Do not silently promote a failed repro into a verified trace
-                        ("repro_test".to_string(), false, outcome.evidence, Some(outcome.failure_reason.unwrap_or_else(|| "repro failed".to_string())))
+                };
+                let _l_permit = match l_sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Stage23TaskOutput {
+                            cand_idx,
+                            result: Stage23Result::Rejected(RejectedFinding {
+                                id: String::new(),
+                                file: cand.file,
+                                summary: cand.summary,
+                                rejection_reason: "unverified_repro".to_string(),
+                                notes: format!("LLM semaphore closed: {e}"),
+                            }),
+                            had_stage_error: true,
+                            diagnostic: Some(StageDiagnostic {
+                                stage: format!("falsifier_{cand_idx}"),
+                                status: "error".to_string(),
+                                message: format!("llm semaphore closed: {e}"),
+                            }),
+                            usage: task_usage,
+                        };
                     }
+                };
+                let rem_ms = run_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64;
+                if rem_ms < 5_000 {
+                    return Stage23TaskOutput {
+                        cand_idx,
+                        result: Stage23Result::TimedOut,
+                        had_stage_error: true,
+                        diagnostic: Some(StageDiagnostic {
+                            stage: format!("falsifier_{cand_idx}"),
+                            status: "error".to_string(),
+                            message: "review deadline exhausted before falsifier".to_string(),
+                        }),
+                        usage: task_usage,
+                    };
                 }
-            }
-        } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
-            if !is_reachability_trace_allowed(&cand.channel, opts.verify_repro) {
-                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("channel {} requires an executable repro_test under current --verify-repro mode", cand.channel)))
-            } else if !git::file_exists_at_ref(&opts.repo, &head_sha, &cand.file) && !git::file_exists_at_ref(&opts.repo, &base_sha, &cand.file) {
-                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("cited file {} does not exist at base or head", cand.file)))
+                let fcfg = StageConfig {
+                    auth,
+                    model: f_model,
+                    service_tier,
+                    thinking_effort: f_effort,
+                    max_steps: max_f_steps,
+                    timeout_ms: rem_ms,
+                };
+                let f_input = format!(
+                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
+                    prompts::FALSIFIER_INSTRUCTIONS,
+                    cand.channel,
+                    cand.category,
+                    cand.severity,
+                    cand.file,
+                    cand.lines[0],
+                    cand.lines[1],
+                    cand.summary,
+                    cand.initial_evidence,
+                    if pr_ctx.is_empty() {
+                        "(none provided)"
+                    } else {
+                        pr_ctx.as_str()
+                    }
+                );
+                runner::run_stage(
+                    &fcfg,
+                    rctx,
+                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                    f_input,
+                    true,
+                    None,
+                    None,
+                    cache_key,
+                )
+                .await
+            };
+
+            let out = match falsifier_res {
+                Ok(o) => o,
+                Err(e) => {
+                    return Stage23TaskOutput {
+                        cand_idx,
+                        result: Stage23Result::Rejected(RejectedFinding {
+                            id: String::new(),
+                            file: cand.file,
+                            summary: cand.summary,
+                            rejection_reason: "unverified_repro".to_string(),
+                            notes: format!("Falsifier stage error: {e}"),
+                        }),
+                        had_stage_error: true,
+                        diagnostic: Some(StageDiagnostic {
+                            stage: format!("falsifier_{cand_idx}"),
+                            status: "error".to_string(),
+                            message: format!("{e:#}"),
+                        }),
+                        usage: task_usage,
+                    };
+                }
+            };
+            add_usage(&mut task_usage, &out.usage);
+            let mut task_err = out.budget_exhausted;
+            let mut task_diag = if out.budget_exhausted {
+                Some(StageDiagnostic {
+                    stage: format!("falsifier_{cand_idx}"),
+                    status: "error".to_string(),
+                    message: "falsifier step budget exhausted".to_string(),
+                })
             } else {
-                // Reachability traces are statically traced (only executable repro_test sets verified=true)
-                ("reachability_trace".to_string(), false, parsed.evidence, None)
+                None
+            };
+
+            let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Stage23TaskOutput {
+                        cand_idx,
+                        result: Stage23Result::Rejected(RejectedFinding {
+                            id: String::new(),
+                            file: cand.file,
+                            summary: cand.summary,
+                            rejection_reason: "unverified_repro".to_string(),
+                            notes: format!("Invalid falsifier JSON: {e}"),
+                        }),
+                        had_stage_error: true,
+                        diagnostic: Some(StageDiagnostic {
+                            stage: format!("falsifier_{cand_idx}"),
+                            status: "error".to_string(),
+                            message: format!("invalid falsifier JSON: {e}"),
+                        }),
+                        usage: task_usage,
+                    };
+                }
+            };
+
+            match parsed.decision.as_str() {
+                "survived" => {}
+                "rejected" => {
+                    let reason = if parsed.rejection_reason.is_empty() {
+                        "unreachable".to_string()
+                    } else {
+                        parsed.rejection_reason
+                    };
+                    return Stage23TaskOutput {
+                        cand_idx,
+                        result: Stage23Result::Rejected(RejectedFinding {
+                            id: String::new(),
+                            file: cand.file,
+                            summary: cand.summary,
+                            rejection_reason: reason,
+                            notes: parsed.notes,
+                        }),
+                        had_stage_error: task_err,
+                        diagnostic: task_diag,
+                        usage: task_usage,
+                    };
+                }
+                other => {
+                    return Stage23TaskOutput {
+                        cand_idx,
+                        result: Stage23Result::Rejected(RejectedFinding {
+                            id: String::new(),
+                            file: cand.file,
+                            summary: cand.summary,
+                            rejection_reason: "unverified_repro".to_string(),
+                            notes: format!("Invalid falsifier decision: {other}"),
+                        }),
+                        had_stage_error: true,
+                        diagnostic: Some(StageDiagnostic {
+                            stage: format!("falsifier_{cand_idx}"),
+                            status: "error".to_string(),
+                            message: format!("invalid falsifier decision: {other}"),
+                        }),
+                        usage: task_usage,
+                    };
+                }
             }
-        } else {
-            ("reachability_trace".to_string(), false, String::new(), Some("missing concrete proof".to_string()))
-        };
-        if let Some(reason_note) = demote_reason {
-            rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: reason_note });
-            continue;
-        }
-        let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
-        new_log_entries.push(DecisionEntry { round: dlog.rounds + 1, file: cand.file.clone(), summary: cand.summary.clone(), outcome: "reported".to_string(), had_repro: proof_type == "repro_test" && verified, prod_loc_added: metrics.prod_lines_added, recorded_at: now_rfc3339 });
-        blocking_findings.push(BlockingFinding { id: finding_id, channel: cand.channel, category: cand.category, severity: cand.severity, file: cand.file, lines: cand.lines, summary: cand.summary, proof: FindingProof { proof_type, verified, evidence }, falsifier_notes: parsed.notes });
+
+            let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
+                match verify_repro {
+                    VerifyReproMode::Never => {
+                        if parsed.evidence.trim().is_empty() && parsed.test_patch.trim().is_empty() {
+                            (
+                                "repro_test".to_string(),
+                                false,
+                                String::new(),
+                                Some("empty repro_test evidence and test_patch".to_string()),
+                            )
+                        } else {
+                            ("repro_test".to_string(), false, parsed.evidence, None)
+                        }
+                    }
+                    VerifyReproMode::Auto | VerifyReproMode::Always => {
+                        let _r_permit = match r_sem.acquire_owned().await {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return Stage23TaskOutput {
+                                    cand_idx,
+                                    result: Stage23Result::Rejected(RejectedFinding {
+                                        id: String::new(),
+                                        file: cand.file,
+                                        summary: cand.summary,
+                                        rejection_reason: "unverified_repro".to_string(),
+                                        notes: format!("Repro semaphore closed: {e}"),
+                                    }),
+                                    had_stage_error: true,
+                                    diagnostic: Some(StageDiagnostic {
+                                        stage: format!("repro_{cand_idx}"),
+                                        status: "error".to_string(),
+                                        message: format!("repro semaphore closed: {e}"),
+                                    }),
+                                    usage: task_usage,
+                                };
+                            }
+                        };
+                        let proposal = ReproProposal {
+                            finding_id: format!("C-{:03}", cand_idx + 1),
+                            target_file: cand.file.clone(),
+                            test_patch: parsed.test_patch.clone(),
+                        };
+                        let repo_r = repo_c.clone();
+                        let bsha = base_sha_c.clone();
+                        let hsha = head_sha_c.clone();
+                        let sb_img = sandbox_image.clone();
+                        let repro_budget = run_deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_secs(90));
+                        let outcome = match tokio::task::spawn_blocking(move || {
+                            repro::verify_repro(&repo_r, &bsha, &hsha, &proposal, sandbox, &sb_img, repro_budget)
+                        })
+                        .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => repro::ReproOutcome {
+                                verified: false,
+                                infra_error: true,
+                                evidence: String::new(),
+                                failure_reason: Some(format!("repro join error: {e}")),
+                            },
+                        };
+                        if outcome.verified {
+                            ("repro_test".to_string(), true, outcome.evidence, None)
+                        } else {
+                            if outcome.infra_error {
+                                task_err = true;
+                                task_diag = Some(StageDiagnostic {
+                                    stage: format!("repro_{cand_idx}"),
+                                    status: "error".to_string(),
+                                    message: outcome
+                                        .failure_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "repro infra error".to_string()),
+                                });
+                            }
+                            (
+                                "repro_test".to_string(),
+                                false,
+                                outcome.evidence,
+                                Some(outcome.failure_reason.unwrap_or_else(|| "repro failed".to_string())),
+                            )
+                        }
+                    }
+                }
+            } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
+                if !is_reachability_trace_allowed(&cand.channel, verify_repro) {
+                    (
+                        "reachability_trace".to_string(),
+                        false,
+                        parsed.evidence,
+                        Some(format!(
+                            "channel {} requires an executable repro_test under current --verify-repro mode",
+                            cand.channel
+                        )),
+                    )
+                } else if !git::file_exists_at_ref(&repo_c, &head_sha_c, &cand.file)
+                    && !git::file_exists_at_ref(&repo_c, &base_sha_c, &cand.file)
+                {
+                    (
+                        "reachability_trace".to_string(),
+                        false,
+                        parsed.evidence,
+                        Some(format!("cited file {} does not exist at base or head", cand.file)),
+                    )
+                } else {
+                    ("reachability_trace".to_string(), false, parsed.evidence, None)
+                }
+            } else {
+                (
+                    "reachability_trace".to_string(),
+                    false,
+                    String::new(),
+                    Some("missing concrete proof".to_string()),
+                )
+            };
+
+            if let Some(reason_note) = demote_reason {
+                return Stage23TaskOutput {
+                    cand_idx,
+                    result: Stage23Result::Rejected(RejectedFinding {
+                        id: String::new(),
+                        file: cand.file,
+                        summary: cand.summary,
+                        rejection_reason: "unverified_repro".to_string(),
+                        notes: reason_note,
+                    }),
+                    had_stage_error: task_err,
+                    diagnostic: task_diag,
+                    usage: task_usage,
+                };
+            }
+
+            let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+            let log_entry = DecisionEntry {
+                round: round_num,
+                file: cand.file.clone(),
+                summary: cand.summary.clone(),
+                outcome: "reported".to_string(),
+                had_repro: proof_type == "repro_test" && verified,
+                prod_loc_added: prod_added,
+                recorded_at: now_rfc3339,
+            };
+            let finding = BlockingFinding {
+                id: String::new(),
+                channel: cand.channel,
+                category: cand.category,
+                severity: cand.severity,
+                file: cand.file,
+                lines: cand.lines,
+                summary: cand.summary,
+                proof: FindingProof {
+                    proof_type,
+                    verified,
+                    evidence,
+                },
+                falsifier_notes: parsed.notes,
+            };
+            Stage23TaskOutput {
+                cand_idx,
+                result: Stage23Result::Promoted {
+                    finding: Box::new(finding),
+                    log_entry: Box::new(log_entry),
+                },
+                had_stage_error: task_err,
+                diagnostic: task_diag,
+                usage: task_usage,
+            }
+        });
     }
 
-    // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
-    let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
-    let aud_rem_ms = run_deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-    let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
-    let mut bloat_candidates = Vec::new();
-    if aud_rem_ms >= 5_000 {
-        let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, service_tier: opts.service_tier, thinking_effort: routing.auditor_effort.clone(), max_steps: 2, timeout_ms: aud_rem_ms };
-        if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, None, None, shared_cache_key).await {
-        add_usage(&mut total_usage, &aud_out.usage);
-        if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
-            bloat_candidates = parsed.bloat_candidates.into_iter().enumerate().map(|(i, b)| BloatCandidate { id: format!("B-{:03}", i + 1), source: b.source, file: b.file, lines: b.lines, kind: b.kind, rationale: b.rationale, estimated_loc_saved: b.estimated_loc_saved }).collect();
-        }
+    let mut stage23_results = Vec::new();
+    while let Some(joined) = stage23_set.join_next().await {
+        match joined {
+            Ok(item) => stage23_results.push(item),
+            Err(e) => {
+                had_stage_error = true;
+                stage_diagnostics.push(StageDiagnostic {
+                    stage: "falsifier_repro".to_string(),
+                    status: "error".to_string(),
+                    message: format!("stage 2/3 join error: {e}"),
+                });
+            }
         }
     }
 
-    // Stage 5: Approach Challenger (SPEC-0002 — strictly advisory, non-blocking)
-    let (approach_findings, approach_meta) = if gate_eval.decision.triggered {
-        let outcome = approach::run_approach_pipeline(
-            &opts.auth,
-            &opts.model,
-            opts.service_tier,
-            &routing.critic_effort,
-            Arc::clone(&read_ctx),
-            &pr_context_text,
-            &gate_eval,
-            kagami_dead.as_ref(),
-            kagami_similar.as_ref(),
-            dlog.rounds + 1,
-            metrics.prod_lines_added,
-            run_deadline,
-        )
-        .await;
-        add_usage(&mut total_usage, &outcome.usage);
-        new_log_entries.extend(outcome.dropped_log_entries);
-        if outcome.had_error && opts.approach_mode == ApproachMode::ForceOn {
+    // Sort deterministically by candidate index before assigning F-001..N and R-001..N
+    stage23_results.sort_by_key(|r| r.cand_idx);
+
+    let mut blocking_findings: Vec<BlockingFinding> = Vec::new();
+    for mut bf in static_gates_outcome.blocking_findings {
+        bf.id = format!("F-{:03}", blocking_findings.len() + 1);
+        blocking_findings.push(bf);
+    }
+
+    let mut new_log_entries = Vec::new();
+    for item in stage23_results {
+        add_usage(&mut total_usage, &item.usage);
+        if item.had_stage_error {
             had_stage_error = true;
         }
-        (outcome.findings, outcome.meta)
-    } else {
-        (
-            Vec::new(),
-            ApproachMeta {
-                status: if opts.approach_mode == ApproachMode::ForceOff {
-                    "disabled".to_string()
-                } else {
-                    "gated_out".to_string()
-                },
-                gate: gate_eval.decision,
-                ..Default::default()
-            },
-        )
+        if let Some(d) = item.diagnostic {
+            stage_diagnostics.push(d);
+        }
+        match item.result {
+            Stage23Result::Promoted { mut finding, log_entry } => {
+                finding.id = format!("F-{:03}", blocking_findings.len() + 1);
+                blocking_findings.push(*finding);
+                new_log_entries.push(*log_entry);
+            }
+            Stage23Result::Rejected(mut rej) => {
+                rej.id = format!("R-{:03}", rejected_findings.len() + 1);
+                rejected_findings.push(rej);
+            }
+            Stage23Result::TimedOut => {}
+        }
+    }
+
+    // Collect each optional/approach stage independently against the same absolute deadline
+    // so a slow advisory/auditor task never discards a completed Approach Challenger result.
+    let opt_deadline = tokio::time::Instant::from_std(run_deadline);
+    let (adv_res, aud_res, app_res) = tokio::join!(
+        tokio::time::timeout_at(opt_deadline, adv_handle),
+        tokio::time::timeout_at(opt_deadline, aud_handle),
+        tokio::time::timeout_at(opt_deadline, approach_handle),
+    );
+    let adv = match adv_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => AdvisoryOutcome {
+            doc_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "advisory_critic".to_string(),
+                status: "error".to_string(),
+                message: format!("task join error (fail-open): {e}"),
+            }],
+            usage: UsageSummary::default(),
+        },
+        Err(_) => AdvisoryOutcome {
+            doc_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "advisory_critic".to_string(),
+                status: "skipped".to_string(),
+                message: "advisory stage did not finish before deadline (fail-open)".to_string(),
+            }],
+            usage: UsageSummary::default(),
+        },
     };
+    let aud = match aud_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => AuditorOutcome {
+            bloat_candidates: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "subtractive_auditor".to_string(),
+                status: "error".to_string(),
+                message: format!("task join error (fail-open): {e}"),
+            }],
+            usage: UsageSummary::default(),
+        },
+        Err(_) => AuditorOutcome {
+            bloat_candidates: Vec::new(),
+            diagnostics: vec![StageDiagnostic {
+                stage: "subtractive_auditor".to_string(),
+                status: "skipped".to_string(),
+                message: "auditor stage did not finish before deadline (fail-open)".to_string(),
+            }],
+            usage: UsageSummary::default(),
+        },
+    };
+    let (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag) =
+        match app_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => (
+                Vec::new(),
+                ApproachMeta {
+                    status: "skipped_error".to_string(),
+                    error: Some(format!("task join error: {e}")),
+                    ..Default::default()
+                },
+                Vec::new(),
+                UsageSummary::default(),
+                opts.approach_mode == ApproachMode::ForceOn,
+                Some(StageDiagnostic {
+                    stage: "approach_challenger".to_string(),
+                    status: "error".to_string(),
+                    message: format!("task join error: {e}"),
+                }),
+            ),
+            Err(_) => (
+                Vec::new(),
+                ApproachMeta {
+                    status: "skipped_error".to_string(),
+                    error: Some("approach stage did not finish before deadline".to_string()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                UsageSummary::default(),
+                opts.approach_mode == ApproachMode::ForceOn,
+                Some(StageDiagnostic {
+                    stage: "approach_challenger".to_string(),
+                    status: "skipped".to_string(),
+                    message: "approach stage did not finish before deadline".to_string(),
+                }),
+            ),
+        };
+
+    add_usage(&mut total_usage, &adv.usage);
+    add_usage(&mut total_usage, &aud.usage);
+    add_usage(&mut total_usage, &approach_usage);
+    if approach_fatal {
+        had_stage_error = true;
+    }
+    stage_diagnostics.extend(adv.diagnostics);
+    stage_diagnostics.extend(aud.diagnostics);
+    if let Some(d) = approach_diag {
+        stage_diagnostics.push(d);
+    }
+    new_log_entries.extend(approach_dropped_entries);
 
     if let Some(p) = &opts.decision_log_path {
         decision_log::append_round_entries(&mut dlog, metrics.prod_lines_added, new_log_entries);
         decision_log::save(p, &dlog)?;
     }
-    let verdict = if had_stage_error {
-        Verdict::Incomplete
-    } else if !blocking_findings.is_empty() {
-        Verdict::Blocking
-    } else {
-        Verdict::Clean
+
+    let verdict = resolve_verdict(had_stage_error, blocking_findings.len());
+    let coverage = CoverageSummary {
+        shards_total,
+        shards_completed: s1a.shards_completed,
+        prod_files_included: shard_plan.prod_files_included,
+        truncated_prod_files: shard_plan.truncated_prod_files,
+        excluded_generated_files: shard_plan.generated_files,
+        stage_diagnostics,
     };
+
     Ok(ReviewReport {
-        schema_version: "0.6".to_string(),
-        target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+        schema_version: SCHEMA_VERSION.to_string(),
+        target: TargetInfo {
+            repo: runner::repo_display(&opts.repo),
+            base_ref,
+            head_ref: opts.head_ref,
+            base_sha,
+            head_sha,
+        },
         routing,
-        verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
-        perf_findings, test_quality_findings, bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
+        verdict,
+        static_gates: static_gates_outcome.report,
+        diff_metrics: metrics,
+        blocking_findings,
+        doc_and_wording_findings: adv.doc_findings,
+        perf_findings: adv.perf_findings,
+        test_quality_findings: adv.test_quality_findings,
+        bloat_candidates: aud.bloat_candidates,
+        rejected_findings,
+        approach_findings,
+        approach_meta,
+        ui_findings,
+        ui_meta,
+        coverage,
+        usage: total_usage,
     })
 }
 
 fn add_usage(total: &mut UsageSummary, delta: &UsageSummary) {
-    total.input_tokens += delta.input_tokens; total.cached_input_tokens += delta.cached_input_tokens;
-    total.output_tokens += delta.output_tokens; total.total_tokens += delta.total_tokens;
-    total.stage_calls += delta.stage_calls; total.code_mode_calls += delta.code_mode_calls;
+    total.input_tokens += delta.input_tokens;
+    total.cached_input_tokens += delta.cached_input_tokens;
+    total.output_tokens += delta.output_tokens;
+    total.total_tokens += delta.total_tokens;
+    total.stage_calls += delta.stage_calls;
+    total.code_mode_calls += delta.code_mode_calls;
 }
 
 #[cfg(test)]
@@ -638,9 +1909,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_fail_closed_vs_fail_open_verdict_semantics() {
+        assert_eq!(resolve_verdict(true, 0), Verdict::Incomplete);
+        assert_eq!(resolve_verdict(true, 2), Verdict::Incomplete);
+        assert_eq!(resolve_verdict(false, 0), Verdict::Clean);
+        assert_eq!(resolve_verdict(false, 1), Verdict::Blocking);
+    }
+
+    #[test]
     fn test_parse_and_filter_perf_findings() {
         let raw = r#"{
-            "candidates": [],
             "doc_and_wording_findings": [],
             "perf_findings": [
                 {
@@ -686,7 +1964,7 @@ mod tests {
             ]
         }"#;
 
-        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| {
             f == "src/stream.rs" || f == "src/render.ts"
         });
@@ -702,24 +1980,15 @@ mod tests {
     }
 
     #[test]
-    fn test_critic_response_defaults_perf_findings_when_omitted() {
-        let raw = r#"{"candidates": [], "doc_and_wording_findings": []}"#;
-        let parsed: CriticResponse = serde_json::from_str(raw).unwrap();
+    fn test_advisory_response_defaults_perf_findings_when_omitted() {
+        let raw = r#"{"doc_and_wording_findings": []}"#;
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(raw).unwrap();
         assert!(filter_perf_findings(parsed.perf_findings, |_| true).is_empty());
     }
 
     #[test]
-    fn test_malformed_perf_finding_does_not_abort_critic_parse() {
+    fn test_malformed_perf_finding_does_not_abort_advisory_parse() {
         let raw = r#"{
-            "candidates": [{
-                "channel": "cross_file_contract",
-                "category": "correctness",
-                "severity": "P1",
-                "file": "src/stream.rs",
-                "lines": [10, 12],
-                "summary": "Valid blocking candidate",
-                "initial_evidence": "concrete trace"
-            }],
             "doc_and_wording_findings": [],
             "perf_findings": [
                 {
@@ -740,8 +2009,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
-        assert_eq!(parsed.candidates.len(), 1);
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| f == "src/stream.rs");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "P-001");
@@ -751,7 +2019,6 @@ mod tests {
     #[test]
     fn test_parse_and_filter_test_quality_findings() {
         let raw = r#"{
-            "candidates": [],
             "doc_and_wording_findings": [],
             "perf_findings": [],
             "test_quality_findings": [
@@ -798,7 +2065,7 @@ mod tests {
             ]
         }"#;
 
-        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
             f == "src/auth_test.rs" || f == "src/router.rs"
         });
@@ -812,9 +2079,8 @@ mod tests {
     }
 
     #[test]
-    fn test_malformed_test_quality_finding_does_not_abort_critic_parse() {
+    fn test_malformed_test_quality_finding_does_not_abort_advisory_parse() {
         let raw = r#"{
-            "candidates": [],
             "doc_and_wording_findings": [],
             "perf_findings": [],
             "test_quality_findings": [
@@ -836,7 +2102,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "T-001");
