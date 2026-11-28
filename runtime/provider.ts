@@ -25,9 +25,9 @@ function normalizeUsage(response: { usage?: unknown }) {
   }
 }
 
-export function createClient(config: ProviderConfig, cacheKey: string) {
+export function createClient(config: ProviderConfig, cacheKey: string, initialTurnState = '') {
   const codex = Boolean(config.auth_account_id) && new URL(config.base_url).origin === 'https://chatgpt.com';
-  let turnState = '';
+  let turnState = initialTurnState;
   const client: OpenAI = new OpenAI({
     apiKey: config.api_key,
     baseURL: config.base_url,
@@ -62,5 +62,5 @@ export function createClient(config: ProviderConfig, cacheKey: string) {
       normalizeUsage(result);
       return result;
     })) as typeof client.responses.create;
-  return client;
+  return { client, getTurnState: () => turnState };
 }

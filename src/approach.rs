@@ -611,6 +611,7 @@ async fn run_approach_inner(
         thinking_effort: thinking_effort.to_string(),
         max_steps: STAGE_A_MAX_STEPS,
         timeout_ms: stage_a_rem.min(STAGE_TIMEOUT_MS),
+        turn_state: None,
     };
     let schema_a_str = serde_json::to_string(&stage_a_schema())?;
     let stage_a_input = format!(
@@ -663,6 +664,7 @@ async fn run_approach_inner(
             thinking_effort: thinking_effort.to_string(),
             max_steps: STAGE_B_MAX_STEPS,
             timeout_ms: rem_ms.min(STAGE_TIMEOUT_MS),
+            turn_state: None,
         };
         let rctx = Arc::clone(&read_ctx);
         let pjson = packet_json.clone();

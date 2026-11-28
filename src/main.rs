@@ -226,8 +226,12 @@ async fn main() -> ExitCode {
 
 fn render_markdown(r: &ReviewReport) -> String {
     let mut out = String::new();
+    let overall_cache_str = match crate::types::calc_cache_hit_pct(r.usage.input_tokens, r.usage.cached_input_tokens) {
+        Some(pct) => format!("{} cached ({pct:.1}%)", r.usage.cached_input_tokens),
+        None => format!("{} cached", r.usage.cached_input_tokens),
+    };
     out.push_str(&format!(
-        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({} cached), {} stages, {} code-mode calls\n\n",
+        "# kantei verdict: {:?}\n\n- Target: {}..{} ({}..{})\n- Routing: critic={} ({}), falsifier={} ({}), auditor={} ({}), tier={}\n- Diff: {} files, prod +{} -{} (net {}), test +{} -{}, branch delta {}\n- Coverage: {}/{} shards, {} prod files ({} truncated, {} generated excluded)\n- Usage: {} tokens ({}), {} stages, {} code-mode calls\n",
         r.verdict,
         r.target.base_ref,
         r.target.head_ref,
@@ -253,10 +257,30 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.coverage.truncated_prod_files.len(),
         r.coverage.excluded_generated_files.len(),
         r.usage.total_tokens,
-        r.usage.cached_input_tokens,
+        overall_cache_str,
         r.usage.stage_calls,
         r.usage.code_mode_calls,
     ));
+    let stage_telemetry: Vec<_> = r
+        .coverage
+        .stage_diagnostics
+        .iter()
+        .filter(|d| d.input_tokens.is_some())
+        .collect();
+    if !stage_telemetry.is_empty() {
+        out.push_str("- Stage Cache:\n");
+        for d in stage_telemetry {
+            let inp = d.input_tokens.unwrap_or(0);
+            let cached = d.cached_input_tokens.unwrap_or(0);
+            let out_tok = d.output_tokens.unwrap_or(0);
+            let pct_str = d.cache_hit_pct.map(|p| format!(" ({p:.1}%)")).unwrap_or_default();
+            out.push_str(&format!(
+                "  - `{}` [{}]: {} in, {} cached{}, {} out\n",
+                d.stage, d.status, inp, cached, pct_str, out_tok
+            ));
+        }
+    }
+    out.push('\n');
     if !r.static_gates.checks.is_empty() {
         out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
         for c in &r.static_gates.checks {
@@ -588,9 +612,9 @@ mod tests {
     }
 
     #[test]
-    fn test_review_report_v07_serialization_and_coverage_markdown() {
+    fn test_review_report_v08_serialization_and_coverage_markdown() {
         let report = ReviewReport {
-            schema_version: "0.7".to_string(),
+            schema_version: "0.8".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -618,16 +642,34 @@ mod tests {
                 prod_files_included: 5,
                 truncated_prod_files: vec![],
                 excluded_generated_files: vec!["Cargo.lock".to_string()],
-                stage_diagnostics: vec![crate::types::StageDiagnostic {
-                    stage: "advisory_critic".to_string(),
-                    status: "error".to_string(),
-                    message: "timeout".to_string(),
-                }],
+                stage_diagnostics: vec![
+                    crate::types::StageDiagnostic::with_usage(
+                        "shard_critic_0",
+                        "ok",
+                        "",
+                        &crate::types::UsageSummary {
+                            input_tokens: 10_000,
+                            cached_input_tokens: 6_240,
+                            output_tokens: 500,
+                            total_tokens: 10_500,
+                            stage_calls: 1,
+                            code_mode_calls: 2,
+                        },
+                    ),
+                    crate::types::StageDiagnostic::new("advisory_critic", "error", "timeout"),
+                ],
             },
-            usage: crate::types::UsageSummary::default(),
+            usage: crate::types::UsageSummary {
+                input_tokens: 10_000,
+                cached_input_tokens: 6_240,
+                output_tokens: 500,
+                total_tokens: 10_500,
+                stage_calls: 1,
+                code_mode_calls: 2,
+            },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.7");
+        assert_eq!(json["schema_version"], "0.8");
         assert_eq!(json["routing"]["critic_model"], "gpt-6.1-terra");
         assert_eq!(json["routing"]["critic_effort"], "xhigh");
         assert_eq!(json["routing"]["falsifier_effort"], "xhigh");
@@ -637,8 +679,19 @@ mod tests {
         assert_eq!(json["coverage"]["shards_completed"], 2);
         assert_eq!(json["coverage"]["prod_files_included"], 5);
         assert_eq!(json["coverage"]["excluded_generated_files"][0], "Cargo.lock");
+        assert_eq!(json["coverage"]["stage_diagnostics"][0]["stage"], "shard_critic_0");
+        assert_eq!(json["coverage"]["stage_diagnostics"][0]["input_tokens"], 10_000);
+        assert_eq!(json["coverage"]["stage_diagnostics"][0]["cached_input_tokens"], 6_240);
+        assert_eq!(json["coverage"]["stage_diagnostics"][0]["output_tokens"], 500);
+        assert_eq!(json["coverage"]["stage_diagnostics"][0]["cache_hit_pct"], 62.4);
+        // Non-usage diagnostic omits optional telemetry fields
+        assert!(json["coverage"]["stage_diagnostics"][1].get("input_tokens").is_none());
+        assert!(json["coverage"]["stage_diagnostics"][1].get("cache_hit_pct").is_none());
         let md = render_markdown(&report);
         assert!(md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)"));
+        assert!(md.contains("- Usage: 10500 tokens (6240 cached (62.4%)), 1 stages, 2 code-mode calls"));
+        assert!(md.contains("- Stage Cache:"));
+        assert!(md.contains("shard_critic_0` [ok]: 10000 in, 6240 cached (62.4%), 500 out"));
         assert!(md.contains("### Coverage & Stage Diagnostics"));
         assert!(md.contains("advisory_critic [error]"));
     }

@@ -21,6 +21,7 @@ pub struct StageConfig {
     pub thinking_effort: String,
     pub max_steps: usize,
     pub timeout_ms: u64,
+    pub turn_state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +33,12 @@ pub struct RepoReadContext {
 }
 
 #[derive(Debug, Clone)]
-pub struct StageOutput { pub text: String, pub usage: UsageSummary, pub budget_exhausted: bool }
+pub struct StageOutput {
+    pub text: String,
+    pub usage: UsageSummary,
+    pub budget_exhausted: bool,
+    pub turn_state: Option<String>,
+}
 
 #[derive(Serialize)]
 struct RuntimeProviderConfig {
@@ -50,6 +56,7 @@ struct TextFormat { name: String, schema: Value, strict: bool }
 struct StartPayload {
     config: RuntimeProviderConfig, instructions: String, user_input: String,
     tools: Vec<RuntimeToolDef>, allow_tool_calls: bool, cache_key: String, max_steps: usize, final_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")] turn_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] text_format: Option<TextFormat>,
 }
 
@@ -58,7 +65,12 @@ struct StartPayload {
 enum RuntimeEvent {
     #[serde(rename = "tool")] Tool { id: u64, name: String, args: Value },
     #[serde(rename = "usage")] Usage { usage: Value },
-    #[serde(rename = "result")] Result { text: String, tool_calls: usize, #[serde(default)] budget_exhausted: bool },
+    #[serde(rename = "result")] Result {
+        text: String,
+        tool_calls: usize,
+        #[serde(default)] budget_exhausted: bool,
+        #[serde(default)] turn_state: Option<String>,
+    },
     #[serde(rename = "error")] Error { message: String },
     #[serde(other)] Other,
 }
@@ -130,6 +142,7 @@ pub async fn run_stage_with_profile(
         },
         instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
+        turn_state: cfg.turn_state.clone(),
         text_format: match (schema_name, schema) {
             (Some(name), Some(s)) => Some(TextFormat { name: name.to_string(), schema: s, strict: true }),
             _ => None,
@@ -149,6 +162,7 @@ pub async fn run_stage_with_profile(
     let mut usage = UsageSummary { stage_calls: 1, ..Default::default() };
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
+    let mut turn_state: Option<String> = None;
     let timeout = std::time::Duration::from_millis(cfg.timeout_ms.max(1_000));
     let loop_res = tokio::time::timeout(timeout, async {
         while let Some(line) = reader.next_line().await? {
@@ -177,7 +191,13 @@ pub async fn run_stage_with_profile(
                         .and_then(Value::as_u64).unwrap_or(0);
                     usage.input_tokens += inp; usage.cached_input_tokens += cached; usage.output_tokens += out; usage.total_tokens += tot;
                 }
-                RuntimeEvent::Result { text, tool_calls, budget_exhausted: exhausted } => { usage.code_mode_calls += tool_calls; budget_exhausted = exhausted; final_text = Some(text); break; }
+                RuntimeEvent::Result { text, tool_calls, budget_exhausted: exhausted, turn_state: ts } => {
+                    usage.code_mode_calls += tool_calls;
+                    budget_exhausted = exhausted;
+                    turn_state = ts.filter(|s| !s.is_empty());
+                    final_text = Some(text);
+                    break;
+                }
                 RuntimeEvent::Error { message } => bail!("inference runtime error: {message}"),
                 RuntimeEvent::Other => {}
             }
@@ -195,7 +215,7 @@ pub async fn run_stage_with_profile(
         Ok(Ok(())) => {}
     }
     let text = final_text.ok_or_else(|| anyhow::anyhow!("runtime exited without result (stderr: {})", stderr_buf.trim()))?;
-    Ok(StageOutput { text, usage, budget_exhausted })
+    Ok(StageOutput { text, usage, budget_exhausted, turn_state })
 }
 
 fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
