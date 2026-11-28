@@ -81,7 +81,7 @@ struct CriticResponse {
     candidates: Vec<CriticCandidate>,
     doc_and_wording_findings: Vec<CriticDocNote>,
     #[serde(default)]
-    perf_findings: Vec<CriticPerfNote>,
+    perf_findings: serde_json::Value,
 }
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
@@ -105,21 +105,38 @@ pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bo
     }
 }
 
-fn filter_perf_findings<F>(raw: Vec<CriticPerfNote>, mut file_exists: F) -> Vec<PerfFinding>
+const VALID_PERF_KINDS: &[&str] = &[
+    "redundant_allocation",
+    "full_pass_rescan",
+    "repeated_work_in_loop",
+    "unnecessary_clone",
+    "blocking_on_hot_path",
+];
+
+fn filter_perf_findings<F>(raw: serde_json::Value, mut file_exists: F) -> Vec<PerfFinding>
 where
     F: FnMut(&str) -> bool,
 {
-    raw.into_iter()
+    let Some(items) = raw.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| serde_json::from_value::<CriticPerfNote>(v.clone()).ok())
         .filter(|p| {
             let file = p.file.trim();
-            !file.is_empty() && !p.hot_path.trim().is_empty() && file_exists(file)
+            let kind = p.kind.trim();
+            !file.is_empty()
+                && !p.hot_path.trim().is_empty()
+                && VALID_PERF_KINDS.contains(&kind)
+                && file_exists(file)
         })
         .enumerate()
         .map(|(i, p)| PerfFinding {
             id: format!("P-{:03}", i + 1),
             file: p.file.trim().to_string(),
             lines: p.lines,
-            kind: p.kind,
+            kind: p.kind.trim().to_string(),
             hot_path: p.hot_path.trim().to_string(),
             summary: p.summary,
             suggested_fix: p.suggested_fix,
@@ -550,6 +567,14 @@ mod tests {
                     "hot_path": "per-render reactive effect",
                     "summary": "Rescans entire message list on every delta",
                     "suggested_fix": "Update only the active tail item"
+                },
+                {
+                    "file": "src/stream.rs",
+                    "lines": [90, 95],
+                    "kind": "unknown_kind",
+                    "hot_path": "inner loop",
+                    "summary": "Unrecognized kind must be dropped",
+                    "suggested_fix": "Drop it"
                 }
             ]
         }"#;
@@ -573,6 +598,46 @@ mod tests {
     fn test_critic_response_defaults_perf_findings_when_omitted() {
         let raw = r#"{"candidates": [], "doc_and_wording_findings": []}"#;
         let parsed: CriticResponse = serde_json::from_str(raw).unwrap();
-        assert!(parsed.perf_findings.is_empty());
+        assert!(filter_perf_findings(parsed.perf_findings, |_| true).is_empty());
+    }
+
+    #[test]
+    fn test_malformed_perf_finding_does_not_abort_critic_parse() {
+        let raw = r#"{
+            "candidates": [{
+                "channel": "cross_file_contract",
+                "category": "correctness",
+                "severity": "P1",
+                "file": "src/stream.rs",
+                "lines": [10, 12],
+                "summary": "Valid blocking candidate",
+                "initial_evidence": "concrete trace"
+            }],
+            "doc_and_wording_findings": [],
+            "perf_findings": [
+                {
+                    "file": "src/stream.rs",
+                    "lines": [-1, 42],
+                    "kind": "redundant_allocation",
+                    "hot_path": "per-delta",
+                    "summary": "Bad negative line number",
+                    "suggested_fix": "Reuse buffer"
+                },
+                {
+                    "file": "src/stream.rs",
+                    "lines": [20, 30],
+                    "kind": "unnecessary_clone",
+                    "hot_path": "per-delta stream callback",
+                    "summary": "Valid advisory note",
+                    "suggested_fix": "Borrow slice"
+                }
+            ]
+        }"#;
+        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        assert_eq!(parsed.candidates.len(), 1);
+        let filtered = filter_perf_findings(parsed.perf_findings, |f| f == "src/stream.rs");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "P-001");
+        assert_eq!(filtered[0].summary, "Valid advisory note");
     }
 }
