@@ -264,7 +264,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let finding_id = format!("F-{:03}", blocking_findings.len() + 1);
         let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
             match opts.verify_repro {
-                VerifyReproMode::Never => ("repro_test".to_string(), false, parsed.evidence, None),
+                VerifyReproMode::Never => {
+                    if parsed.evidence.trim().is_empty() && parsed.test_patch.trim().is_empty() {
+                        ("repro_test".to_string(), false, String::new(), Some("empty repro_test evidence and test_patch".to_string()))
+                    } else {
+                        ("repro_test".to_string(), false, parsed.evidence, None)
+                    }
+                }
                 VerifyReproMode::Auto | VerifyReproMode::Always => {
                     let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone() };
                     let repo_c = opts.repo.clone(); let bsha = base_sha.clone(); let hsha = head_sha.clone(); let sb = opts.sandbox;

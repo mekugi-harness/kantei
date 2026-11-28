@@ -1,6 +1,6 @@
 use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub fn load(path: &Path) -> Result<DecisionLog> {
@@ -31,16 +31,16 @@ pub fn save(path: &Path, log: &DecisionLog) -> Result<()> {
 /// - Any file has >= 3 prior non-repro fix rounds, OR
 /// - Production LoC grew > 15% over baseline_prod_loc_added during review fixes without repro tests.
 pub fn check_circuit_breaker(log: &DecisionLog, metrics: &DiffMetrics) -> Vec<String> {
-    let mut non_repro_fix_rounds: HashMap<String, usize> = HashMap::new();
+    let mut non_repro_fix_rounds: HashMap<String, HashSet<usize>> = HashMap::new();
     for entry in &log.entries {
         if entry.outcome == "fixed" && !entry.had_repro {
-            *non_repro_fix_rounds.entry(entry.file.clone()).or_insert(0) += 1;
+            non_repro_fix_rounds.entry(entry.file.clone()).or_default().insert(entry.round);
         }
     }
 
     let mut flagged: Vec<String> = non_repro_fix_rounds
         .into_iter()
-        .filter(|(_, count)| *count >= 3)
+        .filter(|(_, rounds)| rounds.len() >= 3)
         .map(|(file, _)| file)
         .collect();
 
