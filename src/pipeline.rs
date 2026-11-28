@@ -1,0 +1,303 @@
+use crate::auth::ResolvedAuth;
+use crate::decision_log;
+use crate::git;
+use crate::kagami::KagamiClient;
+use crate::prompts;
+use crate::repro::{self, ReproProposal, SandboxMode};
+use crate::runner::{self, RepoReadContext, StageConfig};
+use crate::types::{
+    BloatCandidate, BlockingFinding, DecisionEntry, DocWordingFinding, FindingProof,
+    RejectedFinding, ReviewReport, StaticGateReport, TargetInfo, UsageSummary, Verdict,
+};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyReproMode { Auto, Always, Never }
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub repo: PathBuf,
+    pub base_ref: Option<String>,
+    pub head_ref: String,
+    pub pr_context_path: Option<PathBuf>,
+    pub decision_log_path: Option<PathBuf>,
+    pub kagami_bin: Option<String>,
+    pub verify_repro: VerifyReproMode,
+    pub sandbox: SandboxMode,
+    pub no_static_gates: bool,
+    pub model: String,
+    pub falsifier_model: Option<String>,
+    pub auditor_model: Option<String>,
+    pub thinking_effort: String,
+    pub max_critic_steps: usize,
+    pub max_falsifier_steps: usize,
+    pub timeout_secs: u64,
+    pub auth: ResolvedAuth,
+}
+
+#[derive(Debug, Deserialize)]
+struct CriticCandidate {
+    channel: String, category: String, severity: String, file: String,
+    lines: [usize; 2], summary: String, initial_evidence: String,
+}
+#[derive(Debug, Deserialize)]
+struct CriticDocNote { file: String, lines: [usize; 2], summary: String }
+#[derive(Debug, Deserialize)]
+struct CriticResponse { candidates: Vec<CriticCandidate>, doc_and_wording_findings: Vec<CriticDocNote> }
+#[derive(Debug, Deserialize)]
+struct FalsifierResponse {
+    decision: String, rejection_reason: String, notes: String,
+    proof_type: String, evidence: String, test_patch: String, test_command: String,
+}
+#[derive(Debug, Deserialize)]
+struct AuditorCandidate {
+    source: String, file: String, lines: [usize; 2], kind: String,
+    rationale: String, estimated_loc_saved: usize,
+}
+#[derive(Debug, Deserialize)]
+struct AuditorResponse { bloat_candidates: Vec<AuditorCandidate> }
+
+/// Enforces ADR-0002 proof policy for reachability_trace vs repro_test.
+pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bool {
+    match mode {
+        VerifyReproMode::Always => false,
+        VerifyReproMode::Auto => channel != "local_control_flow",
+        VerifyReproMode::Never => true,
+    }
+}
+
+fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_sha: &str, files: &[git::ChangedFile], budget: usize) -> Result<(String, Vec<String>)> {
+    let mut out = String::new();
+    let mut truncated_prod = Vec::new();
+    // Production files first (skip lockfiles/generated), then tests
+    let mut ordered: Vec<&git::ChangedFile> = files.iter().collect();
+    ordered.sort_by_key(|f| (f.is_test, is_generated_or_lock(&f.path)));
+    for f in ordered {
+        if is_generated_or_lock(&f.path) {
+            continue;
+        }
+        let remaining = budget.saturating_sub(out.len());
+        if remaining < 512 {
+            if !f.is_test { truncated_prod.push(f.path.clone()); }
+            continue;
+        }
+        let piece = git::diff_text(repo, base_sha, head_sha, Some(&f.path), remaining)?;
+        if piece.contains("[diff truncated;") && !f.is_test {
+            truncated_prod.push(f.path.clone());
+        }
+        out.push_str(&piece);
+        out.push('\n');
+    }
+    Ok((out, truncated_prod))
+}
+
+fn is_generated_or_lock(path: &str) -> bool {
+    path.ends_with(".lock")
+        || path.ends_with("package-lock.json")
+        || path.ends_with(".min.js")
+        || path.ends_with("dist/runtime.mjs")
+}
+
+pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
+    let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
+    let base_sha = git::rev_parse(&opts.repo, &base_ref).with_context(|| format!("resolve base ref {base_ref}"))?;
+    let head_sha = git::rev_parse(&opts.repo, &opts.head_ref).with_context(|| format!("resolve head ref {}", opts.head_ref))?;
+    let files = git::changed_files(&opts.repo, &base_sha, &head_sha)?;
+    let mut metrics = git::compute_metrics(&opts.repo, &base_sha, &head_sha, &files)?;
+    let mut dlog = match &opts.decision_log_path { Some(p) => decision_log::load(p)?, None => Default::default() };
+    let cb_files = decision_log::check_circuit_breaker(&dlog, &metrics);
+    if !cb_files.is_empty() {
+        metrics.circuit_breaker_triggered = true;
+        metrics.circuit_breaker_files = cb_files;
+    }
+    let static_gates = StaticGateReport { status: if opts.no_static_gates { "skipped".to_string() } else { "not_configured".to_string() }, checks: Vec::new() };
+    if metrics.circuit_breaker_triggered {
+        return Ok(ReviewReport {
+            schema_version: "0.1".to_string(),
+            target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
+            blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
+            bloat_candidates: Vec::new(), rejected_findings: Vec::new(), usage: UsageSummary::default(),
+        });
+    }
+    if files.is_empty() {
+        return Ok(ReviewReport {
+            schema_version: "0.1".to_string(),
+            target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+            verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
+            blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
+            bloat_candidates: Vec::new(), rejected_findings: Vec::new(), usage: UsageSummary::default(),
+        });
+    }
+    let kagami = KagamiClient::discover(opts.kagami_bin.as_deref());
+    let prod_paths: Vec<String> = files.iter().filter(|f| !f.is_test).map(|f| f.path.clone()).collect();
+    let kagami_dead = kagami.dead_for_paths(&opts.repo, &prod_paths);
+    let kagami_similar = kagami.similar_for_paths(&opts.repo, &prod_paths);
+    let (diff_preview, truncated_prod) = build_prioritized_diff_preview(&opts.repo, &base_sha, &head_sha, &files, 96 * 1024)?;
+    let pr_context_text = match &opts.pr_context_path {
+        Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
+        None => String::new(),
+    };
+    let read_ctx = Arc::new(RepoReadContext { repo: opts.repo.clone(), base_sha: base_sha.clone(), head_sha: head_sha.clone(), kagami: kagami.clone() });
+    let mut total_usage = UsageSummary::default();
+
+    // Stage 1: Scoped Critic (blind to pr_context and decision_log)
+    let file_list = files.iter().map(|f| format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, if f.is_test { ", test" } else { "" })).collect::<Vec<_>>().join("\n");
+    let trunc_note = if truncated_prod.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nTRUNCATED PRODUCTION FILES (fetch these via Promise.all(paths.map(p => tools.git_diff({{ path: p }}))) on turn 1):\n{}", truncated_prod.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))
+    };
+    let critic_input = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
+    let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: opts.timeout_secs * 1000 };
+    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::CRITIC_INSTRUCTIONS.to_string(), critic_input, true, "critic_output", prompts::critic_schema(), format!("kantei-critic-{head_sha}")).await.context("critic stage failed")?;
+    add_usage(&mut total_usage, &critic_out.usage);
+    let mut had_stage_error = critic_out.budget_exhausted;
+    let critic_parsed: CriticResponse = serde_json::from_str(&critic_out.text).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
+    let doc_findings: Vec<DocWordingFinding> = critic_parsed.doc_and_wording_findings.into_iter().enumerate().map(|(i, d)| DocWordingFinding { id: format!("D-{:03}", i + 1), file: d.file, lines: d.lines, summary: d.summary }).collect();
+
+    let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
+    let mut capped_candidates = Vec::new();
+    let mut rejected_findings = Vec::new();
+    for cand in critic_parsed.candidates {
+        if cand.channel == "local_control_flow" {
+            let count = lcf_per_file.entry(cand.file.clone()).or_insert(0);
+            if *count >= 3 {
+                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "complexity_not_justified".to_string(), notes: "Dropped by local_control_flow per-file cap (3)".to_string() });
+                continue;
+            }
+            *count += 1;
+        }
+        capped_candidates.push(cand);
+    }
+
+    // Stage 2: Parallel Per-Finding Skeptical Falsifier
+    let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
+    let falsifier_cfg = StageConfig { auth: opts.auth.clone(), model: falsifier_model, thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_falsifier_steps, timeout_ms: opts.timeout_secs * 1000 };
+    let decision_log_json = serde_json::to_string_pretty(&dlog)?;
+    let mut handles = Vec::new();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    for (idx, cand) in capped_candidates.into_iter().enumerate() {
+        let permit = sem.clone().acquire_owned().await?;
+        let fcfg = falsifier_cfg.clone();
+        let rctx = Arc::clone(&read_ctx);
+        let pr_ctx = pr_context_text.clone();
+        let dlog_str = decision_log_json.clone();
+        let diff_str = diff_preview.clone();
+        let hsha = head_sha.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let f_input = format!("Candidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nUnified diff preview:\n{diff_str}", cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
+            let out = runner::run_stage(&fcfg, rctx, prompts::FALSIFIER_INSTRUCTIONS.to_string(), f_input, true, "falsifier_output", prompts::falsifier_schema(), format!("kantei-falsifier-{hsha}-{idx}")).await;
+            (cand, out)
+        }));
+    }
+
+    let mut blocking_findings = Vec::new();
+    let mut new_log_entries = Vec::new();
+    for handle in handles {
+        let (cand, res) = match handle.await {
+            Ok(pair) => pair,
+            Err(_) => { had_stage_error = true; continue; }
+        };
+        let out = match res {
+            Ok(o) => o,
+            Err(e) => {
+                // Fail closed per ADR-0001 (F-004): stage failure must yield Verdict::Incomplete
+                had_stage_error = true;
+                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Falsifier stage error: {e}") });
+                continue;
+            }
+        };
+        add_usage(&mut total_usage, &out.usage);
+        if out.budget_exhausted { had_stage_error = true; }
+        let parsed: FalsifierResponse = match serde_json::from_str(&out.text) {
+            Ok(p) => p,
+            Err(e) => {
+                had_stage_error = true;
+                rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: format!("Invalid falsifier JSON: {e}") });
+                continue;
+            }
+        };
+        if parsed.decision != "survived" {
+            let reason = if parsed.rejection_reason.is_empty() { "unreachable".to_string() } else { parsed.rejection_reason };
+            rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: reason, notes: parsed.notes });
+            continue;
+        }
+        let finding_id = format!("F-{:03}", blocking_findings.len() + 1);
+        let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
+            match opts.verify_repro {
+                VerifyReproMode::Never => ("repro_test".to_string(), false, parsed.evidence, None),
+                VerifyReproMode::Auto | VerifyReproMode::Always => {
+                    let proposal = ReproProposal { finding_id: finding_id.clone(), target_file: cand.file.clone(), test_patch: parsed.test_patch.clone(), test_command: if parsed.test_command.trim().is_empty() { None } else { Some(parsed.test_command.clone()) } };
+                    let repo_c = opts.repo.clone(); let bsha = base_sha.clone(); let hsha = head_sha.clone(); let sb = opts.sandbox;
+                    let outcome = tokio::task::spawn_blocking(move || repro::verify_repro(&repo_c, &bsha, &hsha, &proposal, sb, Duration::from_secs(90))).await?;
+                    if outcome.verified {
+                        ("repro_test".to_string(), true, outcome.evidence, None)
+                    } else {
+                        if outcome.infra_error { had_stage_error = true; }
+                        // F-002: Do not silently promote a failed repro into a verified trace
+                        ("repro_test".to_string(), false, outcome.evidence, Some(outcome.failure_reason.unwrap_or_else(|| "repro failed".to_string())))
+                    }
+                }
+            }
+        } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
+            if !is_reachability_trace_allowed(&cand.channel, opts.verify_repro) {
+                ("reachability_trace".to_string(), false, parsed.evidence, Some(format!("channel {} requires an executable repro_test under current --verify-repro mode", cand.channel)))
+            } else {
+                // Reachability traces are statically traced (verified=false when --verify-repro never)
+                ("reachability_trace".to_string(), opts.verify_repro != VerifyReproMode::Never, parsed.evidence, None)
+            }
+        } else {
+            ("reachability_trace".to_string(), false, String::new(), Some("missing concrete proof".to_string()))
+        };
+        if let Some(reason_note) = demote_reason {
+            rejected_findings.push(RejectedFinding { id: format!("R-{:03}", rejected_findings.len() + 1), file: cand.file, summary: cand.summary, rejection_reason: "unverified_repro".to_string(), notes: reason_note });
+            continue;
+        }
+        let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+        new_log_entries.push(DecisionEntry { round: dlog.rounds + 1, file: cand.file.clone(), summary: cand.summary.clone(), outcome: "reported".to_string(), had_repro: proof_type == "repro_test" && verified, prod_loc_added: metrics.prod_lines_added, recorded_at: now_rfc3339 });
+        blocking_findings.push(BlockingFinding { id: finding_id, channel: cand.channel, category: cand.category, severity: cand.severity, file: cand.file, lines: cand.lines, summary: cand.summary, proof: FindingProof { proof_type, verified, evidence }, falsifier_notes: parsed.notes });
+    }
+
+    // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
+    let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
+    let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: opts.timeout_secs * 1000 };
+    let auditor_input = format!("Unified diff:\n{diff_preview}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}", kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
+    let mut bloat_candidates = Vec::new();
+    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::AUDITOR_INSTRUCTIONS.to_string(), auditor_input, false, "auditor_output", prompts::auditor_schema(), format!("kantei-auditor-{head_sha}")).await {
+        add_usage(&mut total_usage, &aud_out.usage);
+        if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(&aud_out.text) {
+            bloat_candidates = parsed.bloat_candidates.into_iter().enumerate().map(|(i, b)| BloatCandidate { id: format!("B-{:03}", i + 1), source: b.source, file: b.file, lines: b.lines, kind: b.kind, rationale: b.rationale, estimated_loc_saved: b.estimated_loc_saved }).collect();
+        }
+    }
+    if let Some(p) = &opts.decision_log_path {
+        decision_log::append_round_entries(&mut dlog, metrics.prod_lines_added, new_log_entries);
+        decision_log::save(p, &dlog)?;
+    }
+    let verdict = if !blocking_findings.is_empty() {
+        Verdict::Blocking
+    } else if had_stage_error {
+        Verdict::Incomplete
+    } else {
+        Verdict::Clean
+    };
+    Ok(ReviewReport {
+        schema_version: "0.1".to_string(),
+        target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
+        verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
+        bloat_candidates, rejected_findings, usage: total_usage,
+    })
+}
+
+fn add_usage(total: &mut UsageSummary, delta: &UsageSummary) {
+    total.input_tokens += delta.input_tokens; total.cached_input_tokens += delta.cached_input_tokens;
+    total.output_tokens += delta.output_tokens; total.total_tokens += delta.total_tokens;
+    total.stage_calls += delta.stage_calls; total.code_mode_calls += delta.code_mode_calls;
+}
