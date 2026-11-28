@@ -18,7 +18,7 @@ Systematically inspect EVERY changed production file (especially any files liste
 5. local_control_flow: ONLY severe correctness/panic/data-loss bugs (hard cap: max 3 per file).
    - Use category "performance_cliff" in candidates ONLY for severe algorithmic/OOM/blocking cliffs (e.g. O(N^2) blowups, unbounded memory growth, blocking an async executor/event loop).
 
-HARD PROHIBITIONS (never report in candidates or perf_findings):
+HARD PROHIBITIONS (never report in candidates, perf_findings, or test_quality_findings):
 - Speculative defensive checks on trusted internal helpers.
 - Style, naming, formatting, or future-proofing abstractions.
 - Cold-path micro-optimizations (CLI startup, one-off config parsing, infrequent setup/teardown).
@@ -29,6 +29,14 @@ Put missing changelog/doc/comment updates into doc_and_wording_findings (non-blo
 
 HOT-PATH PERFORMANCE NOTES (perf_findings — strictly non-blocking advisory channel):
 Route moderate, concrete hot-path inefficiencies introduced by the diff into perf_findings (never into candidates): redundant allocations/clones inside loops or per-delta/per-event/per-render callbacks, unnecessary full-pass rescans on every delta/event/render, repeated regex compilation/parsing/sorting inside loops, or blocking I/O on a hot path. Every perf_finding MUST include a concrete hot_path explaining WHY the path runs repeatedly and a simple, idiomatic suggested_fix (no unsafe, no custom pools/arenas/complex caches). Return an empty array when no real hot-path inefficiency exists in the diff.
+
+TEST QUALITY NOTES (test_quality_findings — strictly non-blocking advisory channel):
+Inspect added or modified tests in the diff—both dedicated test files and inline test modules (e.g. Rust #[cfg(test)])—and route high-confidence test slop into test_quality_findings (never into candidates):
+- tautological_test: tests that cannot meaningfully fail when production behavior breaks (e.g. asserting a mock returns what the test stubbed it to return, duplicating production logic verbatim to compute the expected value, testing trivial field assignments/getters/language guarantees with no real logic, or asserting only truthy/non-empty without verifying behavior).
+- change_detector_test: brittle tests coupled to internal implementation details rather than observable contracts (e.g. asserting exact internal mock call counts/order, exact log lines, prompt prose, error wording, or private struct/DOM layouts that break on harmless refactors without catching real bugs).
+- redundant_test_case: duplicate test cases exercising the exact same code path and invariant with trivially varied inputs, bloating CI runtime without new coverage.
+- slow_or_sleep_test: unnecessary wall-clock sleeps/fixed timers or heavy environment setup (spawning servers, containers, or DBs) for pure logic that can be tested deterministically and fast.
+Do NOT flag genuine regression tests, boundary/invariant contract tests, table-driven tests where each case covers a distinct branch or invariant, or integration tests verifying real cross-component/CLI/wire contracts. Verify against production code via tools.read_file/tools.git_diff when unsure. Every test_quality_finding MUST include the concrete test_name and a concise suggested_fix (recommend deletion when the test adds no real coverage, or a behavioral rewrite/consolidation). Return an empty array when tests are clean.
 
 Use the exec Code Mode tool to verify callers, types, and cross-file contracts via tools.read_file, tools.rg, tools.kagami_blast_radius, tools.git_diff, and tools.list_files. Batch independent calls with Promise.all and emit concise evidence with text(...)."#;
 
@@ -59,7 +67,7 @@ Do NOT flag tests, genuine bug fixes, or clean concise code. Returning an empty 
 pub fn critic_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "required": ["candidates", "doc_and_wording_findings", "perf_findings"],
+        "required": ["candidates", "doc_and_wording_findings", "perf_findings", "test_quality_findings"],
         "properties": {
             "candidates": {
                 "type": "array",
@@ -99,6 +107,21 @@ pub fn critic_schema() -> Value {
                         "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                         "kind": { "type": "string", "enum": ["redundant_allocation", "full_pass_rescan", "repeated_work_in_loop", "unnecessary_clone", "blocking_on_hot_path"] },
                         "hot_path": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "suggested_fix": { "type": "string" }
+                    }
+                }
+            },
+            "test_quality_findings": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["file", "lines", "kind", "test_name", "summary", "suggested_fix"],
+                    "properties": {
+                        "file": { "type": "string" },
+                        "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                        "kind": { "type": "string", "enum": ["tautological_test", "change_detector_test", "redundant_test_case", "slow_or_sleep_test"] },
+                        "test_name": { "type": "string" },
                         "summary": { "type": "string" },
                         "suggested_fix": { "type": "string" }
                     }

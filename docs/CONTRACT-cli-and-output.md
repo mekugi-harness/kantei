@@ -39,11 +39,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.5`)
+## 3. JSON Output Schema (`v0.6`)
 
 ```json
 {
-  "schema_version": "0.5",
+  "schema_version": "0.6",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -105,6 +105,17 @@ kantei run [options]
       "suggested_fix": "Simple, idiomatic fix without unsafe or complex caching"
     }
   ],
+  "test_quality_findings": [
+    {
+      "id": "T-001",
+      "file": "path/to/file_test.rs",
+      "lines": [12, 28],
+      "kind": "tautological_test | change_detector_test | redundant_test_case | slow_or_sleep_test",
+      "test_name": "test_mock_returns_token",
+      "summary": "Concrete explanation of why the test is tautological, brittle, redundant, or unnecessarily slow",
+      "suggested_fix": "Delete the test or rewrite to assert observable behavior"
+    }
+  ],
   "bloat_candidates": [
     {
       "id": "B-001",
@@ -129,7 +140,7 @@ kantei run [options]
 ## 4. Finding & Proof Invariants
 
 - **No proof, no block:** Any finding lacking a verified `repro_test` or concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
-- **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
+- **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, `test_quality_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped); tautological, change-detector, redundant, or unnecessarily slow tests go to `test_quality_findings` (entries whose `file` does not exist at `head_sha` or `base_sha`, whose `test_name` or `summary` is empty, or whose `kind` is unrecognized are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
 - **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
 - **Circuit-breaker invariant:** When a file triggers the spiral guardrail (e.g., $\ge 3$ edge-case fix rounds or $>15\%$ production LoC inflation during review fixes without repro tests), `verdict` reports `circuit_breaker` and lists affected files in `diff_metrics.circuit_breaker_files`.
 - **Banned categories:** Style nits, formatting, speculative future-proofing, and defensive checks on trusted internal paths are rejected by schema/policy and recorded only under `rejected_findings` if emitted by the critic.
