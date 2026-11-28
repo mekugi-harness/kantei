@@ -280,6 +280,16 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
         out.push('\n');
     }
+    if !r.test_quality_findings.is_empty() {
+        out.push_str("### Test Quality Notes (Advisory — Non-Blocking)\n\n");
+        for t in &r.test_quality_findings {
+            out.push_str(&format!(
+                "- **{} [{}]** {}:{}-{} (`{}`) — {}\n  - Suggested fix: {}\n",
+                t.id, t.kind, t.file, t.lines[0], t.lines[1], t.test_name, t.summary, t.suggested_fix
+            ));
+        }
+        out.push('\n');
+    }
     if !r.approach_findings.is_empty() {
         out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
         for a in &r.approach_findings {
@@ -392,7 +402,7 @@ mod tests {
     #[test]
     fn test_render_markdown_ui_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.5".to_string(),
+            schema_version: "0.6".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -415,6 +425,7 @@ mod tests {
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
             perf_findings: vec![],
+            test_quality_findings: vec![],
             bloat_candidates: vec![],
             rejected_findings: vec![],
             approach_findings: vec![],
@@ -442,7 +453,7 @@ mod tests {
     #[test]
     fn test_render_markdown_perf_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.5".to_string(),
+            schema_version: "0.6".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -465,6 +476,7 @@ mod tests {
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
             perf_findings: vec![],
+            test_quality_findings: vec![],
             bloat_candidates: vec![],
             rejected_findings: vec![],
             approach_findings: vec![],
@@ -541,7 +553,7 @@ mod tests {
     #[test]
     fn test_review_report_v05_routing_serialization() {
         let report = ReviewReport {
-            schema_version: "0.5".to_string(),
+            schema_version: "0.6".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -556,6 +568,7 @@ mod tests {
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
             perf_findings: vec![],
+            test_quality_findings: vec![],
             bloat_candidates: vec![],
             rejected_findings: vec![],
             approach_findings: vec![],
@@ -565,12 +578,56 @@ mod tests {
             usage: crate::types::UsageSummary::default(),
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.5");
+        assert_eq!(json["schema_version"], "0.6");
         assert_eq!(json["routing"]["critic_model"], "gpt-6.1-terra");
         assert_eq!(json["routing"]["critic_effort"], "xhigh");
         assert_eq!(json["routing"]["falsifier_effort"], "xhigh");
         assert_eq!(json["routing"]["auditor_effort"], "low");
         assert_eq!(json["routing"]["service_tier"], "fast");
+    }
+
+    #[test]
+    fn test_render_markdown_test_quality_section_only_when_non_empty() {
+        let mut report = ReviewReport {
+            schema_version: "0.6".to_string(),
+            target: crate::types::TargetInfo {
+                repo: ".".to_string(),
+                base_ref: "main".to_string(),
+                head_ref: "HEAD".to_string(),
+                base_sha: "1234567890".to_string(),
+                head_sha: "abcdef1234".to_string(),
+            },
+            routing: pipeline::build_routing_info("gpt-6.1-terra", "gpt-6.1-terra", "gpt-6.1-terra", None, ServiceTier::Fast),
+            verdict: Verdict::Clean,
+            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            diff_metrics: DiffMetrics::default(),
+            blocking_findings: vec![],
+            doc_and_wording_findings: vec![],
+            perf_findings: vec![],
+            test_quality_findings: vec![],
+            bloat_candidates: vec![],
+            rejected_findings: vec![],
+            approach_findings: vec![],
+            approach_meta: crate::types::ApproachMeta::default(),
+            ui_findings: vec![],
+            ui_meta: crate::types::UiMeta::default(),
+            usage: crate::types::UsageSummary::default(),
+        };
+        assert!(!render_markdown(&report).contains("### Test Quality Notes (Advisory — Non-Blocking)"));
+        report.test_quality_findings.push(crate::types::TestQualityFinding {
+            id: "T-001".to_string(),
+            file: "src/auth_test.rs".to_string(),
+            lines: [12, 28],
+            kind: "tautological_test".to_string(),
+            test_name: "test_mock_returns_token".to_string(),
+            summary: "Only asserts the stubbed mock return value".to_string(),
+            suggested_fix: "Delete this test".to_string(),
+        });
+        let md = render_markdown(&report);
+        assert!(md.contains("### Test Quality Notes (Advisory — Non-Blocking)"));
+        assert!(md.contains("T-001"));
+        assert!(md.contains("test_mock_returns_token"));
+        assert!(md.contains("Suggested fix: Delete this test"));
     }
 
     #[test]

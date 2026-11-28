@@ -11,7 +11,7 @@ use crate::ui::{self, UiRequirement};
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
     DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
-    StaticGateReport, TargetInfo, UiMeta, UsageSummary, Verdict,
+    StaticGateReport, TargetInfo, TestQualityFinding, UiMeta, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -78,11 +78,22 @@ struct CriticPerfNote {
     suggested_fix: String,
 }
 #[derive(Debug, Deserialize)]
+struct CriticTestQualityNote {
+    file: String,
+    lines: [usize; 2],
+    kind: String,
+    test_name: String,
+    summary: String,
+    suggested_fix: String,
+}
+#[derive(Debug, Deserialize)]
 struct CriticResponse {
     candidates: Vec<CriticCandidate>,
     doc_and_wording_findings: Vec<CriticDocNote>,
     #[serde(default)]
     perf_findings: serde_json::Value,
+    #[serde(default)]
+    test_quality_findings: serde_json::Value,
 }
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
@@ -112,6 +123,13 @@ const VALID_PERF_KINDS: &[&str] = &[
     "repeated_work_in_loop",
     "unnecessary_clone",
     "blocking_on_hot_path",
+];
+
+const VALID_TEST_QUALITY_KINDS: &[&str] = &[
+    "tautological_test",
+    "change_detector_test",
+    "redundant_test_case",
+    "slow_or_sleep_test",
 ];
 
 fn filter_perf_findings<F>(raw: serde_json::Value, mut file_exists: F) -> Vec<PerfFinding>
@@ -145,9 +163,42 @@ where
         .collect()
 }
 
-fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_sha: &str, files: &[git::ChangedFile], budget: usize) -> Result<(String, Vec<String>)> {
+fn filter_test_quality_findings<F>(raw: serde_json::Value, mut file_exists: F) -> Vec<TestQualityFinding>
+where
+    F: FnMut(&str) -> bool,
+{
+    let Some(items) = raw.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| serde_json::from_value::<CriticTestQualityNote>(v.clone()).ok())
+        .filter(|t| {
+            let file = t.file.trim();
+            let kind = t.kind.trim();
+            !file.is_empty()
+                && !t.test_name.trim().is_empty()
+                && !t.summary.trim().is_empty()
+                && VALID_TEST_QUALITY_KINDS.contains(&kind)
+                && file_exists(file)
+        })
+        .enumerate()
+        .map(|(i, t)| TestQualityFinding {
+            id: format!("T-{:03}", i + 1),
+            file: t.file.trim().to_string(),
+            lines: t.lines,
+            kind: t.kind.trim().to_string(),
+            test_name: t.test_name.trim().to_string(),
+            summary: t.summary.trim().to_string(),
+            suggested_fix: t.suggested_fix.trim().to_string(),
+        })
+        .collect()
+}
+
+fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_sha: &str, files: &[git::ChangedFile], budget: usize) -> Result<(String, Vec<String>, Vec<String>)> {
     let mut out = String::new();
     let mut truncated_prod = Vec::new();
+    let mut truncated_tests = Vec::new();
     // Production files first (skip lockfiles/generated), then tests
     let mut ordered: Vec<&git::ChangedFile> = files.iter().collect();
     ordered.sort_by_key(|f| (f.is_test, is_generated_or_lock(&f.path)));
@@ -157,17 +208,25 @@ fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_s
         }
         let remaining = budget.saturating_sub(out.len());
         if remaining < 512 {
-            if !f.is_test { truncated_prod.push(f.path.clone()); }
+            if f.is_test {
+                truncated_tests.push(f.path.clone());
+            } else {
+                truncated_prod.push(f.path.clone());
+            }
             continue;
         }
         let piece = git::diff_text(repo, base_sha, head_sha, Some(&f.path), remaining)?;
-        if piece.contains("[diff truncated;") && !f.is_test {
-            truncated_prod.push(f.path.clone());
+        if piece.contains("[diff truncated;") {
+            if f.is_test {
+                truncated_tests.push(f.path.clone());
+            } else {
+                truncated_prod.push(f.path.clone());
+            }
         }
         out.push_str(&piece);
         out.push('\n');
     }
-    Ok((out, truncated_prod))
+    Ok((out, truncated_prod, truncated_tests))
 }
 
 fn is_generated_or_lock(path: &str) -> bool {
@@ -256,12 +315,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.5".to_string(),
+            schema_version: "0.6".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             routing,
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            perf_findings: Vec::new(), test_quality_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
             ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
@@ -269,12 +328,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.5".to_string(),
+            schema_version: "0.6".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             routing,
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            perf_findings: Vec::new(), test_quality_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
             ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
@@ -320,7 +379,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let kagami_dead = kagami.dead_for_paths(&opts.repo, &prod_paths);
     let kagami_similar = kagami.similar_for_paths(&opts.repo, &prod_paths);
     let gate_eval = approach_gate::evaluate_gate_for_repo(&opts.repo, &base_sha, &head_sha, opts.approach_mode, &files)?;
-    let (diff_preview, truncated_prod) = build_prioritized_diff_preview(&opts.repo, &base_sha, &head_sha, &files, 96 * 1024)?;
+    let (diff_preview, truncated_prod, truncated_tests) = build_prioritized_diff_preview(&opts.repo, &base_sha, &head_sha, &files, 96 * 1024)?;
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
         None => String::new(),
@@ -331,11 +390,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Shared cacheable prefix across ALL stages: identical instructions + tools + cache_key + diff prefix
     let shared_cache_key = format!("kantei-{head_sha}");
     let file_list = files.iter().map(|f| format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, if f.is_test { ", test" } else { "" })).collect::<Vec<_>>().join("\n");
-    let trunc_note = if truncated_prod.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nTRUNCATED PRODUCTION FILES (fetch these via Promise.all(paths.map(p => tools.git_diff({{ path: p }}))) on turn 1):\n{}", truncated_prod.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))
-    };
+    let mut trunc_note = String::new();
+    if !truncated_prod.is_empty() {
+        trunc_note.push_str(&format!(
+            "\n\nTRUNCATED PRODUCTION FILES (fetch these via Promise.all(paths.map(p => tools.git_diff({{ path: p }}))) on turn 1):\n{}",
+            truncated_prod.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
+    if !truncated_tests.is_empty() {
+        trunc_note.push_str(&format!(
+            "\n\nTRUNCATED TEST FILES (fetch via tools.git_diff({{ path }}) if needed for test_quality_findings):\n{}",
+            truncated_tests.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
     let shared_diff_prefix = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
 
     // Stage 1: Scoped Critic (blind to pr_context and decision_log)
@@ -349,6 +416,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let critic_parsed: CriticResponse = serde_json::from_str(extract_json_object(&critic_out.text)).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
     let doc_findings: Vec<DocWordingFinding> = critic_parsed.doc_and_wording_findings.into_iter().enumerate().map(|(i, d)| DocWordingFinding { id: format!("D-{:03}", i + 1), file: d.file, lines: d.lines, summary: d.summary }).collect();
     let perf_findings = filter_perf_findings(critic_parsed.perf_findings, |file| {
+        git::file_exists_at_ref(&opts.repo, &head_sha, file)
+            || git::file_exists_at_ref(&opts.repo, &base_sha, file)
+    });
+    let test_quality_findings = filter_test_quality_findings(critic_parsed.test_quality_findings, |file| {
         git::file_exists_at_ref(&opts.repo, &head_sha, file)
             || git::file_exists_at_ref(&opts.repo, &base_sha, file)
     });
@@ -548,11 +619,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Verdict::Clean
     };
     Ok(ReviewReport {
-        schema_version: "0.5".to_string(),
+        schema_version: "0.6".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
         routing,
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
-        perf_findings, bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
+        perf_findings, test_quality_findings, bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
     })
 }
 
@@ -675,5 +746,100 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "P-001");
         assert_eq!(filtered[0].summary, "Valid advisory note");
+    }
+
+    #[test]
+    fn test_parse_and_filter_test_quality_findings() {
+        let raw = r#"{
+            "candidates": [],
+            "doc_and_wording_findings": [],
+            "perf_findings": [],
+            "test_quality_findings": [
+                {
+                    "file": "src/auth_test.rs",
+                    "lines": [12, 28],
+                    "kind": "tautological_test",
+                    "test_name": "test_mock_returns_token",
+                    "summary": "Asserts stubbed mock returns the exact token configured on line 14 without invoking auth logic",
+                    "suggested_fix": "Delete this test or exercise the real token validation path"
+                },
+                {
+                    "file": "src/ghost_test.rs",
+                    "lines": [1, 10],
+                    "kind": "tautological_test",
+                    "test_name": "test_ghost",
+                    "summary": "Nonexistent file must be dropped",
+                    "suggested_fix": "Delete"
+                },
+                {
+                    "file": "src/auth_test.rs",
+                    "lines": [30, 40],
+                    "kind": "change_detector_test",
+                    "test_name": "   ",
+                    "summary": "Empty test_name must be dropped",
+                    "suggested_fix": "Delete"
+                },
+                {
+                    "file": "src/auth_test.rs",
+                    "lines": [42, 50],
+                    "kind": "unknown_kind",
+                    "test_name": "test_bad_kind",
+                    "summary": "Unknown kind must be dropped",
+                    "suggested_fix": "Delete"
+                },
+                {
+                    "file": "src/router.rs",
+                    "lines": [210, 235],
+                    "kind": "change_detector_test",
+                    "test_name": "test_internal_call_order",
+                    "summary": "Asserts exact mock call sequence on private helper rather than observable HTTP response",
+                    "suggested_fix": "Assert on the returned status and body instead of internal helper calls"
+                }
+            ]
+        }"#;
+
+        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
+            f == "src/auth_test.rs" || f == "src/router.rs"
+        });
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, "T-001");
+        assert_eq!(filtered[0].kind, "tautological_test");
+        assert_eq!(filtered[0].test_name, "test_mock_returns_token");
+        assert_eq!(filtered[1].id, "T-002");
+        assert_eq!(filtered[1].kind, "change_detector_test");
+        assert_eq!(filtered[1].file, "src/router.rs");
+    }
+
+    #[test]
+    fn test_malformed_test_quality_finding_does_not_abort_critic_parse() {
+        let raw = r#"{
+            "candidates": [],
+            "doc_and_wording_findings": [],
+            "perf_findings": [],
+            "test_quality_findings": [
+                {
+                    "file": "src/router.rs",
+                    "lines": [-5, 10],
+                    "kind": "slow_or_sleep_test",
+                    "test_name": "test_bad_lines",
+                    "summary": "Negative line number",
+                    "suggested_fix": "Remove sleep"
+                },
+                {
+                    "file": "src/router.rs",
+                    "lines": [80, 95],
+                    "kind": "slow_or_sleep_test",
+                    "test_name": "test_retry_backoff",
+                    "summary": "Sleeps 5 real seconds to test pure backoff calculation",
+                    "suggested_fix": "Test the backoff duration function directly without sleeping"
+                }
+            ]
+        }"#;
+        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "T-001");
+        assert_eq!(filtered[0].test_name, "test_retry_backoff");
     }
 }
