@@ -48,7 +48,7 @@ struct TextFormat { name: String, schema: Value, strict: bool }
 #[derive(Serialize)]
 struct StartPayload {
     config: RuntimeProviderConfig, instructions: String, user_input: String,
-    tools: Vec<RuntimeToolDef>, cache_key: String, max_steps: usize, final_prompt: String,
+    tools: Vec<RuntimeToolDef>, allow_tool_calls: bool, cache_key: String, max_steps: usize, final_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")] text_format: Option<TextFormat>,
 }
 
@@ -92,16 +92,18 @@ pub async fn run_stage(
     let mut stdin = child.stdin.take().context("take child stdin")?;
     let stdout = child.stdout.take().context("take child stdout")?;
     let stderr = child.stderr.take().context("take child stderr")?;
-    let tools = if enable_code_mode {
-        read_only_tool_defs().into_iter().map(|(name, description)| RuntimeToolDef { name, description }).collect()
-    } else { Vec::new() };
+    // Always include the same tool schema so (instructions + tools) prefix stays cache-identical across all stages
+    let tools: Vec<RuntimeToolDef> = read_only_tool_defs()
+        .into_iter()
+        .map(|(name, description)| RuntimeToolDef { name, description })
+        .collect();
     let start = StartPayload {
         config: RuntimeProviderConfig {
             api_key: cfg.auth.api_key.clone(), auth_account_id: cfg.auth.auth_account_id.clone(),
             base_url: cfg.auth.base_url.clone(), model: cfg.model.clone(), service_tier: String::new(),
             thinking_effort: cfg.thinking_effort.clone(), timeout_ms: cfg.timeout_ms, max_steps: cfg.max_steps,
         },
-        instructions, user_input, tools, cache_key, max_steps: cfg.max_steps,
+        instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
         text_format: Some(TextFormat { name: schema_name.to_string(), schema, strict: true }),
     };

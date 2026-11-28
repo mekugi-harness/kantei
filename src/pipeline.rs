@@ -147,16 +147,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let read_ctx = Arc::new(RepoReadContext { repo: opts.repo.clone(), base_sha: base_sha.clone(), head_sha: head_sha.clone(), kagami: kagami.clone() });
     let mut total_usage = UsageSummary::default();
 
-    // Stage 1: Scoped Critic (blind to pr_context and decision_log)
+    // Shared cacheable prefix across ALL stages: identical instructions + tools + cache_key + diff prefix
+    let shared_cache_key = format!("kantei-{head_sha}");
     let file_list = files.iter().map(|f| format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, if f.is_test { ", test" } else { "" })).collect::<Vec<_>>().join("\n");
     let trunc_note = if truncated_prod.is_empty() {
         String::new()
     } else {
         format!("\n\nTRUNCATED PRODUCTION FILES (fetch these via Promise.all(paths.map(p => tools.git_diff({{ path: p }}))) on turn 1):\n{}", truncated_prod.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))
     };
-    let critic_input = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
+    let shared_diff_prefix = format!("Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_list}{trunc_note}\n\nUnified diff:\n{diff_preview}");
+
+    // Stage 1: Scoped Critic (blind to pr_context and decision_log)
+    let critic_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}", prompts::CRITIC_INSTRUCTIONS);
     let critic_cfg = StageConfig { auth: opts.auth.clone(), model: opts.model.clone(), thinking_effort: opts.thinking_effort.clone(), max_steps: opts.max_critic_steps, timeout_ms: opts.timeout_secs * 1000 };
-    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::CRITIC_INSTRUCTIONS.to_string(), critic_input, true, "critic_output", prompts::critic_schema(), format!("kantei-critic-{head_sha}")).await.context("critic stage failed")?;
+    let critic_out = runner::run_stage(&critic_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), critic_input, true, "critic_output", prompts::critic_schema(), shared_cache_key.clone()).await.context("critic stage failed")?;
     add_usage(&mut total_usage, &critic_out.usage);
     let mut had_stage_error = critic_out.budget_exhausted;
     let critic_parsed: CriticResponse = serde_json::from_str(&critic_out.text).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
@@ -189,12 +193,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let rctx = Arc::clone(&read_ctx);
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
-        let diff_str = diff_preview.clone();
-        let hsha = head_sha.clone();
+        let diff_prefix = shared_diff_prefix.clone();
+        let ckey = shared_cache_key.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let f_input = format!("Candidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nUnified diff preview:\n{diff_str}", cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
-            let out = runner::run_stage(&fcfg, rctx, prompts::FALSIFIER_INSTRUCTIONS.to_string(), f_input, true, "falsifier_output", prompts::falsifier_schema(), format!("kantei-falsifier-{hsha}-{idx}")).await;
+            let f_input = format!("{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}", prompts::FALSIFIER_INSTRUCTIONS, cand.channel, cand.category, cand.severity, cand.file, cand.lines[0], cand.lines[1], cand.summary, cand.initial_evidence, if pr_ctx.is_empty() { "(none provided)" } else { pr_ctx.as_str() });
+            let out = runner::run_stage(&fcfg, rctx, prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), f_input, true, "falsifier_output", prompts::falsifier_schema(), ckey).await;
             (cand, out)
         }));
     }
@@ -269,9 +273,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Stage 4: Subtractive Auditor (single-shot over diff + kagami dead/similar)
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_cfg = StageConfig { auth: opts.auth.clone(), model: auditor_model, thinking_effort: "low".to_string(), max_steps: 2, timeout_ms: opts.timeout_secs * 1000 };
-    let auditor_input = format!("Unified diff:\n{diff_preview}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}", kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
+    let auditor_input = format!("{shared_diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{}\n\nkagami similar (scoped to changed prod files):\n{}", prompts::AUDITOR_INSTRUCTIONS, kagami_dead.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()), kagami_similar.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| "null".to_string()));
     let mut bloat_candidates = Vec::new();
-    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::AUDITOR_INSTRUCTIONS.to_string(), auditor_input, false, "auditor_output", prompts::auditor_schema(), format!("kantei-auditor-{head_sha}")).await {
+    if let Ok(aud_out) = runner::run_stage(&auditor_cfg, Arc::clone(&read_ctx), prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(), auditor_input, false, "auditor_output", prompts::auditor_schema(), shared_cache_key).await {
         add_usage(&mut total_usage, &aud_out.usage);
         if let Ok(parsed) = serde_json::from_str::<AuditorResponse>(&aud_out.text) {
             bloat_candidates = parsed.bloat_candidates.into_iter().enumerate().map(|(i, b)| BloatCandidate { id: format!("B-{:03}", i + 1), source: b.source, file: b.file, lines: b.lines, kind: b.kind, rationale: b.rationale, estimated_loc_saved: b.estimated_loc_saved }).collect();

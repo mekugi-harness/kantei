@@ -23,6 +23,7 @@ interface StartMessage {
   instructions: string;
   user_input: string;
   tools: ToolDef[];
+  allow_tool_calls?: boolean;
   cache_key: string;
   max_steps: number;
   final_prompt: string;
@@ -111,11 +112,12 @@ async function run(start: StartMessage) {
       name: 'kantei',
       model: start.config.model,
       instructions: start.instructions,
-      tools: withTools && start.tools.length > 0 ? [execTool] : [],
+      tools: start.tools.length > 0 ? [execTool] : [],
       outputType,
       modelSettings: {
         store: false,
         parallelToolCalls: false,
+        ...(!withTools && start.tools.length > 0 ? { toolChoice: 'none' as const } : {}),
         reasoning: start.config.thinking_effort
           ? { effort: start.config.thinking_effort as any, summary: 'auto' }
           : undefined,
@@ -160,7 +162,8 @@ async function run(start: StartMessage) {
   }
 
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
-  const text = await generate(initial, start.tools.length > 0, Math.max(1, start.max_steps));
+  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
+  const text = await generate(initial, allowTools, Math.max(1, start.max_steps));
   emit({ type: 'result', text, tool_calls: calls, steps: step, budget_exhausted: budgetExhausted });
 }
 
