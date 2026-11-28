@@ -265,14 +265,61 @@ pub struct RoutingInfo {
     pub service_tier: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StageDiagnostic {
     pub stage: String,
     pub status: String, // "ok" | "error" | "skipped"
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+impl StageDiagnostic {
+    pub fn new(stage: impl Into<String>, status: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.into(),
+            status: status.into(),
+            message: message.into(),
+            input_tokens: None,
+            cached_input_tokens: None,
+            output_tokens: None,
+            cache_hit_pct: None,
+        }
+    }
+
+    pub fn with_usage(
+        stage: impl Into<String>,
+        status: impl Into<String>,
+        message: impl Into<String>,
+        usage: &UsageSummary,
+    ) -> Self {
+        Self {
+            stage: stage.into(),
+            status: status.into(),
+            message: message.into(),
+            input_tokens: Some(usage.input_tokens),
+            cached_input_tokens: Some(usage.cached_input_tokens),
+            output_tokens: Some(usage.output_tokens),
+            cache_hit_pct: calc_cache_hit_pct(usage.input_tokens, usage.cached_input_tokens),
+        }
+    }
+}
+
+pub fn calc_cache_hit_pct(input_tokens: u64, cached_input_tokens: u64) -> Option<f64> {
+    if input_tokens == 0 {
+        None
+    } else {
+        Some(((cached_input_tokens as f64 / input_tokens as f64) * 1000.0).round() / 10.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CoverageSummary {
     pub shards_total: usize,
     pub shards_completed: usize,

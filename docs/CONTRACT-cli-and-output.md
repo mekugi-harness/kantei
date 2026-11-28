@@ -39,11 +39,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.7`)
+## 3. JSON Output Schema (`v0.8`)
 
 ```json
 {
-  "schema_version": "0.7",
+  "schema_version": "0.8",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -57,7 +57,7 @@ kantei run [options]
     "falsifier_model": "gpt-6.1-terra",
     "falsifier_effort": "xhigh",
     "auditor_model": "gpt-6.1-terra",
-    "auditor_effort": "low",
+    "auditor_effort": "xhigh",
     "service_tier": "fast"
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",
@@ -142,9 +142,13 @@ kantei run [options]
     "excluded_generated_files": [],
     "stage_diagnostics": [
       {
-        "stage": "advisory_critic",
+        "stage": "shard_critic_0 | xbound_critic | advisory_critic | subtractive_auditor | falsifier_0 | approach",
         "status": "ok | error | skipped",
-        "message": ""
+        "message": "",
+        "input_tokens": 12000,
+        "cached_input_tokens": 9600,
+        "output_tokens": 450,
+        "cache_hit_pct": 80.0
       }
     ]
   }

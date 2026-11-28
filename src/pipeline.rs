@@ -28,7 +28,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "0.7";
+pub const SCHEMA_VERSION: &str = "0.8";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
 const REPRO_CONCURRENCY: usize = 2;
@@ -287,6 +287,178 @@ fn build_diff_preview_from_map(
     out
 }
 
+fn build_test_diff_preview_from_map(
+    files: &[git::ChangedFile],
+    diffs: &HashMap<String, String>,
+    generated_set: &HashSet<String>,
+    budget: usize,
+) -> String {
+    let mut out = String::new();
+    let mut ordered: Vec<&git::ChangedFile> = files
+        .iter()
+        .filter(|f| !generated_set.contains(&f.path) && f.is_test)
+        .collect();
+    ordered.sort_by(|a, b| a.path.cmp(&b.path));
+    for f in ordered {
+        let Some(piece) = diffs.get(&f.path) else {
+            continue;
+        };
+        let remaining = budget.saturating_sub(out.len());
+        if remaining < 512 {
+            break;
+        }
+        if piece.len() > remaining {
+            let mut cut = remaining;
+            while cut > 0 && !piece.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&piece[..cut]);
+            out.push_str("\n... [diff truncated; use tools.git_diff({ path })] ...\n");
+            break;
+        }
+        out.push_str(piece);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagePromptPlan {
+    cache_key: String,
+    user_input: String,
+    thinking_effort: String,
+    defer_after_stage1a: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_auxiliary_prompt_plans(
+    head_sha: &str,
+    base_sha: &str,
+    shard_prefixes: &[String],
+    has_truncated_prod_files: bool,
+    file_manifest: &str,
+    advisory_diff_preview: &str,
+    test_diff_preview: &str,
+    auditor_diff_preview: &str,
+    dead_json: &str,
+    sim_json: &str,
+    advisory_schema_str: &str,
+    auditor_schema_str: &str,
+    critic_model: &str,
+    critic_effort: &str,
+    auditor_model: &str,
+    auditor_effort: &str,
+) -> (StagePromptPlan, StagePromptPlan) {
+    let share_advisory = shard_prefixes.len() == 1;
+    // Auditor has no read tools, so only share Shard 0's prefix when it was not truncated
+    // and when the auditor runs on the same model as the critic (otherwise KV cache cannot hit).
+    let share_auditor = shard_prefixes.len() == 1 && auditor_model == critic_model && !has_truncated_prod_files;
+    let shared_key = format!("kantei-{head_sha}-s0");
+
+    let advisory_plan = if share_advisory {
+        let shared_prefix = &shard_prefixes[0];
+        let test_section = if test_diff_preview.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nTest-File Unified Diff (for test_quality_findings):\n{test_diff_preview}")
+        };
+        StagePromptPlan {
+            cache_key: shared_key.clone(),
+            user_input: format!(
+            "{shared_prefix}\n\n=== STAGE ROLE ===\n{}{test_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
+            prompts::ADVISORY_CRITIC_INSTRUCTIONS
+            ),
+            // Match Shard 0's reasoning effort when sharing its prompt cache key: OpenAI/Codex
+            // bakes reasoning.effort into the system preamble, so mismatched effort busts KV cache.
+            thinking_effort: critic_effort.to_string(),
+            defer_after_stage1a: true,
+        }
+    } else {
+        StagePromptPlan {
+            cache_key: format!("kantei-{head_sha}-advisory"),
+            user_input: format!(
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
+                prompts::ADVISORY_CRITIC_INSTRUCTIONS
+            ),
+            thinking_effort: critic_effort.to_string(),
+            defer_after_stage1a: false,
+        }
+    };
+
+    let auditor_plan = if share_auditor {
+        let shared_prefix = &shard_prefixes[0];
+        StagePromptPlan {
+            cache_key: shared_key,
+            user_input: format!(
+            "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+            prompts::AUDITOR_INSTRUCTIONS
+            ),
+            thinking_effort: auditor_effort.to_string(),
+            defer_after_stage1a: true,
+        }
+    } else {
+        StagePromptPlan {
+            cache_key: format!("kantei-{head_sha}-auditor"),
+            user_input: format!(
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                prompts::AUDITOR_INSTRUCTIONS
+            ),
+            thinking_effort: auditor_effort.to_string(),
+            defer_after_stage1a: false,
+        }
+    };
+
+    (advisory_plan, auditor_plan)
+}
+
+fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
+    if stage == "static_gates" {
+        return (0, 0, stage);
+    }
+    if stage == "shard_overflow" {
+        return (1, 0, stage);
+    }
+    if let Some(rest) = stage.strip_prefix("shard_critic_") {
+        let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
+        return (2, idx, stage);
+    }
+    if stage == "shard_critic" {
+        return (2, usize::MAX, stage);
+    }
+    if stage == "xbound_critic" {
+        return (3, 0, stage);
+    }
+    if stage == "advisory_critic" {
+        return (4, 0, stage);
+    }
+    if stage == "subtractive_auditor" {
+        return (5, 0, stage);
+    }
+    if let Some(rest) = stage.strip_prefix("falsifier_") {
+        let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
+        return (6, idx, stage);
+    }
+    if let Some(rest) = stage.strip_prefix("repro_") {
+        let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
+        return (7, idx, stage);
+    }
+    if stage == "approach" {
+        return (8, 0, stage);
+    }
+    (9, 0, stage)
+}
+
+fn sort_stage_diagnostics(diags: &mut [StageDiagnostic]) {
+    diags.sort_by(|a, b| {
+        stage_sort_key(&a.stage)
+            .cmp(&stage_sort_key(&b.stage))
+            .then_with(|| a.status.cmp(&b.status))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+}
+
 fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
     files
         .iter()
@@ -336,13 +508,16 @@ pub fn build_routing_info(
     let falsifier_effort = explicit_effort
         .map(str::to_string)
         .unwrap_or_else(|| auth::default_effort_for_model(falsifier_model).to_string());
+    let auditor_effort = explicit_effort
+        .map(str::to_string)
+        .unwrap_or_else(|| auth::default_effort_for_model(auditor_model).to_string());
     RoutingInfo {
         critic_model: critic_model.to_string(),
         critic_effort,
         falsifier_model: falsifier_model.to_string(),
         falsifier_effort,
         auditor_model: auditor_model.to_string(),
-        auditor_effort: "low".to_string(),
+        auditor_effort,
         service_tier: service_tier.as_cli_str().to_string(),
     }
 }
@@ -353,6 +528,7 @@ struct Stage1aOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
+    shard_turn_states: HashMap<usize, String>,
 }
 
 struct Stage1bOutcome {
@@ -360,6 +536,7 @@ struct Stage1bOutcome {
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
+    turn_state: Option<String>,
 }
 
 struct AdvisoryOutcome {
@@ -389,7 +566,7 @@ struct Stage23TaskOutput {
     cand_idx: usize,
     result: Stage23Result,
     had_stage_error: bool,
-    diagnostic: Option<StageDiagnostic>,
+    diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
 }
 
@@ -557,11 +734,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let mut had_stage_error = static_gates_outcome.infra_error;
     let mut stage_diagnostics: Vec<StageDiagnostic> = Vec::new();
     if static_gates_outcome.infra_error {
-        stage_diagnostics.push(StageDiagnostic {
-            stage: "static_gates".to_string(),
-            status: "error".to_string(),
-            message: "static gates hit infrastructure or timeout error".to_string(),
-        });
+        stage_diagnostics.push(StageDiagnostic::new(
+            "static_gates",
+            "error",
+            "static gates hit infrastructure or timeout error",
+        ));
     }
 
     // Blocking prep off the async runtime: single-pass diff_by_file + kagami + approach_gate + sharding
@@ -617,15 +794,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let mut total_usage = UsageSummary::default();
     if !shard_plan.overflow_prod_files.is_empty() {
         had_stage_error = true;
-        stage_diagnostics.push(StageDiagnostic {
-            stage: "shard_overflow".to_string(),
-            status: "error".to_string(),
-            message: format!(
+        stage_diagnostics.push(StageDiagnostic::new(
+            "shard_overflow",
+            "error",
+            format!(
                 "{} production file(s) exceeded MAX_SHARDS and could not be assigned to a blocking critic: {}",
                 shard_plan.overflow_prod_files.len(),
                 shard_plan.overflow_prod_files.join(", ")
             ),
-        });
+        ));
     }
 
     let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
@@ -662,11 +839,41 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     );
 
     let advisory_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, true, 80 * 1024);
+    let test_diff_preview = build_test_diff_preview_from_map(&files, &diffs, &generated_set, 80 * 1024);
     let auditor_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 80 * 1024);
 
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
     let advisory_schema_str = serde_json::to_string(&prompts::advisory_critic_schema())?;
     let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
+
+    let dead_json = kagami_dead
+        .as_ref()
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .unwrap_or_else(|| "null".to_string());
+    let sim_json = kagami_similar
+        .as_ref()
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .unwrap_or_else(|| "null".to_string());
+    let (advisory_plan, auditor_plan) = build_auxiliary_prompt_plans(
+        &head_sha,
+        &base_sha,
+        &shard_prefixes,
+        !shard_plan.truncated_prod_files.is_empty(),
+        &file_manifest,
+        &advisory_diff_preview,
+        &test_diff_preview,
+        &auditor_diff_preview,
+        &dead_json,
+        &sim_json,
+        &advisory_schema_str,
+        &auditor_schema_str,
+        &opts.model,
+        &routing.critic_effort,
+        &auditor_model,
+        &routing.auditor_effort,
+    );
+    let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
+    let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
 
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
 
@@ -715,6 +922,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         thinking_effort: effort,
                         max_steps,
                         timeout_ms: rem_ms,
+                        initial_turn_state: None,
                     };
                     let input = format!(
                         "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{sschema}",
@@ -741,39 +949,49 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
+                shard_turn_states: HashMap::new(),
             };
             while let Some(joined) = set.join_next().await {
                 match joined {
                     Err(e) => {
                         out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic {
-                            stage: "blocking_critic".to_string(),
-                            status: "error".to_string(),
-                            message: format!("shard task join error: {e}"),
-                        });
+                        out.diagnostics.push(StageDiagnostic::new(
+                            "shard_critic",
+                            "error",
+                            format!("shard task join error: {e}"),
+                        ));
                     }
                     Ok((shard_id, Err(e))) => {
                         out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic {
-                            stage: format!("blocking_critic_s{shard_id}"),
-                            status: "error".to_string(),
-                            message: format!("{e:#}"),
-                        });
+                        out.diagnostics.push(StageDiagnostic::new(
+                            format!("shard_critic_{shard_id}"),
+                            "error",
+                            format!("{e:#}"),
+                        ));
                     }
                     Ok((shard_id, Ok(stage_out))) => {
                         add_usage(&mut out.usage, &stage_out.usage);
-                        if stage_out.budget_exhausted {
-                            out.had_stage_error = true;
-                            out.diagnostics.push(StageDiagnostic {
-                                stage: format!("blocking_critic_s{shard_id}"),
-                                status: "error".to_string(),
-                                message: "step budget exhausted".to_string(),
-                            });
+                        if let Some(ts) = stage_out.turn_state {
+                            out.shard_turn_states.insert(shard_id, ts);
                         }
                         match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                             Ok(parsed) => {
-                                if !stage_out.budget_exhausted {
+                                if stage_out.budget_exhausted {
+                                    out.had_stage_error = true;
+                                    out.diagnostics.push(StageDiagnostic::with_usage(
+                                        format!("shard_critic_{shard_id}"),
+                                        "error",
+                                        "step budget exhausted",
+                                        &stage_out.usage,
+                                    ));
+                                } else {
                                     out.shards_completed += 1;
+                                    out.diagnostics.push(StageDiagnostic::with_usage(
+                                        format!("shard_critic_{shard_id}"),
+                                        "ok",
+                                        "",
+                                        &stage_out.usage,
+                                    ));
                                 }
                                 for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                     out.candidates.push(ShardCandidate {
@@ -792,11 +1010,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             }
                             Err(e) => {
                                 out.had_stage_error = true;
-                                out.diagnostics.push(StageDiagnostic {
-                                    stage: format!("blocking_critic_s{shard_id}"),
-                                    status: "error".to_string(),
-                                    message: format!("invalid JSON: {e}"),
-                                });
+                                let msg = if stage_out.budget_exhausted {
+                                    format!("step budget exhausted; invalid JSON: {e}")
+                                } else {
+                                    format!("invalid JSON: {e}")
+                                };
+                                out.diagnostics.push(StageDiagnostic::with_usage(
+                                    format!("shard_critic_{shard_id}"),
+                                    "error",
+                                    msg,
+                                    &stage_out.usage,
+                                ));
                             }
                         }
                     }
@@ -825,6 +1049,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
+                turn_state: None,
             };
             if !xbound_needed {
                 return out;
@@ -834,22 +1059,22 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .as_millis() as u64;
             if rem_ms < 5_000 {
                 out.had_stage_error = true;
-                out.diagnostics.push(StageDiagnostic {
-                    stage: "cross_boundary_critic".to_string(),
-                    status: "error".to_string(),
-                    message: "review deadline exhausted".to_string(),
-                });
+                out.diagnostics.push(StageDiagnostic::new(
+                    "xbound_critic",
+                    "error",
+                    "review deadline exhausted",
+                ));
                 return out;
             }
             let _permit = match llm_sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => {
                     out.had_stage_error = true;
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "cross_boundary_critic".to_string(),
-                        status: "error".to_string(),
-                        message: format!("llm semaphore closed: {e}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "xbound_critic",
+                        "error",
+                        format!("llm semaphore closed: {e}"),
+                    ));
                     return out;
                 }
             };
@@ -864,6 +1089,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps,
                 timeout_ms: rem_ms,
+                initial_turn_state: None,
             };
             let input = format!(
                 "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
@@ -883,16 +1109,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             {
                 Ok(stage_out) => {
                     add_usage(&mut out.usage, &stage_out.usage);
-                    if stage_out.budget_exhausted {
-                        out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic {
-                            stage: "cross_boundary_critic".to_string(),
-                            status: "error".to_string(),
-                            message: "step budget exhausted".to_string(),
-                        });
-                    }
+                    out.turn_state = stage_out.turn_state;
                     match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
+                            if stage_out.budget_exhausted {
+                                out.had_stage_error = true;
+                                out.diagnostics.push(StageDiagnostic::with_usage(
+                                    "xbound_critic",
+                                    "error",
+                                    "step budget exhausted",
+                                    &stage_out.usage,
+                                ));
+                            } else {
+                                out.diagnostics.push(StageDiagnostic::with_usage(
+                                    "xbound_critic",
+                                    "ok",
+                                    "",
+                                    &stage_out.usage,
+                                ));
+                            }
                             for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                 let norm_f = shard::normalize_repo_path(&c.file);
                                 let origin_shard_id = file_to_shard.get(&norm_f).copied();
@@ -912,28 +1147,34 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }
                         Err(e) => {
                             out.had_stage_error = true;
-                            out.diagnostics.push(StageDiagnostic {
-                                stage: "cross_boundary_critic".to_string(),
-                                status: "error".to_string(),
-                                message: format!("invalid JSON: {e}"),
-                            });
+                            let msg = if stage_out.budget_exhausted {
+                                format!("step budget exhausted; invalid JSON: {e}")
+                            } else {
+                                format!("invalid JSON: {e}")
+                            };
+                            out.diagnostics.push(StageDiagnostic::with_usage(
+                                "xbound_critic",
+                                "error",
+                                msg,
+                                &stage_out.usage,
+                            ));
                         }
                     }
                 }
                 Err(e) => {
                     out.had_stage_error = true;
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "cross_boundary_critic".to_string(),
-                        status: "error".to_string(),
-                        message: format!("{e:#}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "xbound_critic",
+                        "error",
+                        format!("{e:#}"),
+                    ));
                 }
             }
             out
         }
     };
 
-    let advisory_fut = {
+    let make_advisory_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
@@ -942,11 +1183,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let repo = opts.repo.clone();
         let base_sha_c = base_sha.clone();
         let head_sha_c = head_sha.clone();
-        let ckey = format!("kantei-{head_sha}-advisory");
-        let manifest = file_manifest.clone();
-        let diff_preview = advisory_diff_preview;
-        let schema_str = advisory_schema_str;
-        async move {
+        let ckey = advisory_plan.cache_key;
+        let input = advisory_plan.user_input;
+        let effort = advisory_plan.thinking_effort;
+        move |initial_turn_state: Option<String>| async move {
             let mut out = AdvisoryOutcome {
                 doc_findings: Vec::new(),
                 perf_findings: Vec::new(),
@@ -958,21 +1198,21 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             if rem_ms < 5_000 {
-                out.diagnostics.push(StageDiagnostic {
-                    stage: "advisory_critic".to_string(),
-                    status: "skipped".to_string(),
-                    message: "skipped: insufficient remaining deadline".to_string(),
-                });
+                out.diagnostics.push(StageDiagnostic::new(
+                    "advisory_critic",
+                    "skipped",
+                    "skipped: insufficient remaining deadline",
+                ));
                 return out;
             }
             let _permit = match llm_sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => {
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "advisory_critic".to_string(),
-                        status: "error".to_string(),
-                        message: format!("llm semaphore closed: {e}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "advisory_critic",
+                        "error",
+                        format!("llm semaphore closed: {e}"),
+                    ));
                     return out;
                 }
             };
@@ -984,14 +1224,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 auth,
                 model,
                 service_tier,
-                thinking_effort: "medium".to_string(),
+                thinking_effort: effort,
                 max_steps: 6,
                 timeout_ms: rem_ms,
+                initial_turn_state,
             };
-            let input = format!(
-                "Target diff: {base_sha_c}..{head_sha_c}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
-                prompts::ADVISORY_CRITIC_INSTRUCTIONS
-            );
             match runner::run_stage(
                 &cfg,
                 read_ctx,
@@ -1008,6 +1245,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     add_usage(&mut out.usage, &stage_out.usage);
                     match serde_json::from_str::<AdvisoryCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
+                            out.diagnostics.push(StageDiagnostic::with_usage(
+                                "advisory_critic",
+                                "ok",
+                                "",
+                                &stage_out.usage,
+                            ));
                             out.doc_findings = parsed
                                 .doc_and_wording_findings
                                 .into_iter()
@@ -1030,48 +1273,37 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 });
                         }
                         Err(e) => {
-                            out.diagnostics.push(StageDiagnostic {
-                                stage: "advisory_critic".to_string(),
-                                status: "error".to_string(),
-                                message: format!("invalid JSON (fail-open): {e}"),
-                            });
+                            out.diagnostics.push(StageDiagnostic::with_usage(
+                                "advisory_critic",
+                                "error",
+                                format!("invalid JSON (fail-open): {e}"),
+                                &stage_out.usage,
+                            ));
                         }
                     }
                 }
                 Err(e) => {
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "advisory_critic".to_string(),
-                        status: "error".to_string(),
-                        message: format!("stage error (fail-open): {e:#}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "advisory_critic",
+                        "error",
+                        format!("stage error (fail-open): {e:#}"),
+                    ));
                 }
             }
             out
         }
     };
 
-    let auditor_fut = {
+    let make_auditor_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
         let model = auditor_model.clone();
         let service_tier = opts.service_tier;
-        let effort = routing.auditor_effort.clone();
-        let ckey = format!("kantei-{head_sha}-auditor");
-        let manifest = file_manifest.clone();
-        let diff_preview = auditor_diff_preview;
-        let base_sha_c = base_sha.clone();
-        let head_sha_c = head_sha.clone();
-        let dead_json = kagami_dead
-            .as_ref()
-            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-            .unwrap_or_else(|| "null".to_string());
-        let sim_json = kagami_similar
-            .as_ref()
-            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-            .unwrap_or_else(|| "null".to_string());
-        let schema_str = auditor_schema_str;
-        async move {
+        let effort = auditor_plan.thinking_effort;
+        let ckey = auditor_plan.cache_key;
+        let input = auditor_plan.user_input;
+        move |initial_turn_state: Option<String>| async move {
             let mut out = AuditorOutcome {
                 bloat_candidates: Vec::new(),
                 diagnostics: Vec::new(),
@@ -1081,21 +1313,21 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             if rem_ms < 5_000 {
-                out.diagnostics.push(StageDiagnostic {
-                    stage: "subtractive_auditor".to_string(),
-                    status: "skipped".to_string(),
-                    message: "skipped: insufficient remaining deadline".to_string(),
-                });
+                out.diagnostics.push(StageDiagnostic::new(
+                    "subtractive_auditor",
+                    "skipped",
+                    "skipped: insufficient remaining deadline",
+                ));
                 return out;
             }
             let _permit = match llm_sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => {
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "subtractive_auditor".to_string(),
-                        status: "error".to_string(),
-                        message: format!("llm semaphore closed: {e}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "subtractive_auditor",
+                        "error",
+                        format!("llm semaphore closed: {e}"),
+                    ));
                     return out;
                 }
             };
@@ -1110,11 +1342,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 thinking_effort: effort,
                 max_steps: 2,
                 timeout_ms: rem_ms,
+                initial_turn_state,
             };
-            let input = format!(
-                "Target diff: {base_sha_c}..{head_sha_c}\n\nChanged files:\n{manifest}\n\nUnified diff:\n{diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
-                prompts::AUDITOR_INSTRUCTIONS
-            );
             match runner::run_stage(
                 &cfg,
                 read_ctx,
@@ -1131,6 +1360,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     add_usage(&mut out.usage, &aud_out.usage);
                     match serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
                         Ok(parsed) => {
+                            out.diagnostics.push(StageDiagnostic::with_usage(
+                                "subtractive_auditor",
+                                "ok",
+                                "",
+                                &aud_out.usage,
+                            ));
                             out.bloat_candidates = parsed
                                 .bloat_candidates
                                 .into_iter()
@@ -1147,20 +1382,21 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 .collect();
                         }
                         Err(e) => {
-                            out.diagnostics.push(StageDiagnostic {
-                                stage: "subtractive_auditor".to_string(),
-                                status: "error".to_string(),
-                                message: format!("invalid JSON (fail-open): {e}"),
-                            });
+                            out.diagnostics.push(StageDiagnostic::with_usage(
+                                "subtractive_auditor",
+                                "error",
+                                format!("invalid JSON (fail-open): {e}"),
+                                &aud_out.usage,
+                            ));
                         }
                     }
                 }
                 Err(e) => {
-                    out.diagnostics.push(StageDiagnostic {
-                        stage: "subtractive_auditor".to_string(),
-                        status: "error".to_string(),
-                        message: format!("stage error (fail-open): {e:#}"),
-                    });
+                    out.diagnostics.push(StageDiagnostic::new(
+                        "subtractive_auditor",
+                        "error",
+                        format!("stage error (fail-open): {e:#}"),
+                    ));
                 }
             }
             out
@@ -1200,17 +1436,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 )
                 .await;
                 let diag = if outcome.had_error {
-                    Some(StageDiagnostic {
-                        stage: "approach_challenger".to_string(),
-                        status: "error".to_string(),
-                        message: outcome
-                            .meta
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "approach challenger error".to_string()),
-                    })
+                    let msg = outcome
+                        .meta
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "approach challenger error".to_string());
+                    if outcome.usage.stage_calls > 0 {
+                        Some(StageDiagnostic::with_usage("approach", "error", msg, &outcome.usage))
+                    } else {
+                        Some(StageDiagnostic::new("approach", "error", msg))
+                    }
                 } else {
-                    None
+                    Some(StageDiagnostic::with_usage("approach", "ok", "", &outcome.usage))
                 };
                 (
                     outcome.findings,
@@ -1241,13 +1478,51 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    // Spawn optional stages independently so slow advisory/auditor/approach work never blocks
-    // mandatory candidate deduplication and Stage 2->3 falsification/repro.
-    let adv_handle = tokio::spawn(advisory_fut);
-    let aud_handle = tokio::spawn(auditor_fut);
     let approach_handle = tokio::spawn(approach_fut);
 
-    let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
+    // Spawn any auxiliary stage that is not sharing Shard 0's cache immediately at t=0;
+    // defer cache-sharing auxiliary stages until Stage 1a (Shard 0) completes so they hit
+    // the warm `kantei-{head}-s0` prompt cache concurrently alongside Stage 2->3.
+    let mut adv_fn_opt = Some(make_advisory_fut);
+    let mut aud_fn_opt = Some(make_auditor_fut);
+    let early_adv_handle = if !defer_adv_after_stage1a {
+        adv_fn_opt.take().map(|f| tokio::spawn(f(None)))
+    } else {
+        None
+    };
+    let early_aud_handle = if !defer_aud_after_stage1a {
+        aud_fn_opt.take().map(|f| tokio::spawn(f(None)))
+    } else {
+        None
+    };
+
+    let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a || defer_aud_after_stage1a {
+        let s1b_handle = tokio::spawn(stage1b_fut);
+        let s1a = stage1a_fut.await;
+        let s0_turn_state = s1a.shard_turn_states.get(&0).cloned();
+        let adv_handle = early_adv_handle.unwrap_or_else(|| tokio::spawn(adv_fn_opt.take().unwrap()(s0_turn_state.clone())));
+        let aud_handle = early_aud_handle.unwrap_or_else(|| tokio::spawn(aud_fn_opt.take().unwrap()(s0_turn_state)));
+        let s1b = match s1b_handle.await {
+            Ok(v) => v,
+            Err(e) => Stage1bOutcome {
+                candidates: Vec::new(),
+                had_stage_error: true,
+                diagnostics: vec![StageDiagnostic::new(
+                    "xbound_critic",
+                    "error",
+                    format!("xbound task join error: {e}"),
+                )],
+                usage: UsageSummary::default(),
+                turn_state: None,
+            },
+        };
+        (adv_handle, aud_handle, s1a, s1b)
+    } else {
+        let adv_handle = early_adv_handle.unwrap();
+        let aud_handle = early_aud_handle.unwrap();
+        let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
+        (adv_handle, aud_handle, s1a, s1b)
+    };
 
     add_usage(&mut total_usage, &s1a.usage);
     add_usage(&mut total_usage, &s1b.usage);
@@ -1294,6 +1569,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let repro_sem = Arc::new(Semaphore::new(REPRO_CONCURRENCY));
     let shard_prefixes_arc = Arc::new(shard_prefixes);
     let xbound_prefix_arc = Arc::new(xbound_prefix);
+    let shard_turn_states_arc = Arc::new(s1a.shard_turn_states);
+    let xbound_turn_state_arc = Arc::new(s1b.turn_state);
 
     let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
     for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
@@ -1311,6 +1588,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let fschema = falsifier_schema_str.clone();
         let prefixes = Arc::clone(&shard_prefixes_arc);
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
+        let s_turn_states = Arc::clone(&shard_turn_states_arc);
+        let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
         let repo_c = opts.repo.clone();
@@ -1323,12 +1602,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         stage23_set.spawn(async move {
             let mut task_usage = UsageSummary::default();
 
-            let (diff_prefix, cache_key) = match cand.origin_shard_id {
+            let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
                 Some(sid) if sid < prefixes.len() => (
                     prefixes[sid].as_str(),
                     format!("kantei-{head_sha_c}-s{sid}"),
+                    s_turn_states.get(&sid).cloned(),
                 ),
-                _ => (xb_prefix.as_str(), format!("kantei-{head_sha_c}-xbound")),
+                _ => (
+                    xb_prefix.as_str(),
+                    format!("kantei-{head_sha_c}-xbound"),
+                    xb_turn_state.as_ref().clone(),
+                ),
             };
 
             let falsifier_res = {
@@ -1345,11 +1629,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 notes: format!("Falsifier semaphore closed: {e}"),
                             }),
                             had_stage_error: true,
-                            diagnostic: Some(StageDiagnostic {
-                                stage: format!("falsifier_{cand_idx}"),
-                                status: "error".to_string(),
-                                message: format!("falsifier semaphore closed: {e}"),
-                            }),
+                            diagnostics: vec![StageDiagnostic::new(
+                                format!("falsifier_{cand_idx}"),
+                                "error",
+                                format!("falsifier semaphore closed: {e}"),
+                            )],
                             usage: task_usage,
                         };
                     }
@@ -1367,11 +1651,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 notes: format!("LLM semaphore closed: {e}"),
                             }),
                             had_stage_error: true,
-                            diagnostic: Some(StageDiagnostic {
-                                stage: format!("falsifier_{cand_idx}"),
-                                status: "error".to_string(),
-                                message: format!("llm semaphore closed: {e}"),
-                            }),
+                            diagnostics: vec![StageDiagnostic::new(
+                                format!("falsifier_{cand_idx}"),
+                                "error",
+                                format!("llm semaphore closed: {e}"),
+                            )],
                             usage: task_usage,
                         };
                     }
@@ -1384,11 +1668,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         cand_idx,
                         result: Stage23Result::TimedOut,
                         had_stage_error: true,
-                        diagnostic: Some(StageDiagnostic {
-                            stage: format!("falsifier_{cand_idx}"),
-                            status: "error".to_string(),
-                            message: "review deadline exhausted before falsifier".to_string(),
-                        }),
+                        diagnostics: vec![StageDiagnostic::new(
+                            format!("falsifier_{cand_idx}"),
+                            "error",
+                            "review deadline exhausted before falsifier",
+                        )],
                         usage: task_usage,
                     };
                 }
@@ -1399,6 +1683,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: f_effort,
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
+                    initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
                     "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
@@ -1443,30 +1728,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: format!("Falsifier stage error: {e}"),
                         }),
                         had_stage_error: true,
-                        diagnostic: Some(StageDiagnostic {
-                            stage: format!("falsifier_{cand_idx}"),
-                            status: "error".to_string(),
-                            message: format!("{e:#}"),
-                        }),
+                        diagnostics: vec![StageDiagnostic::new(
+                            format!("falsifier_{cand_idx}"),
+                            "error",
+                            format!("{e:#}"),
+                        )],
                         usage: task_usage,
                     };
                 }
             };
             add_usage(&mut task_usage, &out.usage);
             let mut task_err = out.budget_exhausted;
-            let mut task_diag = if out.budget_exhausted {
-                Some(StageDiagnostic {
-                    stage: format!("falsifier_{cand_idx}"),
-                    status: "error".to_string(),
-                    message: "falsifier step budget exhausted".to_string(),
-                })
-            } else {
-                None
-            };
-
             let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
                 Ok(p) => p,
                 Err(e) => {
+                    let msg = if out.budget_exhausted {
+                        format!("falsifier step budget exhausted; invalid falsifier JSON: {e}")
+                    } else {
+                        format!("invalid falsifier JSON: {e}")
+                    };
                     return Stage23TaskOutput {
                         cand_idx,
                         result: Stage23Result::Rejected(RejectedFinding {
@@ -1477,15 +1757,27 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: format!("Invalid falsifier JSON: {e}"),
                         }),
                         had_stage_error: true,
-                        diagnostic: Some(StageDiagnostic {
-                            stage: format!("falsifier_{cand_idx}"),
-                            status: "error".to_string(),
-                            message: format!("invalid falsifier JSON: {e}"),
-                        }),
+                        diagnostics: vec![StageDiagnostic::with_usage(
+                            format!("falsifier_{cand_idx}"),
+                            "error",
+                            msg,
+                            &out.usage,
+                        )],
                         usage: task_usage,
                     };
                 }
             };
+
+            let mut task_diags = vec![if out.budget_exhausted {
+                StageDiagnostic::with_usage(
+                    format!("falsifier_{cand_idx}"),
+                    "error",
+                    "falsifier step budget exhausted",
+                    &out.usage,
+                )
+            } else {
+                StageDiagnostic::with_usage(format!("falsifier_{cand_idx}"), "ok", "", &out.usage)
+            }];
 
             match parsed.decision.as_str() {
                 "survived" => {}
@@ -1505,11 +1797,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: parsed.notes,
                         }),
                         had_stage_error: task_err,
-                        diagnostic: task_diag,
+                        diagnostics: task_diags,
                         usage: task_usage,
                     };
                 }
                 other => {
+                    let msg = if out.budget_exhausted {
+                        format!("falsifier step budget exhausted; invalid falsifier decision: {other}")
+                    } else {
+                        format!("invalid falsifier decision: {other}")
+                    };
                     return Stage23TaskOutput {
                         cand_idx,
                         result: Stage23Result::Rejected(RejectedFinding {
@@ -1520,11 +1817,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: format!("Invalid falsifier decision: {other}"),
                         }),
                         had_stage_error: true,
-                        diagnostic: Some(StageDiagnostic {
-                            stage: format!("falsifier_{cand_idx}"),
-                            status: "error".to_string(),
-                            message: format!("invalid falsifier decision: {other}"),
-                        }),
+                        diagnostics: vec![StageDiagnostic::with_usage(
+                            format!("falsifier_{cand_idx}"),
+                            "error",
+                            msg,
+                            &out.usage,
+                        )],
                         usage: task_usage,
                     };
                 }
@@ -1548,6 +1846,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         let _r_permit = match r_sem.acquire_owned().await {
                             Ok(p) => p,
                             Err(e) => {
+                                task_diags.push(StageDiagnostic::new(
+                                    format!("repro_{cand_idx}"),
+                                    "error",
+                                    format!("repro semaphore closed: {e}"),
+                                ));
                                 return Stage23TaskOutput {
                                     cand_idx,
                                     result: Stage23Result::Rejected(RejectedFinding {
@@ -1558,11 +1861,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                         notes: format!("Repro semaphore closed: {e}"),
                                     }),
                                     had_stage_error: true,
-                                    diagnostic: Some(StageDiagnostic {
-                                        stage: format!("repro_{cand_idx}"),
-                                        status: "error".to_string(),
-                                        message: format!("repro semaphore closed: {e}"),
-                                    }),
+                                    diagnostics: task_diags,
                                     usage: task_usage,
                                 };
                             }
@@ -1597,14 +1896,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         } else {
                             if outcome.infra_error {
                                 task_err = true;
-                                task_diag = Some(StageDiagnostic {
-                                    stage: format!("repro_{cand_idx}"),
-                                    status: "error".to_string(),
-                                    message: outcome
+                                task_diags.push(StageDiagnostic::new(
+                                    format!("repro_{cand_idx}"),
+                                    "error",
+                                    outcome
                                         .failure_reason
                                         .clone()
                                         .unwrap_or_else(|| "repro infra error".to_string()),
-                                });
+                                ));
                             }
                             (
                                 "repro_test".to_string(),
@@ -1658,7 +1957,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         notes: reason_note,
                     }),
                     had_stage_error: task_err,
-                    diagnostic: task_diag,
+                    diagnostics: task_diags,
                     usage: task_usage,
                 };
             }
@@ -1695,7 +1994,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     log_entry: Box::new(log_entry),
                 },
                 had_stage_error: task_err,
-                diagnostic: task_diag,
+                diagnostics: task_diags,
                 usage: task_usage,
             }
         });
@@ -1707,11 +2006,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             Ok(item) => stage23_results.push(item),
             Err(e) => {
                 had_stage_error = true;
-                stage_diagnostics.push(StageDiagnostic {
-                    stage: "falsifier_repro".to_string(),
-                    status: "error".to_string(),
-                    message: format!("stage 2/3 join error: {e}"),
-                });
+                stage_diagnostics.push(StageDiagnostic::new(
+                    "falsifier_repro",
+                    "error",
+                    format!("stage 2/3 join error: {e}"),
+                ));
             }
         }
     }
@@ -1731,9 +2030,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         if item.had_stage_error {
             had_stage_error = true;
         }
-        if let Some(d) = item.diagnostic {
-            stage_diagnostics.push(d);
-        }
+        stage_diagnostics.extend(item.diagnostics);
         match item.result {
             Stage23Result::Promoted { mut finding, log_entry } => {
                 finding.id = format!("F-{:03}", blocking_findings.len() + 1);
@@ -1762,22 +2059,22 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             doc_findings: Vec::new(),
             perf_findings: Vec::new(),
             test_quality_findings: Vec::new(),
-            diagnostics: vec![StageDiagnostic {
-                stage: "advisory_critic".to_string(),
-                status: "error".to_string(),
-                message: format!("task join error (fail-open): {e}"),
-            }],
+            diagnostics: vec![StageDiagnostic::new(
+                "advisory_critic",
+                "error",
+                format!("task join error (fail-open): {e}"),
+            )],
             usage: UsageSummary::default(),
         },
         Err(_) => AdvisoryOutcome {
             doc_findings: Vec::new(),
             perf_findings: Vec::new(),
             test_quality_findings: Vec::new(),
-            diagnostics: vec![StageDiagnostic {
-                stage: "advisory_critic".to_string(),
-                status: "skipped".to_string(),
-                message: "advisory stage did not finish before deadline (fail-open)".to_string(),
-            }],
+            diagnostics: vec![StageDiagnostic::new(
+                "advisory_critic",
+                "skipped",
+                "advisory stage did not finish before deadline (fail-open)",
+            )],
             usage: UsageSummary::default(),
         },
     };
@@ -1785,20 +2082,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => AuditorOutcome {
             bloat_candidates: Vec::new(),
-            diagnostics: vec![StageDiagnostic {
-                stage: "subtractive_auditor".to_string(),
-                status: "error".to_string(),
-                message: format!("task join error (fail-open): {e}"),
-            }],
+            diagnostics: vec![StageDiagnostic::new(
+                "subtractive_auditor",
+                "error",
+                format!("task join error (fail-open): {e}"),
+            )],
             usage: UsageSummary::default(),
         },
         Err(_) => AuditorOutcome {
             bloat_candidates: Vec::new(),
-            diagnostics: vec![StageDiagnostic {
-                stage: "subtractive_auditor".to_string(),
-                status: "skipped".to_string(),
-                message: "auditor stage did not finish before deadline (fail-open)".to_string(),
-            }],
+            diagnostics: vec![StageDiagnostic::new(
+                "subtractive_auditor",
+                "skipped",
+                "auditor stage did not finish before deadline (fail-open)",
+            )],
             usage: UsageSummary::default(),
         },
     };
@@ -1815,11 +2112,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 Vec::new(),
                 UsageSummary::default(),
                 opts.approach_mode == ApproachMode::ForceOn,
-                Some(StageDiagnostic {
-                    stage: "approach_challenger".to_string(),
-                    status: "error".to_string(),
-                    message: format!("task join error: {e}"),
-                }),
+                Some(StageDiagnostic::new(
+                    "approach",
+                    "error",
+                    format!("task join error: {e}"),
+                )),
             ),
             Err(_) => (
                 Vec::new(),
@@ -1831,11 +2128,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 Vec::new(),
                 UsageSummary::default(),
                 opts.approach_mode == ApproachMode::ForceOn,
-                Some(StageDiagnostic {
-                    stage: "approach_challenger".to_string(),
-                    status: "skipped".to_string(),
-                    message: "approach stage did not finish before deadline".to_string(),
-                }),
+                Some(StageDiagnostic::new(
+                    "approach",
+                    "skipped",
+                    "approach stage did not finish before deadline",
+                )),
             ),
         };
 
@@ -1850,6 +2147,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if let Some(d) = approach_diag {
         stage_diagnostics.push(d);
     }
+    sort_stage_diagnostics(&mut stage_diagnostics);
     new_log_entries.extend(approach_dropped_entries);
 
     if let Some(p) = &opts.decision_log_path {
@@ -2107,5 +2405,193 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "T-001");
         assert_eq!(filtered[0].test_name, "test_retry_backoff");
+    }
+
+    #[test]
+    fn test_auxiliary_prompt_plans_1_shard_shares_prefix_and_cache_key() {
+        let shard0_prefix = "Target diff: aaa..bbb\n\nFull changed file manifest:\n- src/lib.rs (M, +10 -2)\n\nAssigned Shard 1/1 (src):\n- src/lib.rs\n\nShard Unified Diff:\ndiff --git a/src/lib.rs b/src/lib.rs\n+fn foo() {}";
+        let test_diff = "diff --git a/src/lib_test.rs b/src/lib_test.rs\n+#[test] fn t() {}";
+        let (adv, aud) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &[shard0_prefix.to_string()],
+            false,
+            "- src/lib.rs (M, +10 -2)",
+            "COMBINED_ADVISORY_DIFF",
+            test_diff,
+            "COMBINED_AUDITOR_DIFF",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-6.1-terra",
+            "xhigh",
+        );
+
+        assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
+        assert_eq!(aud.cache_key, "kantei-deadbeef-s0");
+        assert_eq!(adv.thinking_effort, "xhigh");
+        assert_eq!(aud.thinking_effort, "xhigh");
+        assert!(adv.defer_after_stage1a);
+        assert!(aud.defer_after_stage1a);
+
+        let expected_prefix = format!("{shard0_prefix}\n\n=== STAGE ROLE ===\n");
+        assert!(adv.user_input.starts_with(&expected_prefix));
+        assert!(aud.user_input.starts_with(&expected_prefix));
+
+        // Test-file diffs must appear AFTER === STAGE ROLE === for Advisory Critic
+        let role_pos = adv.user_input.find("=== STAGE ROLE ===").unwrap();
+        let test_pos = adv.user_input.find("Test-File Unified Diff").unwrap();
+        assert!(test_pos > role_pos);
+        assert!(adv.user_input[test_pos..].contains(test_diff));
+    }
+
+    #[test]
+    fn test_auxiliary_prompt_plans_multi_shard_keeps_independent_keys_and_parallel_launch() {
+        let (adv, aud) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &["shard0".to_string(), "shard1".to_string()],
+            false,
+            "- src/a.rs (M, +5 -1)\n- src/b.rs (M, +5 -1)",
+            "COMBINED_ADVISORY_DIFF",
+            "TEST_DIFF",
+            "COMBINED_AUDITOR_DIFF",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-6.1-terra",
+            "xhigh",
+        );
+
+        assert_eq!(adv.cache_key, "kantei-deadbeef-advisory");
+        assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
+        assert_eq!(adv.thinking_effort, "xhigh");
+        assert_eq!(aud.thinking_effort, "xhigh");
+        assert!(!adv.defer_after_stage1a);
+        assert!(!aud.defer_after_stage1a);
+        assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
+        assert!(aud.user_input.contains("COMBINED_AUDITOR_DIFF"));
+    }
+
+    #[test]
+    fn test_auxiliary_prompt_plans_1_shard_auditor_override_and_truncation_fallback() {
+        let shard0_prefix = "Target diff: aaa..bbb\n\nShard Unified Diff:\n+fn foo() {}";
+        // Different --auditor-model: advisory still shares -s0, auditor runs independently at t=0
+        let (adv, aud) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &[shard0_prefix.to_string()],
+            false,
+            "- src/lib.rs (M, +10 -2)",
+            "COMBINED_ADVISORY_DIFF",
+            "",
+            "FULL_AUDITOR_PREVIEW",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-5.4",
+            "medium",
+        );
+        assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
+        assert!(adv.defer_after_stage1a);
+        assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
+        assert_eq!(aud.thinking_effort, "medium");
+        assert!(!aud.defer_after_stage1a);
+        assert!(aud.user_input.contains("FULL_AUDITOR_PREVIEW"));
+
+        // Truncated 1-shard prod diff: auditor keeps standalone 80 KiB preview so hunks are not lost
+        let (adv_trunc, aud_trunc) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &[shard0_prefix.to_string()],
+            true,
+            "- src/lib.rs (M, +10 -2)",
+            "COMBINED_ADVISORY_DIFF",
+            "",
+            "FULL_AUDITOR_PREVIEW",
+            "null",
+            "null",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-6.1-terra",
+            "xhigh",
+        );
+        assert_eq!(adv_trunc.cache_key, "kantei-deadbeef-s0");
+        assert!(adv_trunc.defer_after_stage1a);
+        assert_eq!(aud_trunc.cache_key, "kantei-deadbeef-auditor");
+        assert_eq!(aud_trunc.thinking_effort, "xhigh");
+        assert!(!aud_trunc.defer_after_stage1a);
+        assert!(aud_trunc.user_input.contains("FULL_AUDITOR_PREVIEW"));
+    }
+
+    #[test]
+    fn test_stage_diagnostic_usage_telemetry_and_deterministic_sort() {
+        let ok_diag = StageDiagnostic::with_usage(
+            "shard_critic_0",
+            "ok",
+            "",
+            &UsageSummary {
+                input_tokens: 15_000,
+                cached_input_tokens: 10_000,
+                output_tokens: 750,
+                total_tokens: 15_750,
+                stage_calls: 1,
+                code_mode_calls: 3,
+            },
+        );
+        assert_eq!(ok_diag.input_tokens, Some(15_000));
+        assert_eq!(ok_diag.cached_input_tokens, Some(10_000));
+        assert_eq!(ok_diag.output_tokens, Some(750));
+        assert_eq!(ok_diag.cache_hit_pct, Some(66.7));
+
+        let zero_diag = StageDiagnostic::with_usage(
+            "subtractive_auditor",
+            "ok",
+            "",
+            &UsageSummary::default(),
+        );
+        assert_eq!(zero_diag.input_tokens, Some(0));
+        assert_eq!(zero_diag.cached_input_tokens, Some(0));
+        assert_eq!(zero_diag.output_tokens, Some(0));
+        assert_eq!(zero_diag.cache_hit_pct, None);
+        let zero_json = serde_json::to_value(&zero_diag).unwrap();
+        assert!(zero_json.get("cache_hit_pct").is_none());
+
+        let mut diags = vec![
+            StageDiagnostic::new("approach", "ok", ""),
+            StageDiagnostic::new("falsifier_10", "ok", ""),
+            StageDiagnostic::new("falsifier_2", "ok", ""),
+            zero_diag,
+            StageDiagnostic::new("advisory_critic", "ok", ""),
+            StageDiagnostic::new("xbound_critic", "ok", ""),
+            StageDiagnostic::new("shard_critic_2", "ok", ""),
+            ok_diag,
+        ];
+        sort_stage_diagnostics(&mut diags);
+        let names: Vec<&str> = diags.iter().map(|d| d.stage.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "shard_critic_0",
+                "shard_critic_2",
+                "xbound_critic",
+                "advisory_critic",
+                "subtractive_auditor",
+                "falsifier_2",
+                "falsifier_10",
+                "approach",
+            ]
+        );
     }
 }
