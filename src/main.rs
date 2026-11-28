@@ -31,42 +31,125 @@ enum Commands {
     Run(Box<RunArgs>),
     /// Check host prerequisites (git, node, auth, kagami, docker, Playwright/Chromium)
     Doctor {
-        #[arg(long, value_enum, default_value = "markdown")] format: OutputFormat,
-        #[arg(long, default_value = ".")] repo: PathBuf,
+        /// Output format for the diagnostics report
+        #[arg(long, value_enum, default_value = "markdown")]
+        format: OutputFormat,
+        /// Path to the target git repository (used to check .kantei.toml UI config)
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
     },
 }
 
 #[derive(Args)]
 struct RunArgs {
-    #[arg(long, default_value = ".")] repo: PathBuf,
-    #[arg(long)] base: Option<String>,
-    #[arg(long, default_value = "HEAD")] head: String,
-    #[arg(long)] pr_context: Option<PathBuf>,
-    #[arg(long)] decision_log: Option<PathBuf>,
-    #[arg(long)] kagami_bin: Option<String>,
-    #[arg(long, value_enum, default_value = "json")] format: OutputFormat,
-    #[arg(long, value_enum, default_value = "auto")] verify_repro: ReproArg,
-    #[arg(long, value_enum, default_value = "auto")] sandbox: SandboxArg,
-    #[arg(long, default_value = "ubuntu:24.04")] sandbox_image: String,
-    #[arg(long)] no_static_gates: bool,
-    #[arg(long)] skip_browser: bool,
-    #[arg(long, conflicts_with = "no_approach")] approach: bool,
-    #[arg(long, conflicts_with = "approach")] no_approach: bool,
-    #[arg(long, default_value = auth::DEFAULT_MODEL)] model: String,
-    #[arg(long)] falsifier_model: Option<String>,
-    #[arg(long)] auditor_model: Option<String>,
-    #[arg(long)] thinking_effort: Option<String>,
-    #[arg(long, value_enum, default_value = "fast")] service_tier: ServiceTierArg,
-    #[arg(long, default_value_t = 12)] max_critic_steps: usize,
-    #[arg(long, default_value_t = 8)] max_falsifier_steps: usize,
-    #[arg(long, default_value_t = 180)] timeout_secs: u64,
-    #[arg(long)] base_url: Option<String>,
+    /// Path to the target git repository
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Base git ref for comparison (defaults to repository default branch)
+    #[arg(long)]
+    base: Option<String>,
+    /// Head git ref for comparison
+    #[arg(long, default_value = "HEAD")]
+    head: String,
+    /// Path to a JSON or Markdown file describing PR intent and scope for the Falsifier
+    #[arg(long)]
+    pr_context: Option<PathBuf>,
+    /// Path to the JSON decision log persisting prior-round trade-offs and findings
+    #[arg(long)]
+    decision_log: Option<PathBuf>,
+    /// Path to the kagami binary for static analysis context (auto-detected on PATH if omitted)
+    #[arg(long)]
+    kagami_bin: Option<String>,
+    /// Output format for the review report
+    #[arg(long, value_enum, default_value = "json")]
+    format: OutputFormat,
+    /// Policy for running reproduction tests to prove findings
+    #[arg(long, value_enum, default_value = "auto")]
+    verify_repro: ReproArg,
+    /// Isolation mode for reproduction test execution
+    #[arg(long, value_enum, default_value = "auto")]
+    sandbox: SandboxArg,
+    /// Docker image used when running repro verification in container mode
+    #[arg(long, default_value = "ubuntu:24.04")]
+    sandbox_image: String,
+    /// Skip repository static checks
+    #[arg(long)]
+    no_static_gates: bool,
+    /// Skip Playwright browser UI/UX checks even when UI files changed
+    #[arg(long)]
+    skip_browser: bool,
+    /// Force the Approach Challenger architectural review stage on
+    #[arg(long, conflicts_with = "no_approach")]
+    approach: bool,
+    /// Disable the Approach Challenger architectural review stage
+    #[arg(long, conflicts_with = "approach")]
+    no_approach: bool,
+    /// Primary model for the Critic stage and default for other stages
+    #[arg(long, default_value = auth::DEFAULT_MODEL)]
+    model: String,
+    /// Override model for the Falsifier stage (defaults to --model)
+    #[arg(long)]
+    falsifier_model: Option<String>,
+    /// Override model for the Subtractive Auditor stage (defaults to --model)
+    #[arg(long)]
+    auditor_model: Option<String>,
+    /// Reasoning effort for Critic and Falsifier (defaults to xhigh on Terra/GPT-5.2+/6, medium otherwise)
+    #[arg(long)]
+    thinking_effort: Option<String>,
+    /// Provider service tier (fast maps to OpenAI priority)
+    #[arg(long, value_enum, default_value = "fast")]
+    service_tier: ServiceTierArg,
+    /// Maximum tool-call steps allowed for the Critic stage
+    #[arg(long, default_value_t = 12)]
+    max_critic_steps: usize,
+    /// Maximum tool-call steps allowed per Falsifier evaluation
+    #[arg(long, default_value_t = 8)]
+    max_falsifier_steps: usize,
+    /// Total wall-clock budget in seconds for the review run (minimum 30)
+    #[arg(long, default_value_t = 180)]
+    timeout_secs: u64,
+    /// Override the LLM API base URL (defaults to ChatGPT Codex backend or OPENAI_BASE_URL)
+    #[arg(long)]
+    base_url: Option<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum)] enum OutputFormat { Json, Markdown }
-#[derive(Clone, Copy, ValueEnum)] enum ReproArg { Auto, Always, Never }
-#[derive(Clone, Copy, ValueEnum)] enum SandboxArg { Auto, Worktree, Container }
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)] enum ServiceTierArg { Fast, Default, Flex }
+#[derive(Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    /// Machine-readable JSON output
+    Json,
+    /// Human-readable Markdown report
+    Markdown,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReproArg {
+    /// Require repro tests for local control-flow findings; allow reachability traces for others
+    Auto,
+    /// Require an executed reproduction test for every blocking finding
+    Always,
+    /// Skip reproduction test execution and allow reachability traces
+    Never,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    /// Use container mode in CI (CI=true/1) and isolated git worktrees locally
+    Auto,
+    /// Run reproduction tests in an isolated temporary git worktree under ./.worktrees
+    Worktree,
+    /// Run reproduction tests inside a network-isolated Docker container
+    Container,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
+enum ServiceTierArg {
+    /// Priority low-latency tier (mapped to OpenAI priority)
+    Fast,
+    /// Standard provider tier
+    Default,
+    /// Lower-cost flex tier
+    Flex,
+}
 
 impl From<ServiceTierArg> for ServiceTier {
     fn from(value: ServiceTierArg) -> Self {
@@ -488,5 +571,42 @@ mod tests {
         assert_eq!(json["routing"]["falsifier_effort"], "xhigh");
         assert_eq!(json["routing"]["auditor_effort"], "low");
         assert_eq!(json["routing"]["service_tier"], "fast");
+    }
+
+    #[test]
+    fn test_all_cli_flags_and_values_have_help_descriptions() {
+        use clap::CommandFactory;
+
+        fn check_command(cmd: &clap::Command, path: &str) {
+            assert!(
+                cmd.get_about().is_some_and(|s| !s.to_string().trim().is_empty()),
+                "command '{path}' is missing an about description"
+            );
+            for arg in cmd.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches!(id, "help" | "version") {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some_and(|h| !h.to_string().trim().is_empty()),
+                    "argument '{id}' on '{path}' is missing a help description"
+                );
+                if arg.get_action().takes_values() {
+                    for pv in arg.get_possible_values() {
+                        assert!(
+                            pv.get_help().is_some_and(|h| !h.to_string().trim().is_empty()),
+                            "possible value '{}' for '{id}' on '{path}' is missing a help description",
+                            pv.get_name()
+                        );
+                    }
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                let sub_path = format!("{path} {}", sub.get_name());
+                check_command(sub, &sub_path);
+            }
+        }
+
+        check_command(&Cli::command(), "kantei");
     }
 }
