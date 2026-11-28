@@ -10,8 +10,8 @@ use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::ui::{self, UiRequirement};
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, DecisionEntry,
-    DocWordingFinding, FindingProof, RejectedFinding, ReviewReport, StaticGateReport, TargetInfo,
-    UiMeta, UsageSummary, Verdict,
+    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, StaticGateReport,
+    TargetInfo, UiMeta, UsageSummary, Verdict,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -68,7 +68,21 @@ struct CriticCandidate {
 #[derive(Debug, Deserialize)]
 struct CriticDocNote { file: String, lines: [usize; 2], summary: String }
 #[derive(Debug, Deserialize)]
-struct CriticResponse { candidates: Vec<CriticCandidate>, doc_and_wording_findings: Vec<CriticDocNote> }
+struct CriticPerfNote {
+    file: String,
+    lines: [usize; 2],
+    kind: String,
+    hot_path: String,
+    summary: String,
+    suggested_fix: String,
+}
+#[derive(Debug, Deserialize)]
+struct CriticResponse {
+    candidates: Vec<CriticCandidate>,
+    doc_and_wording_findings: Vec<CriticDocNote>,
+    #[serde(default)]
+    perf_findings: Vec<CriticPerfNote>,
+}
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
     decision: String, rejection_reason: String, notes: String,
@@ -89,6 +103,28 @@ pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bo
         VerifyReproMode::Auto => channel != "local_control_flow",
         VerifyReproMode::Never => true,
     }
+}
+
+fn filter_perf_findings<F>(raw: Vec<CriticPerfNote>, mut file_exists: F) -> Vec<PerfFinding>
+where
+    F: FnMut(&str) -> bool,
+{
+    raw.into_iter()
+        .filter(|p| {
+            let file = p.file.trim();
+            !file.is_empty() && !p.hot_path.trim().is_empty() && file_exists(file)
+        })
+        .enumerate()
+        .map(|(i, p)| PerfFinding {
+            id: format!("P-{:03}", i + 1),
+            file: p.file.trim().to_string(),
+            lines: p.lines,
+            kind: p.kind,
+            hot_path: p.hot_path.trim().to_string(),
+            summary: p.summary,
+            suggested_fix: p.suggested_fix,
+        })
+        .collect()
 }
 
 fn build_prioritized_diff_preview(repo: &std::path::Path, base_sha: &str, head_sha: &str, files: &[git::ChangedFile], budget: usize) -> Result<(String, Vec<String>)> {
@@ -169,11 +205,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
-            schema_version: "0.3".to_string(),
+            schema_version: "0.4".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::CircuitBreaker, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
             ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
@@ -181,11 +217,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
     if files.is_empty() {
         return Ok(ReviewReport {
-            schema_version: "0.3".to_string(),
+            schema_version: "0.4".to_string(),
             target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
             verdict: Verdict::Clean, static_gates, diff_metrics: metrics,
             blocking_findings: Vec::new(), doc_and_wording_findings: Vec::new(),
-            bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
+            perf_findings: Vec::new(), bloat_candidates: Vec::new(), rejected_findings: Vec::new(),
             approach_findings: Vec::new(), approach_meta: default_approach_meta,
             ui_findings: Vec::new(), ui_meta: UiMeta::default(),
             usage: UsageSummary::default(),
@@ -259,6 +295,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let mut had_stage_error = critic_out.budget_exhausted;
     let critic_parsed: CriticResponse = serde_json::from_str(extract_json_object(&critic_out.text)).with_context(|| format!("parse critic JSON: {}", critic_out.text))?;
     let doc_findings: Vec<DocWordingFinding> = critic_parsed.doc_and_wording_findings.into_iter().enumerate().map(|(i, d)| DocWordingFinding { id: format!("D-{:03}", i + 1), file: d.file, lines: d.lines, summary: d.summary }).collect();
+    let perf_findings = filter_perf_findings(critic_parsed.perf_findings, |file| {
+        git::file_exists_at_ref(&opts.repo, &head_sha, file)
+            || git::file_exists_at_ref(&opts.repo, &base_sha, file)
+    });
 
     let mut lcf_per_file: HashMap<String, usize> = HashMap::new();
     let mut capped_candidates = Vec::new();
@@ -456,10 +496,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Verdict::Clean
     };
     Ok(ReviewReport {
-        schema_version: "0.3".to_string(),
+        schema_version: "0.4".to_string(),
         target: TargetInfo { repo: runner::repo_display(&opts.repo), base_ref, head_ref: opts.head_ref, base_sha, head_sha },
         verdict, static_gates, diff_metrics: metrics, blocking_findings, doc_and_wording_findings: doc_findings,
-        bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
+        perf_findings, bloat_candidates, rejected_findings, approach_findings, approach_meta, ui_findings, ui_meta, usage: total_usage,
     })
 }
 
@@ -467,4 +507,72 @@ fn add_usage(total: &mut UsageSummary, delta: &UsageSummary) {
     total.input_tokens += delta.input_tokens; total.cached_input_tokens += delta.cached_input_tokens;
     total.output_tokens += delta.output_tokens; total.total_tokens += delta.total_tokens;
     total.stage_calls += delta.stage_calls; total.code_mode_calls += delta.code_mode_calls;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_and_filter_perf_findings() {
+        let raw = r#"{
+            "candidates": [],
+            "doc_and_wording_findings": [],
+            "perf_findings": [
+                {
+                    "file": "src/stream.rs",
+                    "lines": [42, 55],
+                    "kind": "redundant_allocation",
+                    "hot_path": "per-delta SSE stream callback",
+                    "summary": "Allocates a fresh Vec on every token delta",
+                    "suggested_fix": "Reuse the caller buffer or push directly into the accumulator"
+                },
+                {
+                    "file": "src/ghost.rs",
+                    "lines": [10, 12],
+                    "kind": "unnecessary_clone",
+                    "hot_path": "inner loop",
+                    "summary": "Clones string in nonexistent file",
+                    "suggested_fix": "Borrow &str"
+                },
+                {
+                    "file": "src/stream.rs",
+                    "lines": [70, 74],
+                    "kind": "full_pass_rescan",
+                    "hot_path": "   ",
+                    "summary": "Missing hot_path rationale",
+                    "suggested_fix": "Track offset"
+                },
+                {
+                    "file": "src/render.ts",
+                    "lines": [18, 29],
+                    "kind": "full_pass_rescan",
+                    "hot_path": "per-render reactive effect",
+                    "summary": "Rescans entire message list on every delta",
+                    "suggested_fix": "Update only the active tail item"
+                }
+            ]
+        }"#;
+
+        let parsed: CriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let filtered = filter_perf_findings(parsed.perf_findings, |f| {
+            f == "src/stream.rs" || f == "src/render.ts"
+        });
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, "P-001");
+        assert_eq!(filtered[0].file, "src/stream.rs");
+        assert_eq!(filtered[0].lines, [42, 55]);
+        assert_eq!(filtered[0].kind, "redundant_allocation");
+        assert_eq!(filtered[0].hot_path, "per-delta SSE stream callback");
+        assert_eq!(filtered[1].id, "P-002");
+        assert_eq!(filtered[1].file, "src/render.ts");
+        assert_eq!(filtered[1].kind, "full_pass_rescan");
+    }
+
+    #[test]
+    fn test_critic_response_defaults_perf_findings_when_omitted() {
+        let raw = r#"{"candidates": [], "doc_and_wording_findings": []}"#;
+        let parsed: CriticResponse = serde_json::from_str(raw).unwrap();
+        assert!(parsed.perf_findings.is_empty());
+    }
 }

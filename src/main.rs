@@ -149,6 +149,16 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
         out.push('\n');
     }
+    if !r.perf_findings.is_empty() {
+        out.push_str("### Performance & Hot-Path Notes (Advisory — Non-Blocking)\n\n");
+        for p in &r.perf_findings {
+            out.push_str(&format!(
+                "- **{} [{}]** {}:{}-{} ({}) — {}\n  - Suggested fix: {}\n",
+                p.id, p.kind, p.file, p.lines[0], p.lines[1], p.hot_path, p.summary, p.suggested_fix
+            ));
+        }
+        out.push('\n');
+    }
     if !r.approach_findings.is_empty() {
         out.push_str("### Approach Challenges (Advisory — Non-Blocking)\n\n");
         for a in &r.approach_findings {
@@ -261,7 +271,7 @@ mod tests {
     #[test]
     fn test_render_markdown_ui_section_only_when_non_empty() {
         let mut report = ReviewReport {
-            schema_version: "0.3".to_string(),
+            schema_version: "0.4".to_string(),
             target: crate::types::TargetInfo {
                 repo: ".".to_string(),
                 base_ref: "main".to_string(),
@@ -274,6 +284,7 @@ mod tests {
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
+            perf_findings: vec![],
             bloat_candidates: vec![],
             rejected_findings: vec![],
             approach_findings: vec![],
@@ -296,5 +307,47 @@ mod tests {
         let md = render_markdown(&report);
         assert!(md.contains("### UI & Browser Checks"));
         assert!(md.contains("UI-001"));
+    }
+
+    #[test]
+    fn test_render_markdown_perf_section_only_when_non_empty() {
+        let mut report = ReviewReport {
+            schema_version: "0.4".to_string(),
+            target: crate::types::TargetInfo {
+                repo: ".".to_string(),
+                base_ref: "main".to_string(),
+                head_ref: "HEAD".to_string(),
+                base_sha: "1234567890".to_string(),
+                head_sha: "abcdef1234".to_string(),
+            },
+            verdict: Verdict::Clean,
+            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            diff_metrics: DiffMetrics::default(),
+            blocking_findings: vec![],
+            doc_and_wording_findings: vec![],
+            perf_findings: vec![],
+            bloat_candidates: vec![],
+            rejected_findings: vec![],
+            approach_findings: vec![],
+            approach_meta: crate::types::ApproachMeta::default(),
+            ui_findings: vec![],
+            ui_meta: crate::types::UiMeta::default(),
+            usage: crate::types::UsageSummary::default(),
+        };
+        assert!(!render_markdown(&report).contains("### Performance & Hot-Path Notes (Advisory — Non-Blocking)"));
+        report.perf_findings.push(crate::types::PerfFinding {
+            id: "P-001".to_string(),
+            file: "src/stream.rs".to_string(),
+            lines: [42, 55],
+            kind: "redundant_allocation".to_string(),
+            hot_path: "per-delta stream callback".to_string(),
+            summary: "Allocates a fresh String on every delta".to_string(),
+            suggested_fix: "Push directly into the existing buffer".to_string(),
+        });
+        let md = render_markdown(&report);
+        assert!(md.contains("### Performance & Hot-Path Notes (Advisory — Non-Blocking)"));
+        assert!(md.contains("P-001"));
+        assert!(md.contains("per-delta stream callback"));
+        assert!(md.contains("Suggested fix: Push directly into the existing buffer"));
     }
 }

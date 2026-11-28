@@ -34,11 +34,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (Planned `v0.1`)
+## 3. JSON Output Schema (`v0.4`)
 
 ```json
 {
-  "schema_version": "0.1",
+  "schema_version": "0.4",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -80,6 +80,17 @@ kantei run [options]
     }
   ],
   "doc_and_wording_findings": [],
+  "perf_findings": [
+    {
+      "id": "P-001",
+      "file": "path/to/file",
+      "lines": [42, 55],
+      "kind": "redundant_allocation | full_pass_rescan | repeated_work_in_loop | unnecessary_clone | blocking_on_hot_path",
+      "hot_path": "per-delta stream callback",
+      "summary": "Concrete hot-path inefficiency description",
+      "suggested_fix": "Simple, idiomatic fix without unsafe or complex caching"
+    }
+  ],
   "bloat_candidates": [
     {
       "id": "B-001",
@@ -104,7 +115,7 @@ kantei run [options]
 ## 4. Finding & Proof Invariants
 
 - **No proof, no block:** Any finding lacking a verified `repro_test` or concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.
-- **Non-blocking channel isolation:** `doc_and_wording_findings` and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`.
+- **Non-blocking channel isolation:** `doc_and_wording_findings`, `perf_findings`, and `bloat_candidates` are non-blocking channels and must not flip `verdict` to `blocking`. Severe algorithmic/OOM/blocking cliffs remain in `blocking_findings` (`category: "performance_cliff"`); moderate hot-path inefficiencies go to `perf_findings` (entries whose `file` does not exist at `head_sha` or `base_sha` or whose `hot_path` is empty are dropped). Cold-path micro-optimizations and bloat-inducing hacks are prohibited.
 - **Anti-ping-pong invariant:** Any candidate finding that contradicts an entry in `--decision-log` must be rejected with `contradicts_prior_round` unless the underlying requirement explicitly changed.
 - **Circuit-breaker invariant:** When a file triggers the spiral guardrail (e.g., $\ge 3$ edge-case fix rounds or $>15\%$ production LoC inflation during review fixes without repro tests), `verdict` reports `circuit_breaker` and lists affected files in `diff_metrics.circuit_breaker_files`.
 - **Banned categories:** Style nits, formatting, speculative future-proofing, and defensive checks on trusted internal paths are rejected by schema/policy and recorded only under `rejected_findings` if emitted by the critic.
