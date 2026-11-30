@@ -5,9 +5,11 @@ use crate::types::UsageSummary;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -42,9 +44,26 @@ pub struct StageOutput {
 
 #[derive(Serialize)]
 struct RuntimeProviderConfig {
-    api_key: String, auth_account_id: String, base_url: String, model: String,
-    service_tier: String, thinking_effort: String, timeout_ms: u64, max_steps: usize,
-    #[serde(skip_serializing_if = "Option::is_none")] initial_turn_state: Option<String>,
+    backend: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_executable: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    provider_env: BTreeMap<String, String>,
+    model: String,
+    service_tier: String,
+    thinking_effort: String,
+    timeout_ms: u64,
+    max_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_turn_state: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +104,55 @@ fn write_temp_runtime() -> Result<TempRuntimeFile> {
     Ok(TempRuntimeFile(path))
 }
 
+struct SidecarGuard {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    cleaned: bool,
+}
+
+impl SidecarGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        let pid = child.id();
+        Self { child, pid, cleaned: false }
+    }
+
+    async fn terminate(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill").args(["-TERM", "--", &pgid]).output();
+            let exited = tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await;
+            if !matches!(exited, Ok(Ok(_))) {
+                let _ = std::process::Command::new("kill").args(["-KILL", "--", &pgid]).output();
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+            }
+            return;
+        }
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for SidecarGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &pgid]).output();
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolProfile {
     FullReadOnly,
@@ -109,6 +177,52 @@ pub fn tool_defs_for_profile(profile: ToolProfile) -> Vec<(&'static str, &'stati
     }
 }
 
+fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
+    match &cfg.auth {
+        ResolvedAuth::Openai {
+            api_key,
+            auth_account_id,
+            base_url,
+        } => RuntimeProviderConfig {
+            backend: "openai",
+            api_key: Some(api_key.clone()),
+            auth_token: None,
+            auth_account_id: Some(auth_account_id.clone()),
+            base_url: Some(base_url.clone()),
+            claude_executable: None,
+            provider_env: BTreeMap::new(),
+            model: cfg.model.clone(),
+            service_tier: cfg.service_tier.as_openai_api_str().to_string(),
+            thinking_effort: cfg.thinking_effort.clone(),
+            timeout_ms: cfg.timeout_ms,
+            max_steps: cfg.max_steps,
+            initial_turn_state: cfg.initial_turn_state.clone(),
+        },
+        ResolvedAuth::Claude {
+            claude_executable,
+            api_key,
+            auth_token,
+            base_url,
+            provider_env,
+            ..
+        } => RuntimeProviderConfig {
+            backend: "claude",
+            api_key: api_key.clone(),
+            auth_token: auth_token.clone(),
+            auth_account_id: None,
+            base_url: base_url.clone(),
+            claude_executable: Some(claude_executable.to_string_lossy().to_string()),
+            provider_env: provider_env.clone(),
+            model: cfg.model.clone(),
+            service_tier: cfg.service_tier.as_cli_str().to_string(),
+            thinking_effort: cfg.thinking_effort.clone(),
+            timeout_ms: cfg.timeout_ms,
+            max_steps: cfg.max_steps,
+            initial_turn_state: None,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_stage(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
@@ -123,10 +237,21 @@ pub async fn run_stage_with_profile(
     enable_code_mode: bool, profile: ToolProfile, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
 ) -> Result<StageOutput> {
     let runtime_file = write_temp_runtime()?;
-    let mut child = Command::new("node").arg(&runtime_file.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("spawn node runtime (requires Node.js >= 22.12)")?;
+    let mut cmd = Command::new("bun");
+    cmd.arg(&runtime_file.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .context("spawn bun runtime (requires Bun >= 1.2.0)")?;
     let mut stdin = child.stdin.take().context("take child stdin")?;
     let stdout = child.stdout.take().context("take child stdout")?;
     let stderr = child.stderr.take().context("take child stderr")?;
+    let mut guard = SidecarGuard::new(child);
+
     // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
     let allowed_defs = tool_defs_for_profile(profile);
     let tools: Vec<RuntimeToolDef> = allowed_defs
@@ -134,13 +259,7 @@ pub async fn run_stage_with_profile(
         .map(|(name, description)| RuntimeToolDef { name, description })
         .collect();
     let start = StartPayload {
-        config: RuntimeProviderConfig {
-            api_key: cfg.auth.api_key.clone(), auth_account_id: cfg.auth.auth_account_id.clone(),
-            base_url: cfg.auth.base_url.clone(), model: cfg.model.clone(),
-            service_tier: cfg.service_tier.as_openai_api_str().to_string(),
-            thinking_effort: cfg.thinking_effort.clone(), timeout_ms: cfg.timeout_ms, max_steps: cfg.max_steps,
-            initial_turn_state: cfg.initial_turn_state.clone(),
-        },
+        config: build_runtime_provider_config(cfg),
         instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
         text_format: match (schema_name, schema) {
@@ -163,7 +282,7 @@ pub async fn run_stage_with_profile(
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
     let mut turn_state: Option<String> = None;
-    let timeout = std::time::Duration::from_millis(cfg.timeout_ms.max(1_000));
+    let timeout = Duration::from_millis(cfg.timeout_ms.max(1_000));
     let loop_res = tokio::time::timeout(timeout, async {
         while let Some(line) = reader.next_line().await? {
             if line.trim().is_empty() { continue; }
@@ -206,9 +325,13 @@ pub async fn run_stage_with_profile(
     }).await;
     drop(tx);
     writer_task.abort();
-    let _ = child.kill().await;
+    guard.terminate().await;
     let mut stderr_buf = String::new();
-    let _ = tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(stderr), &mut stderr_buf).await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(stderr), &mut stderr_buf),
+    )
+    .await;
     match loop_res {
         Err(_) => bail!("stage timed out after {} ms", cfg.timeout_ms),
         Ok(Err(e)) => bail!("{e} (stderr: {})", stderr_buf.trim()),
@@ -257,4 +380,55 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
 
 pub fn repo_display(path: &Path) -> String {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_runtime_provider_config_serialization_openai_vs_claude() {
+        let openai_cfg = StageConfig {
+            auth: ResolvedAuth::Openai {
+                api_key: "sk-test".to_string(),
+                auth_account_id: "acct-1".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+            },
+            model: "gpt-6.1-terra".to_string(),
+            service_tier: ServiceTier::Fast,
+            thinking_effort: "xhigh".to_string(),
+            max_steps: 12,
+            timeout_ms: 60_000,
+            initial_turn_state: Some("ts-1".to_string()),
+        };
+        let openai_json = serde_json::to_value(build_runtime_provider_config(&openai_cfg)).unwrap();
+        assert_eq!(openai_json["backend"], "openai");
+        assert_eq!(openai_json["service_tier"], "priority");
+        assert_eq!(openai_json["initial_turn_state"], "ts-1");
+        assert!(openai_json.get("claude_executable").is_none());
+
+        let claude_cfg = StageConfig {
+            auth: ResolvedAuth::Claude {
+                claude_executable: PathBuf::from("/usr/local/bin/claude"),
+                api_key: None,
+                auth_token: None,
+                base_url: Some("https://anthropic.example.com".to_string()),
+                provider_env: BTreeMap::new(),
+                auth_source: "claude_oauth".to_string(),
+            },
+            model: "opus".to_string(),
+            service_tier: ServiceTier::Fast,
+            thinking_effort: "high".to_string(),
+            max_steps: 12,
+            timeout_ms: 60_000,
+            initial_turn_state: Some("should-not-forward".to_string()),
+        };
+        let claude_json = serde_json::to_value(build_runtime_provider_config(&claude_cfg)).unwrap();
+        assert_eq!(claude_json["backend"], "claude");
+        assert_eq!(claude_json["claude_executable"], "/usr/local/bin/claude");
+        assert_eq!(claude_json["service_tier"], "fast");
+        assert_eq!(claude_json["base_url"], "https://anthropic.example.com");
+        assert!(claude_json.get("api_key").is_none());
+        assert!(claude_json.get("initial_turn_state").is_none());
+    }
 }

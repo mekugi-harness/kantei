@@ -18,11 +18,18 @@ kantei run [options]
 - `--format <json|markdown>`: Output format (default: `json`).
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
-- `--model <model>`: Reviewer model for Critic and default for other stages (default: `gpt-6.1-terra`).
-- `--falsifier-model <model>`: Optional override model for the Falsifier stage.
-- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage.
-- `--thinking-effort <effort>`: Reasoning effort level (default: `xhigh`).
-- `--service-tier <fast|default|flex>`: Provider service tier (default: `fast`, mapped to `priority` on the OpenAI Responses API).
+- `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
+- `--model <model>`: Reviewer model for Critic and default for other stages (default: `gpt-6.1-terra` on `openai`, `opus` on `claude`).
+- `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to `--model`).
+- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to `--model`).
+- `--thinking-effort <effort>`: Reasoning effort level, validated per backend.
+  - On `openai`: defaults to `xhigh` on Terra / `gpt-5.2+` / `gpt-6*` (`medium` otherwise); allowed: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+  - On `claude`: defaults to `high`; allowed: `low`, `medium`, `high`, `xhigh`, `max`.
+- `--service-tier <fast|default|flex>`: Provider service tier.
+  - On `openai`: defaults to `fast` (mapped to OpenAI `priority`), supports `fast`, `default`, and `flex`.
+  - On `claude`: defaults to `default`; explicit `fast` enables SDK `fastMode`; `flex` fails fast with exit code `2`.
+- `--base-url <url>`: Override the LLM API base URL (OpenAI/Codex base URL on `openai`, or `ANTHROPIC_BASE_URL` on `claude`).
+- `--claude-bin <path>`: Explicit path to the `claude` CLI executable when running on `--backend claude` (overrides `CLAUDE_CODE_EXECUTABLE` and `PATH`).
 - `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
 
 ### Side-Effect Guarantees
@@ -39,11 +46,11 @@ kantei run [options]
 | `2` | Usage, configuration, or invalid git ref error. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
-## 3. JSON Output Schema (`v0.8`)
+## 3. JSON Output Schema (`v0.9`)
 
 ```json
 {
-  "schema_version": "0.8",
+  "schema_version": "0.9",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -52,6 +59,7 @@ kantei run [options]
     "head_sha": "..."
   },
   "routing": {
+    "backend": "openai",
     "critic_model": "gpt-6.1-terra",
     "critic_effort": "xhigh",
     "falsifier_model": "gpt-6.1-terra",

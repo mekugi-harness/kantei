@@ -1,15 +1,15 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 check:
-    npm run check
-    npm test
+    bun run check
+    bun test
     cargo clippy --all-targets -- -D warnings
     cargo test
 
 build:
-    npm run build
+    bun run build
     cargo build --release
 
 install:
-    npm run build
+    bun run build
     cargo install --path .

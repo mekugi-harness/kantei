@@ -1,8 +1,18 @@
 # kantei
 
-> **Status:** v0.1 implemented (Rust core + embedded QuickJS/OpenAI-Agents-SDK Code Mode runtime).
+> **Status:** Implemented (Rust core + embedded Bun/QuickJS Code Mode runtime supporting `--backend openai|claude`, report schema `v0.9`).
 
 A standalone, read-only-by-default code review harness for git diffs and pull requests designed to catch real defects **without** inducing defensive code bloat.
+
+## Quick Start
+
+Requires `git`, `bun` (>= 1.2.0), and credentials for either OpenAI (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
+
+```bash
+kantei doctor
+kantei run --format markdown                     # default: --backend openai (gpt-6.1-terra, xhigh, fast)
+kantei run --backend claude --format markdown    # Claude Agent SDK (opus, high, default)
+```
 
 ## Why This Exists
 

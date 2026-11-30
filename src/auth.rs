@@ -1,29 +1,24 @@
+use crate::backend::Backend;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
-pub const DEFAULT_THINKING_EFFORT: &str = "xhigh";
-pub const FALLBACK_THINKING_EFFORT: &str = "medium";
 
-/// Returns the default reasoning effort for a model when --thinking-effort is omitted.
-/// Terra and newer GPT-5.2+/GPT-6 models support xhigh; older models like gpt-5 default to medium.
-pub fn default_effort_for_model(model: &str) -> &'static str {
-    let m = model.trim().to_ascii_lowercase();
-    if m == DEFAULT_MODEL
-        || m.contains("terra")
-        || m.starts_with("gpt-6")
-        || m.starts_with("gpt-5.2")
-        || m.starts_with("gpt-5.3")
-        || m.starts_with("gpt-5.4")
-    {
-        DEFAULT_THINKING_EFFORT
-    } else {
-        FALLBACK_THINKING_EFFORT
-    }
-}
+const CLAUDE_SETTINGS_EXTRA_ENV_ALLOWLIST: &[&str] = &[
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "API_TIMEOUT_MS",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceTier {
@@ -52,10 +47,29 @@ impl ServiceTier {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedAuth {
-    pub api_key: String,
-    pub auth_account_id: String,
-    pub base_url: String,
+pub enum ResolvedAuth {
+    Openai {
+        api_key: String,
+        auth_account_id: String,
+        base_url: String,
+    },
+    Claude {
+        claude_executable: PathBuf,
+        api_key: Option<String>,
+        auth_token: Option<String>,
+        base_url: Option<String>,
+        provider_env: BTreeMap<String, String>,
+        auth_source: String,
+    },
+}
+
+impl ResolvedAuth {
+    pub fn backend(&self) -> Backend {
+        match self {
+            ResolvedAuth::Openai { .. } => Backend::Openai,
+            ResolvedAuth::Claude { .. } => Backend::Claude,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +85,24 @@ struct CodexTokens {
     account_id: Option<String>,
 }
 
-pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeUserSettings {
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+pub fn resolve_auth(
+    backend: Backend,
+    base_url_override: Option<&str>,
+    claude_bin_override: Option<&str>,
+) -> Result<ResolvedAuth> {
+    match backend {
+        Backend::Openai => resolve_openai_auth(base_url_override),
+        Backend::Claude => resolve_claude_auth(base_url_override, claude_bin_override),
+    }
+}
+
+pub fn resolve_openai_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
     let custom_non_codex = base_url_override
         .is_some_and(|u| !u.starts_with("https://chatgpt.com"));
 
@@ -86,7 +117,7 @@ pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
             && let Some(tokens) = parsed.tokens
             && let Some(access_token) = tokens.access_token.filter(|s| !s.trim().is_empty())
         {
-            return Ok(ResolvedAuth {
+            return Ok(ResolvedAuth::Openai {
                 api_key: access_token,
                 auth_account_id: tokens.account_id.unwrap_or_default(),
                 base_url: base_url_override
@@ -95,7 +126,7 @@ pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
             });
         }
         if let Some(key) = parsed.openai_api_key.filter(|s| !s.trim().is_empty()) {
-            return Ok(ResolvedAuth {
+            return Ok(ResolvedAuth::Openai {
                 api_key: key,
                 auth_account_id: String::new(),
                 base_url: base_url_override
@@ -108,8 +139,10 @@ pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
     if let Ok(key) = std::env::var("OPENAI_API_KEY")
         && !key.trim().is_empty()
     {
-        let env_base = std::env::var("OPENAI_BASE_URL").ok().filter(|s| !s.trim().is_empty());
-        return Ok(ResolvedAuth {
+        let env_base = std::env::var("OPENAI_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        return Ok(ResolvedAuth::Openai {
             api_key: key,
             auth_account_id: String::new(),
             base_url: base_url_override
@@ -122,6 +155,279 @@ pub fn resolve_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
     bail!("missing ~/.codex/auth.json tokens and OPENAI_API_KEY")
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn resolve_claude_executable(claude_bin_override: Option<&str>) -> Result<PathBuf> {
+    if let Some(explicit) = claude_bin_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if is_executable_file(&p) {
+            return Ok(p);
+        }
+        bail!(
+            "--claude-bin path '{}' does not exist or is not executable",
+            p.display()
+        );
+    }
+
+    if let Ok(env_bin) = std::env::var("CLAUDE_CODE_EXECUTABLE")
+        && !env_bin.trim().is_empty()
+    {
+        let p = PathBuf::from(env_bin.trim());
+        if is_executable_file(&p) {
+            return Ok(p);
+        }
+        bail!(
+            "CLAUDE_CODE_EXECUTABLE path '{}' does not exist or is not executable",
+            p.display()
+        );
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let bin_name = if cfg!(windows) { "claude.exe" } else { "claude" };
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    bail!(
+        "claude CLI executable not found on PATH (pass --claude-bin, set CLAUDE_CODE_EXECUTABLE, or install Claude Code)"
+    )
+}
+
+pub fn resolve_claude_auth(
+    base_url_override: Option<&str>,
+    claude_bin_override: Option<&str>,
+) -> Result<ResolvedAuth> {
+    let claude_executable = resolve_claude_executable(claude_bin_override)?;
+    detect_claude_auth_for_executable(claude_executable, base_url_override)
+}
+
+fn read_claude_user_settings_env() -> BTreeMap<String, String> {
+    let Some(path) = claude_settings_path() else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<ClaudeUserSettings>(&raw)
+        .map(|s| s.env)
+        .unwrap_or_default()
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn detect_claude_auth_for_executable(
+    claude_executable: PathBuf,
+    base_url_override: Option<&str>,
+) -> Result<ResolvedAuth> {
+    let settings_env = read_claude_user_settings_env();
+
+    let mut provider_env = BTreeMap::new();
+    for key in CLAUDE_SETTINGS_EXTRA_ENV_ALLOWLIST {
+        if non_empty_env(key).is_none()
+            && let Some(val) = settings_env.get(*key).map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            provider_env.insert((*key).to_string(), val.to_string());
+        }
+    }
+
+    let base_url = base_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
+        .or_else(|| {
+            settings_env
+                .get("ANTHROPIC_BASE_URL")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(key) = non_empty_env("ANTHROPIC_API_KEY") {
+        return Ok(ResolvedAuth::Claude {
+            claude_executable,
+            api_key: Some(key),
+            auth_token: None,
+            base_url,
+            provider_env,
+            auth_source: "ANTHROPIC_API_KEY".to_string(),
+        });
+    }
+
+    if let Some(token) = non_empty_env("ANTHROPIC_AUTH_TOKEN") {
+        return Ok(ResolvedAuth::Claude {
+            claude_executable,
+            api_key: None,
+            auth_token: Some(token),
+            base_url,
+            provider_env,
+            auth_source: "ANTHROPIC_AUTH_TOKEN".to_string(),
+        });
+    }
+
+    let cloud_provider = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
+        .iter()
+        .any(|var| {
+            std::env::var(var).ok().as_deref() == Some("1")
+                || provider_env.get(*var).map(String::as_str) == Some("1")
+        });
+    if cloud_provider {
+        return Ok(ResolvedAuth::Claude {
+            claude_executable,
+            api_key: None,
+            auth_token: None,
+            base_url,
+            provider_env,
+            auth_source: "cloud_provider".to_string(),
+        });
+    }
+
+    if let Some(key) = settings_env
+        .get("ANTHROPIC_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(ResolvedAuth::Claude {
+            claude_executable,
+            api_key: Some(key),
+            auth_token: None,
+            base_url,
+            provider_env,
+            auth_source: "claude_settings".to_string(),
+        });
+    }
+
+    if let Some(token) = settings_env
+        .get("ANTHROPIC_AUTH_TOKEN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(ResolvedAuth::Claude {
+            claude_executable,
+            api_key: None,
+            auth_token: Some(token),
+            base_url,
+            provider_env,
+            auth_source: "claude_settings".to_string(),
+        });
+    }
+
+    check_claude_oauth_status(&claude_executable)?;
+    Ok(ResolvedAuth::Claude {
+        claude_executable,
+        api_key: None,
+        auth_token: None,
+        base_url,
+        provider_env,
+        auth_source: "claude_oauth".to_string(),
+    })
+}
+
+fn check_claude_oauth_status(claude_executable: &Path) -> Result<()> {
+    let mut child = Command::new(claude_executable)
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn {} auth status", claude_executable.display()))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(pipe, &mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(pipe, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    bail!(
+                        "timed out waiting for 'claude auth status'. Run 'claude auth login' or export ANTHROPIC_API_KEY"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(e).context("wait for claude auth status");
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    if !status.success() {
+        bail!(
+            "Claude CLI is not authenticated (claude auth status exited with {}: {}). Run 'claude auth login' or export ANTHROPIC_API_KEY",
+            status,
+            stderr.trim()
+        );
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout)
+        && parsed.get("loggedIn").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        bail!(
+            "Claude CLI is not logged in. Run 'claude auth login' or export ANTHROPIC_API_KEY"
+        );
+    }
+
+    Ok(())
+}
+
 fn codex_auth_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+}
+
+fn claude_settings_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("settings.json"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("settings.json"))
 }

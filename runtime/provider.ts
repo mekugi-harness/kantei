@@ -1,7 +1,13 @@
 import OpenAI from 'openai';
 import { Stream } from 'openai/core/streaming';
 
-export interface ProviderConfig {
+export interface ToolDef {
+  name: string;
+  description: string;
+}
+
+export interface OpenAIProviderConfig {
+  backend?: 'openai';
   api_key: string;
   auth_account_id: string;
   base_url: string;
@@ -11,6 +17,53 @@ export interface ProviderConfig {
   timeout_ms: number;
   max_steps: number;
   initial_turn_state?: string;
+}
+
+export interface ClaudeProviderConfig {
+  backend: 'claude';
+  claude_executable: string;
+  api_key?: string;
+  auth_token?: string;
+  base_url?: string;
+  provider_env?: Record<string, string>;
+  model: string;
+  service_tier: string;
+  thinking_effort: string;
+  timeout_ms: number;
+  max_steps: number;
+}
+
+export type ProviderConfig = OpenAIProviderConfig | ClaudeProviderConfig;
+
+export interface StartMessage {
+  config: ProviderConfig;
+  instructions: string;
+  user_input: string;
+  tools: ToolDef[];
+  allow_tool_calls?: boolean;
+  cache_key: string;
+  max_steps: number;
+  final_prompt: string;
+  text_format?: {
+    name: string;
+    schema: Record<string, unknown>;
+    strict: boolean;
+  };
+}
+
+export interface BackendContext {
+  emit: (value: unknown) => void;
+  rpc: (type: string, value?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+  sanitize: (value: unknown) => string;
+  signal: AbortSignal;
+}
+
+export interface BackendRunResult {
+  text: string;
+  tool_calls: number;
+  steps: number;
+  budget_exhausted: boolean;
+  turn_state?: string;
 }
 
 function normalizeUsage(response: { usage?: unknown }) {
@@ -26,7 +79,7 @@ function normalizeUsage(response: { usage?: unknown }) {
   }
 }
 
-export function createClient(config: ProviderConfig, cacheKey: string) {
+export function createClient(config: OpenAIProviderConfig, cacheKey: string) {
   const codex = Boolean(config.auth_account_id) && new URL(config.base_url).origin === 'https://chatgpt.com';
   let turnState = config.initial_turn_state ?? '';
   const client: OpenAI = new OpenAI({

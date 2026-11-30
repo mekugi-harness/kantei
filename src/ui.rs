@@ -330,18 +330,18 @@ fn write_temp_probe() -> Result<TempProbeFile> {
 
 fn invoke_ui_probe(payload: &serde_json::Value) -> Result<String> {
     let probe_file = write_temp_probe()?;
-    let mut child = Command::new("node")
+    let mut child = Command::new("bun")
         .arg(&probe_file.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("spawn node ui_probe")?;
+        .context("spawn bun ui_probe")?;
     if let Some(mut stdin) = child.stdin.take() {
         let body = serde_json::to_vec(payload)?;
         stdin.write_all(&body)?;
     }
-    let out = child.wait_with_output().context("wait node ui_probe")?;
+    let out = child.wait_with_output().context("wait bun ui_probe")?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if stdout.trim().is_empty() && !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -854,11 +854,11 @@ fn http_status_ok(url: &str) -> bool {
         let head = String::from_utf8_lossy(&buf[..n]);
         return head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200");
     }
-    Command::new("node")
+    Command::new("bun")
+        .env("KANTEI_READY_URL", url)
         .args([
             "-e",
-            "fetch(process.argv[1],{signal:AbortSignal.timeout(1500)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
-            url,
+            "fetch(process.env.KANTEI_READY_URL ?? '',{signal:AbortSignal.timeout(1500)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
