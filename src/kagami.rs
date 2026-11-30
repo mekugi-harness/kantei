@@ -2308,6 +2308,7 @@ impl KagamiIndex {
                     let retained_in_dead_changed_caller = scope
                         .all_changed_paths
                         .contains(&pred.file)
+                        && !pred.is_entrypoint
                         && head_dead_keys.contains(&pred_head_key)
                         && curr_head_key
                             .as_ref()
@@ -6119,6 +6120,52 @@ struct PreexistingDeadType {
         assert!(
             doc_files.contains(&"docs/setup.md"),
             "docs/setup.md must be flagged as orphaned after docs/index.md rename; got {doc_files:?}"
+        );
+
+        // 4. Removing an entrypoint attribute (no_mangle) cites the demoted entrypoint rather than dropping the orphan
+        let ep_repo = TempGitRepo::new("removed-entrypoint");
+        ep_repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        ep_repo.write("src/leaf.rs", "pub fn leaf_ep() -> i32 { 7 }\n");
+        ep_repo.write(
+            "src/lib.rs",
+            "mod leaf;\n#[unsafe(no_mangle)]\npub extern \"C\" fn exported_entry() -> i32 { leaf::leaf_ep() }\n",
+        );
+        let ep_base = ep_repo.commit_all("base export");
+        ep_repo.write(
+            "src/lib.rs",
+            "mod leaf;\npub fn exported_entry() -> i32 { leaf::leaf_ep() }\n",
+        );
+        let ep_head = ep_repo.commit_all("remove no_mangle export");
+        let ep_files = crate::git::changed_files(ep_repo.path(), &ep_base, &ep_head).unwrap();
+        let ep_diffs = crate::git::diff_by_file(ep_repo.path(), &ep_base, &ep_head).unwrap();
+        let ep_scope =
+            KagamiDiffScope::from_changed_files(&ep_files, &HashSet::new()).with_diffs(&ep_diffs);
+        let (_ep_idx, ep_preflight) = KagamiIndex::build(
+            ep_repo.path().to_path_buf(),
+            ep_head,
+            ep_base,
+            &ep_scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let ep_unchanged = ep_preflight
+            .unchanged_dead
+            .expect("demoted entrypoint must surface orphaned leaf_ep");
+        let ep_leaf = ep_unchanged["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["symbol"] == "leaf_ep")
+            .expect("leaf_ep present");
+        let ep_callers = ep_leaf["former_callers_in_diff"].as_array().unwrap();
+        assert!(
+            ep_callers
+                .iter()
+                .any(|c| c["file"] == "src/lib.rs" && c["symbol"] == "exported_entry"),
+            "must cite demoted entrypoint src/lib.rs::exported_entry; got {ep_callers:?}"
         );
     }
 }
