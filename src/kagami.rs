@@ -282,6 +282,7 @@ impl PinnedIgnoreRules {
             let Ok(text) = std::str::from_utf8(bytes) else {
                 continue;
             };
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
             let mut builder = GitignoreBuilder::new(Path::new(dir));
             for line in text.lines() {
@@ -1396,7 +1397,7 @@ mod tests {
     #[test]
     fn test_dot_ignore_read_from_pinned_ref_with_negation_and_subdir_scope() {
         let repo = TempGitRepo::new("pinned-dot-ignore");
-        repo.write(".ignore", "fixtures/*.ts\n!fixtures/kept.ts\n");
+        repo.write(".ignore", "\u{feff}fixtures/*.ts\n!fixtures/kept.ts\n");
         repo.write("sub/.ignore", "skip_local.ts\n");
         repo.write(
             "fixtures/ignored.ts",
@@ -1488,6 +1489,56 @@ mod tests {
         assert_eq!(bad_pf.diagnostic.status, "error");
         assert!(bad_pf.dead.is_none());
         assert!(bad_pf.similar.is_none());
+    }
+
+    #[test]
+    fn test_positive_timeout_kills_stalled_child_and_unblocks_read() {
+        let repo = TempGitRepo::new("stalled-child-timeout");
+        repo.write("src/main.rs", "fn main() {}\n");
+        let _head_sha = repo.commit_all("init");
+
+        let t0 = Instant::now();
+        let res: Result<(), KagamiOpError> =
+            run_with_cancel_timeout(Duration::from_millis(60), |cancel| {
+                let mut child = Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .args(["cat-file", "--batch"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("spawn stalled git cat-file --batch")?;
+                let _held_stdin = child.stdin.take();
+                let mut stdout = child.stdout.take().context("take stdout")?;
+                let child_arc = Arc::new(Mutex::new(child));
+                let active_guard = cancel.register_child(Arc::clone(&child_arc))?;
+
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+
+                drop(active_guard);
+                let _ = child_arc
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("child mutex poisoned"))?
+                    .wait();
+
+                if cancel.is_cancelled() {
+                    return Err(CancelledError.into());
+                }
+                Ok(())
+            });
+
+        assert!(
+            matches!(res, Err(KagamiOpError::TimedOut(_))),
+            "expected positive-deadline timeout to kill stalled git child"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "watchdog kill should unblock read promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
