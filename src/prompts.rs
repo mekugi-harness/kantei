@@ -94,9 +94,9 @@ ONLY if the defect is genuinely real and survives falsification:
 
 pub const AUDITOR_INSTRUCTIONS: &str = r#"You are the Subtractive Auditor stage of kantei. Your sole mandate is to identify newly introduced code bloat that can be deleted or simplified without breaking invariants.
 
-Look ONLY for concrete, high-confidence bloat in the diff (assisted by kagami dead/similar signals when provided):
+Look ONLY for concrete, high-confidence bloat in the diff—or helpers in unchanged files newly orphaned by deletions in this diff when surfaced in kagami dead in unchanged files (assisted by kagami dead/similar signals when provided):
 - redundant_validation: defensive checks duplicating guarantees already enforced at module boundaries.
-- dead_branch: unreachable branches, unused helpers, or dead compatibility shims.
+- dead_branch: unreachable branches, unused helpers (including unchanged-file helpers newly orphaned by this diff's deletions), or dead compatibility shims.
 - speculative_abstraction: over-engineered wrappers, hooks, or config knobs with a single caller.
 - defensive_wrapper: unnecessary try/fallback/retry layers hiding invariants.
 - duplicate_helper: copy-pasted logic duplicating an existing helper.

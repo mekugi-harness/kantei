@@ -347,6 +347,7 @@ fn build_auxiliary_prompt_plans(
     test_diff_preview: &str,
     auditor_diff_preview: &str,
     dead_json: &str,
+    unchanged_dead_json: Option<&str>,
     doc_diag_json: Option<&str>,
     sim_json: &str,
     advisory_schema_str: &str,
@@ -364,6 +365,12 @@ fn build_auxiliary_prompt_plans(
     let doc_section = match doc_diag_json.map(str::trim).filter(|s| !s.is_empty()) {
         Some(docs) => format!(
             "\n\nkagami doc health diagnostics (deterministic Markdown broken links, broken anchors, stale code refs, orphaned docs; surface valid issues in doc_and_wording_findings):\n{docs}"
+        ),
+        None => String::new(),
+    };
+    let unchanged_dead_section = match unchanged_dead_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(unchanged) => format!(
+            "\n\nkagami dead in unchanged files (helpers newly orphaned by deletions in this diff, with former_callers_in_diff pointing to the removed call sites; verify against the `-` diff hunk and skip if the diff refactored the call into dynamic dispatch, traits, macros, or reflection):\n{unchanged}"
         ),
         None => String::new(),
     };
@@ -403,7 +410,7 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: shared_key,
             user_input: format!(
-                "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}\n\nkagami similar (code-only, scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
                 prompts::AUDITOR_INSTRUCTIONS
             ),
             thinking_effort: auditor_effort.to_string(),
@@ -413,7 +420,7 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: format!("kantei-{head_sha}-auditor"),
             user_input: format!(
-                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}\n\nkagami similar (code-only, scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
                 prompts::AUDITOR_INSTRUCTIONS
             ),
             thinking_effort: auditor_effort.to_string(),
@@ -890,6 +897,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     stage_diagnostics.push(kagami_preflight.diagnostic);
     let kagami_dead = kagami_preflight.dead;
+    let kagami_unchanged_dead = kagami_preflight.unchanged_dead;
     let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics;
     let kagami_similar = kagami_preflight.similar;
     let kagami_boundaries = kagami_preflight.boundaries;
@@ -969,14 +977,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let dead_json = kagami_dead
         .as_ref()
-        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
         .unwrap_or_else(|| "null".to_string());
+    let unchanged_dead_json = kagami_unchanged_dead
+        .as_ref()
+        .map(|v| serde_json::to_string(v).unwrap_or_default());
     let doc_diag_json = kagami_doc_diagnostics
         .as_ref()
-        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default());
+        .map(|v| serde_json::to_string(v).unwrap_or_default());
     let sim_json = kagami_similar
         .as_ref()
-        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
         .unwrap_or_else(|| "null".to_string());
     let (advisory_plan, auditor_plan) = build_auxiliary_prompt_plans(
         &head_sha,
@@ -988,6 +999,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &test_diff_preview,
         &auditor_diff_preview,
         &dead_json,
+        unchanged_dead_json.as_deref(),
         doc_diag_json.as_deref(),
         &sim_json,
         &advisory_schema_str,
@@ -2552,6 +2564,7 @@ mod tests {
             test_diff,
             "COMBINED_AUDITOR_DIFF",
             "null",
+            None,
             Some(doc_diags),
             "null",
             "{}",
@@ -2596,6 +2609,7 @@ mod tests {
             "COMBINED_AUDITOR_DIFF",
             "null",
             None,
+            None,
             "null",
             "{}",
             "{}",
@@ -2631,6 +2645,7 @@ mod tests {
             "FULL_AUDITOR_PREVIEW",
             "null",
             None,
+            None,
             "null",
             "{}",
             "{}",
@@ -2658,6 +2673,7 @@ mod tests {
             "FULL_AUDITOR_PREVIEW",
             "null",
             None,
+            None,
             "null",
             "{}",
             "{}",
@@ -2672,6 +2688,35 @@ mod tests {
         assert_eq!(aud_trunc.thinking_effort, "xhigh");
         assert!(!aud_trunc.defer_after_stage1a);
         assert!(aud_trunc.user_input.contains("FULL_AUDITOR_PREVIEW"));
+    }
+
+    #[test]
+    fn test_auxiliary_prompt_plans_injects_unchanged_dead_only_into_auditor() {
+        let unchanged_json = r#"{"total_unchanged_dead":1,"unreferenced":1,"unreachable_clusters":0,"symbols":[{"symbol":"orphan_fn","file":"src/helper.rs","former_callers_in_diff":[{"file":"src/main.rs","symbol":"main","base_line":5}]}]}"#;
+        let (adv, aud) = build_auxiliary_prompt_plans(
+            "deadbeef",
+            "cafebabe",
+            &["shard0".to_string()],
+            false,
+            "- src/main.rs (M, +0 -2)",
+            "ADVISORY_DIFF",
+            "",
+            "AUDITOR_DIFF",
+            "{}",
+            Some(unchanged_json),
+            None,
+            "[]",
+            "{}",
+            "{}",
+            "gpt-6.1-terra",
+            "xhigh",
+            "gpt-6.1-terra",
+            "xhigh",
+        );
+        assert!(!adv.user_input.contains("kagami dead in unchanged files"));
+        assert!(aud.user_input.contains("kagami dead in unchanged files"));
+        assert!(aud.user_input.contains("dynamic dispatch, traits, macros, or reflection"));
+        assert!(aud.user_input.contains(unchanged_json));
     }
 
     #[test]
