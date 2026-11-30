@@ -1,3 +1,4 @@
+use crate::kagami::{KagamiIndex, TargetSymbolNewness};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +18,8 @@ pub fn resolve_effective_sandbox(mode: SandboxMode, is_ci: bool) -> SandboxMode 
 pub struct ReproProposal {
     pub finding_id: String,
     pub target_file: String,
+    pub target_lines: [usize; 2],
+    pub base_target_file: Option<String>,
     pub test_patch: String,
 }
 
@@ -43,7 +46,17 @@ impl Drop for ContainerGuard {
     }
 }
 
-pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &ReproProposal, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration) -> ReproOutcome {
+#[allow(clippy::too_many_arguments)]
+pub fn verify_repro(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    proposal: &ReproProposal,
+    sandbox: SandboxMode,
+    sandbox_image: &str,
+    timeout: Duration,
+    kagami: Option<&KagamiIndex>,
+) -> ReproOutcome {
     if proposal.test_patch.trim().is_empty() {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
     }
@@ -83,15 +96,20 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
     let base_status = if let Err(apply_err) = apply_patch(&base_guard.path, &proposal.test_patch) {
-        let existed_on_base = file_exists_at_ref(repo, base_sha, &proposal.target_file);
-        if !existed_on_base {
-            "inapplicable_new_code (target file absent on base)".to_string()
+        if let Some(status) = classify_base_inapplicability(
+            repo,
+            base_sha,
+            proposal,
+            kagami,
+            "repro patch does not apply on base",
+        ) {
+            status
         } else {
             return ReproOutcome {
                 verified: false,
                 infra_error: false,
                 evidence: head_res.excerpt,
-                failure_reason: Some(format!("repro patch did not apply on base where target file exists: {apply_err}")),
+                failure_reason: Some(format!("repro patch did not apply on base where target symbol exists: {apply_err}")),
             };
         }
     } else {
@@ -99,8 +117,23 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
         let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &base_container);
         if base_res.exit_code == 0 {
             "passed on base".to_string()
-        } else if base_res.infra_or_compile_error && !base_res.infra_error && !file_exists_at_ref(repo, base_sha, &proposal.target_file) {
-            "inapplicable_new_code (target file absent on base; standalone repro references new code)".to_string()
+        } else if base_res.infra_or_compile_error && !base_res.infra_error {
+            if let Some(status) = classify_base_inapplicability(
+                repo,
+                base_sha,
+                proposal,
+                kagami,
+                "standalone repro failed to compile on base",
+            ) {
+                status
+            } else {
+                return ReproOutcome {
+                    verified: false,
+                    infra_error: base_res.infra_error,
+                    evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
+                    failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
+                };
+            }
         } else {
             return ReproOutcome {
                 verified: false,
@@ -115,6 +148,36 @@ pub fn verify_repro(repo: &Path, base_sha: &str, head_sha: &str, proposal: &Repr
         infra_error: false,
         evidence: format!("cmd: {cmd_str}\nhead: FAILED (exit {})\nbase: {base_status}\nexcerpt:\n{}", head_res.exit_code, head_res.excerpt),
         failure_reason: None,
+    }
+}
+
+pub(crate) fn classify_base_inapplicability(
+    repo: &Path,
+    base_sha: &str,
+    proposal: &ReproProposal,
+    kagami: Option<&KagamiIndex>,
+    context_label: &str,
+) -> Option<String> {
+    let base_check_file = proposal
+        .base_target_file
+        .as_deref()
+        .unwrap_or(&proposal.target_file);
+    if !file_exists_at_ref(repo, base_sha, base_check_file) {
+        return Some(format!(
+            "inapplicable_new_code (target file absent on base; {context_label})"
+        ));
+    }
+    let kagami = kagami?;
+    match kagami.classify_target_symbol_newness(
+        &proposal.target_file,
+        proposal.target_lines,
+        proposal.base_target_file.as_deref(),
+    ) {
+        TargetSymbolNewness::NewInHead { symbols } => Some(format!(
+            "inapplicable_new_code (target symbol(s) {} absent on base; {context_label})",
+            symbols.join(", ")
+        )),
+        TargetSymbolNewness::ExistedOnBase { .. } | TargetSymbolNewness::Unknown => None,
     }
 }
 
@@ -228,7 +291,12 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let lower = combined.to_ascii_lowercase();
             let infra_error = oom_killed || code == 124 || code == 126 || code == 127 || code == 137 || lower.contains("command not found") || lower.contains("no such file or directory");
-            let compile_error = lower.contains("could not compile") || lower.contains("build failed") || lower.contains("syntaxerror:") || lower.contains("cannot find module");
+            let compile_error = lower.contains("could not compile")
+                || lower.contains("build failed")
+                || lower.contains("syntaxerror:")
+                || lower.contains("cannot find module")
+                || lower.contains("importerror:")
+                || lower.contains("modulenotfounderror:");
             CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error }
         }
         Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true },
@@ -249,5 +317,147 @@ mod tests {
         assert_eq!(c, "kantei-1700000000-F_001-base");
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_verify_repro_inapplicable_new_code_for_new_symbol_in_existing_file() {
+        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static REPRO_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = REPRO_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-new-sym-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create temp repo");
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Kantei Test"]);
+        git(&["config", "user.email", "test@kantei.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"repro-demo","type":"module"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/math.js"),
+            "export function existingAdd(a, b) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // Add a brand-new buggy symbol inside the SAME existing file src/math.js
+        std::fs::write(
+            dir.join("src/math.js"),
+            "export function existingAdd(a, b) {\n  return a + b;\n}\n\nexport function newSub(a, b) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let scope = KagamiDiffScope::from_paths(&["src/math.js".to_string()]);
+        let (kagami, _pf) = KagamiIndex::build(
+            dir.clone(),
+            head_sha.clone(),
+            base_sha.clone(),
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+
+        // Standalone repro test imports newSub: fails assertion on head, fails import/compile on base
+        let patch = r#"diff --git a/src/repro_new_sub.test.js b/src/repro_new_sub.test.js
+new file mode 100644
+--- /dev/null
++++ b/src/repro_new_sub.test.js
+@@ -0,0 +1,6 @@
++import { test, expect } from "bun:test";
++import { newSub } from "./math.js";
++
++test("newSub subtracts", () => {
++  expect(newSub(5, 2)).toBe(3);
++});
+"#;
+
+        let new_sym_proposal = ReproProposal {
+            finding_id: "C-001".to_string(),
+            target_file: "src/math.js".to_string(),
+            target_lines: [5, 7],
+            base_target_file: Some("src/math.js".to_string()),
+            test_patch: patch.to_string(),
+        };
+        let outcome = verify_repro(
+            &dir,
+            &base_sha,
+            &head_sha,
+            &new_sym_proposal,
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(30),
+            Some(&kagami),
+        );
+        assert!(
+            outcome.verified,
+            "new symbol in existing file should qualify as inapplicable_new_code: {:?}",
+            outcome
+        );
+        assert!(
+            outcome.evidence.contains("inapplicable_new_code")
+                && outcome.evidence.contains("newSub"),
+            "evidence={}",
+            outcome.evidence
+        );
+
+        // Contrast: targeting an EXISTING symbol (lines 1-3: existingAdd) must NOT bypass base check
+        let existing_sym_proposal = ReproProposal {
+            finding_id: "C-002".to_string(),
+            target_file: "src/math.js".to_string(),
+            target_lines: [1, 3],
+            base_target_file: Some("src/math.js".to_string()),
+            test_patch: patch.to_string(),
+        };
+        let existing_outcome = verify_repro(
+            &dir,
+            &base_sha,
+            &head_sha,
+            &existing_sym_proposal,
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(30),
+            Some(&kagami),
+        );
+        assert!(
+            !existing_outcome.verified,
+            "existing symbol must NOT qualify as inapplicable_new_code: {:?}",
+            existing_outcome
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

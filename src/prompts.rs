@@ -46,7 +46,7 @@ Your sole mandate is to hunt for real P0/P1 defects that span subsystem, crate, 
 2. concurrency_lifecycle: cross-component lifecycle races, shutdown/cleanup ordering bugs, reconnect/reload state desyncs, shared resource/container/worktree naming collisions.
 3. security / ci_build_or_config: cross-subsystem auth/sandbox boundary regressions, broken build/release/workflow wiring across packages.
 
-Inspect the full changed-file manifest (including [generated] entries, which have 0 diff bytes so you can spot asymmetric updates) and verify concrete cross-boundary mismatches via Code Mode before reporting.
+Inspect the full changed-file manifest (including [generated] entries, which have 0 diff bytes so you can spot asymmetric updates) and any precomputed cross-boundary symbol/bridge summary provided in your prompt, then verify concrete cross-boundary mismatches via Code Mode before reporting.
 
 HARD PROHIBITIONS (never report in candidates):
 - Speculative defensive checks, style/doc nits, or pure single-file local nits already owned by shard critics.

@@ -1,6 +1,7 @@
 use crate::approach_gate::{FileGateSummary, GateEvaluation};
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
+use crate::kagami::ChangedBoundarySummary;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
     ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
@@ -41,10 +42,220 @@ pub struct RepoPrimitives {
     pub manifests: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeadScaffoldingItem {
+    pub file: String,
+    pub symbol: String,
+    pub kind: String,
+    pub reason: String,
+    pub lines: [usize; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeadScaffoldingSummary {
+    pub total_dead: usize,
+    pub unreferenced: usize,
+    pub unreachable_clusters: usize,
+    pub items: Vec<DeadScaffoldingItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl DeadScaffoldingSummary {
+    pub fn from_kagami_value(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let raw_syms = obj.get("symbols").and_then(Value::as_array);
+        let mut items = Vec::new();
+        if let Some(arr) = raw_syms {
+            for entry in arr {
+                let Some(e) = entry.as_object() else {
+                    continue;
+                };
+                let file = e.get("file").and_then(Value::as_str).unwrap_or("").to_string();
+                let symbol = e
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if file.is_empty() && symbol.is_empty() {
+                    continue;
+                }
+                let kind = e
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let reason = e
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unreferenced")
+                    .to_string();
+                let start = e
+                    .get("span")
+                    .and_then(|sp| sp.get("start_line"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let end = e
+                    .get("span")
+                    .and_then(|sp| sp.get("end_line"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(start as u64) as usize;
+                let confidence = e
+                    .get("confidence")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                items.push(DeadScaffoldingItem {
+                    file,
+                    symbol,
+                    kind,
+                    reason,
+                    lines: [start, end],
+                    confidence,
+                });
+            }
+        }
+        let total_dead = obj
+            .get("total_dead")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(items.len());
+        let unreferenced = obj
+            .get("unreferenced")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        let unreachable_clusters = obj
+            .get("unreachable_clusters")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        if total_dead == 0 && items.is_empty() {
+            return None;
+        }
+        let truncated = items.len() > 15;
+        items.truncate(15);
+        Some(Self {
+            total_dead,
+            unreferenced,
+            unreachable_clusters,
+            items,
+            truncated,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimilarImplementationItem {
+    pub file_a: String,
+    pub symbol_a: String,
+    pub lines_a: [usize; 2],
+    pub file_b: String,
+    pub symbol_b: String,
+    pub lines_b: [usize; 2],
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SimilarImplementationsSummary {
+    pub total_pairs: usize,
+    pub items: Vec<SimilarImplementationItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl SimilarImplementationsSummary {
+    pub fn from_kagami_value(val: &Value) -> Option<Self> {
+        let arr = val.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        let mut items = Vec::new();
+        for entry in arr {
+            let Some(e) = entry.as_object() else {
+                continue;
+            };
+            let file_a = e
+                .get("file_a")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let symbol_a = e
+                .get("symbol_a")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let file_b = e
+                .get("file_b")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let symbol_b = e
+                .get("symbol_b")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if file_a.is_empty() && file_b.is_empty() {
+                continue;
+            }
+            let a_start = e
+                .get("span_a")
+                .and_then(|sp| sp.get("start_line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let a_end = e
+                .get("span_a")
+                .and_then(|sp| sp.get("end_line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(a_start as u64) as usize;
+            let b_start = e
+                .get("span_b")
+                .and_then(|sp| sp.get("start_line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let b_end = e
+                .get("span_b")
+                .and_then(|sp| sp.get("end_line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(b_start as u64) as usize;
+            let score = e.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+            items.push(SimilarImplementationItem {
+                file_a,
+                symbol_a,
+                lines_a: [a_start, a_end],
+                file_b,
+                symbol_b,
+                lines_b: [b_start, b_end],
+                score: (score * 1000.0).round() / 1000.0,
+            });
+        }
+        let total_pairs = items.len();
+        if total_pairs == 0 {
+            return None;
+        }
+        let truncated = items.len() > 10;
+        items.truncate(10);
+        Some(Self {
+            total_pairs,
+            items,
+            truncated,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct KagamiBoundaryMap {
-    pub dead_scaffolding: Value,
-    pub similar_implementations: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_symbol_boundaries: Option<ChangedBoundarySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_scaffolding: Option<DeadScaffoldingSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similar_implementations: Option<SimilarImplementationsSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,12 +463,14 @@ fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
     RepoPrimitives { manifests }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_context_packet(
     repo: &Path,
     base_sha: &str,
     head_sha: &str,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
+    kagami_boundaries: Option<&ChangedBoundarySummary>,
     kagami_dead: Option<&Value>,
     kagami_similar: Option<&Value>,
 ) -> ApproachContextPacket {
@@ -266,9 +479,18 @@ pub fn build_context_packet(
         commit_subjects: git::commit_subjects(repo, base_sha, head_sha, 30),
     };
     let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();
+    let changed_symbol_boundaries = kagami_boundaries.cloned().map(|mut b| {
+        if b.symbols.len() > 20 {
+            b.symbols.truncate(20);
+            b.truncated = true;
+        }
+        b
+    });
     let kagami_boundary_map = KagamiBoundaryMap {
-        dead_scaffolding: kagami_dead.cloned().unwrap_or(Value::Null),
-        similar_implementations: kagami_similar.cloned().unwrap_or(Value::Null),
+        changed_symbol_boundaries,
+        dead_scaffolding: kagami_dead.and_then(DeadScaffoldingSummary::from_kagami_value),
+        similar_implementations: kagami_similar
+            .and_then(SimilarImplementationsSummary::from_kagami_value),
     };
     let new_surface_inventory = build_new_surface_inventory(&gate_eval.added_lines_by_file);
     let repo_primitives = collect_repo_primitives(repo, head_sha);
@@ -282,7 +504,50 @@ pub fn build_context_packet(
     }
 }
 
-/// Serializes ApproachContextPacket strictly within max_bytes (18 KB) without raw diffs.
+fn trim_kagami_boundary_map(
+    map: &mut KagamiBoundaryMap,
+    max_boundary_syms: usize,
+    max_ext_files: usize,
+    max_bridges: usize,
+    max_dead_items: usize,
+    max_similar_items: usize,
+) {
+    if let Some(ref mut b) = map.changed_symbol_boundaries {
+        if b.symbols.len() > max_boundary_syms {
+            b.symbols.truncate(max_boundary_syms);
+            b.truncated = true;
+        }
+        for sym in &mut b.symbols {
+            if sym.external_caller_files.len() > max_ext_files {
+                sym.external_caller_files.truncate(max_ext_files);
+                b.truncated = true;
+            }
+            if sym.external_callee_files.len() > max_ext_files {
+                sym.external_callee_files.truncate(max_ext_files);
+                b.truncated = true;
+            }
+            if sym.bridges.len() > max_bridges {
+                sym.bridges.truncate(max_bridges);
+                b.truncated = true;
+            }
+        }
+    }
+    if let Some(ref mut d) = map.dead_scaffolding
+        && d.items.len() > max_dead_items
+    {
+        d.items.truncate(max_dead_items);
+        d.truncated = true;
+    }
+    if let Some(ref mut s) = map.similar_implementations
+        && s.items.len() > max_similar_items
+    {
+        s.items.truncate(max_similar_items);
+        s.truncated = true;
+    }
+}
+
+/// Serializes ApproachContextPacket strictly within max_bytes (18 KB) without raw diffs,
+/// trimming sections proportionally so high-signal Kagami summaries survive tight budgets.
 pub fn serialize_bounded_packet(
     packet: &mut ApproachContextPacket,
     max_bytes: usize,
@@ -291,64 +556,145 @@ pub fn serialize_bounded_packet(
     if encoded.len() <= max_bytes {
         return Ok(encoded);
     }
-    packet.kagami_boundary_map.similar_implementations = Value::Null;
-    encoded = serde_json::to_string(packet)?;
-    if encoded.len() <= max_bytes {
-        return Ok(encoded);
-    }
-    packet.kagami_boundary_map.dead_scaffolding = Value::Null;
-    encoded = serde_json::to_string(packet)?;
-    if encoded.len() <= max_bytes {
-        return Ok(encoded);
-    }
+
+    // Pass 1: Gentle proportional trim across bulky non-Kagami and Kagami sections
     for m in &mut packet.repo_primitives.manifests {
-        *m = truncate_utf8(m, 600);
+        *m = truncate_utf8(m, 800);
     }
+    packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 2500);
+    packet.new_surface_inventory.public_types.truncate(25);
+    packet.new_surface_inventory.unsafe_and_syscalls.truncate(20);
+    packet.new_surface_inventory.routes.truncate(15);
+    packet.new_surface_inventory.manifest_deltas.truncate(15);
+    trim_kagami_boundary_map(&mut packet.kagami_boundary_map, 12, 5, 5, 10, 6);
     encoded = serde_json::to_string(packet)?;
     if encoded.len() <= max_bytes {
         return Ok(encoded);
     }
-    packet.new_surface_inventory.public_types.truncate(15);
-    packet.new_surface_inventory.unsafe_and_syscalls.truncate(15);
-    packet.new_surface_inventory.routes.truncate(10);
-    packet.new_surface_inventory.manifest_deltas.truncate(10);
+
+    // Pass 2: Medium proportional trim preserving top entries in every Kagami section
+    for m in &mut packet.repo_primitives.manifests {
+        *m = truncate_utf8(m, 400);
+    }
     packet.repo_primitives.manifests.truncate(2);
+    packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 1500);
+    packet.pr_intent.commit_subjects.truncate(15);
+    packet.file_concentration.truncate(15);
+    packet.new_surface_inventory.public_types.truncate(12);
+    packet.new_surface_inventory.unsafe_and_syscalls.truncate(12);
+    packet.new_surface_inventory.routes.truncate(8);
+    packet.new_surface_inventory.manifest_deltas.truncate(8);
+    trim_kagami_boundary_map(&mut packet.kagami_boundary_map, 6, 3, 3, 5, 3);
     encoded = serde_json::to_string(packet)?;
     if encoded.len() <= max_bytes {
         return Ok(encoded);
     }
-    packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 1500);
-    packet.file_concentration.truncate(15);
-    encoded = serde_json::to_string(packet)?;
-    if encoded.len() > max_bytes {
-        packet.repo_primitives.manifests.clear();
-        packet.pr_intent.commit_subjects.truncate(10);
-        encoded = serde_json::to_string(packet)?;
+
+    // Pass 3: Tight proportional trim still keeping top Kagami items + total counts
+    for m in &mut packet.repo_primitives.manifests {
+        *m = truncate_utf8(m, 200);
     }
-    // Final deterministic pruning loop to guarantee <= max_bytes even on huge surface inventories
+    packet.repo_primitives.manifests.truncate(1);
+    packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 800);
+    packet.pr_intent.commit_subjects.truncate(8);
+    packet.file_concentration.truncate(10);
+    packet.new_surface_inventory.public_types.truncate(6);
+    packet.new_surface_inventory.unsafe_and_syscalls.truncate(6);
+    packet.new_surface_inventory.routes.truncate(4);
+    packet.new_surface_inventory.manifest_deltas.truncate(4);
+    trim_kagami_boundary_map(&mut packet.kagami_boundary_map, 3, 2, 2, 3, 2);
+    encoded = serde_json::to_string(packet)?;
+    if encoded.len() <= max_bytes {
+        return Ok(encoded);
+    }
+
+    // Pass 4: Deterministic round-robin pruning to guarantee <= max_bytes without prematurely
+    // nulling entire Kagami sections.
     while encoded.len() > max_bytes {
+        let mut shrunk = false;
+        if !packet.repo_primitives.manifests.is_empty() {
+            packet.repo_primitives.manifests.pop();
+            shrunk = true;
+        }
         if !packet.pr_intent.commit_subjects.is_empty() {
             packet.pr_intent.commit_subjects.pop();
-        } else if !packet.new_surface_inventory.manifest_deltas.is_empty() {
+            shrunk = true;
+        }
+        if !packet.new_surface_inventory.manifest_deltas.is_empty() {
             packet.new_surface_inventory.manifest_deltas.pop();
-        } else if !packet.new_surface_inventory.routes.is_empty() {
+            shrunk = true;
+        }
+        if !packet.new_surface_inventory.routes.is_empty() {
             packet.new_surface_inventory.routes.pop();
-        } else if !packet.new_surface_inventory.unsafe_and_syscalls.is_empty() {
+            shrunk = true;
+        }
+        if !packet.new_surface_inventory.unsafe_and_syscalls.is_empty() {
             packet.new_surface_inventory.unsafe_and_syscalls.pop();
-        } else if !packet.new_surface_inventory.public_types.is_empty() {
+            shrunk = true;
+        }
+        if !packet.new_surface_inventory.public_types.is_empty() {
             packet.new_surface_inventory.public_types.pop();
-        } else if packet.file_concentration.len() > 1 {
+            shrunk = true;
+        }
+        if packet.file_concentration.len() > 1 {
             packet.file_concentration.pop();
-        } else if !packet.pr_intent.pr_context.is_empty() {
-            packet.pr_intent.pr_context.clear();
-        } else if !packet.file_concentration.is_empty() {
-            packet.file_concentration.clear();
-        } else {
-            bail!(
-                "ApproachContextPacket still exceeds {} bytes ({} bytes) after pruning",
-                max_bytes,
-                encoded.len()
-            );
+            shrunk = true;
+        }
+        if let Some(ref mut s) = packet.kagami_boundary_map.similar_implementations
+            && s.items.len() > 1
+        {
+            s.items.pop();
+            s.truncated = true;
+            shrunk = true;
+        }
+        if let Some(ref mut d) = packet.kagami_boundary_map.dead_scaffolding
+            && d.items.len() > 1
+        {
+            d.items.pop();
+            d.truncated = true;
+            shrunk = true;
+        }
+        if let Some(ref mut b) = packet.kagami_boundary_map.changed_symbol_boundaries
+            && b.symbols.len() > 1
+        {
+            b.symbols.pop();
+            b.truncated = true;
+            shrunk = true;
+        }
+
+        if !shrunk {
+            if !packet.pr_intent.pr_context.is_empty() {
+                packet.pr_intent.pr_context.clear();
+            } else if let Some(ref mut s) = packet.kagami_boundary_map.similar_implementations
+                && !s.items.is_empty()
+            {
+                s.items.clear();
+                s.truncated = true;
+            } else if let Some(ref mut d) = packet.kagami_boundary_map.dead_scaffolding
+                && !d.items.is_empty()
+            {
+                d.items.clear();
+                d.truncated = true;
+            } else if let Some(ref mut b) = packet.kagami_boundary_map.changed_symbol_boundaries
+                && !b.symbols.is_empty()
+            {
+                b.symbols.clear();
+                b.truncated = true;
+            } else if !packet.file_concentration.is_empty() {
+                packet.file_concentration.clear();
+            } else if packet.kagami_boundary_map.similar_implementations.is_some() {
+                packet.kagami_boundary_map.similar_implementations = None;
+            } else if packet.kagami_boundary_map.dead_scaffolding.is_some() {
+                packet.kagami_boundary_map.dead_scaffolding = None;
+            } else if packet.kagami_boundary_map.changed_symbol_boundaries.is_some() {
+                packet.kagami_boundary_map.changed_symbol_boundaries = None;
+            } else {
+                bail!(
+                    "ApproachContextPacket still exceeds {} bytes ({} bytes) after pruning",
+                    max_bytes,
+                    encoded.len()
+                );
+            }
         }
         encoded = serde_json::to_string(packet)?;
     }
@@ -507,6 +853,7 @@ pub async fn run_approach_pipeline(
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
+    kagami_boundaries: Option<&ChangedBoundarySummary>,
     kagami_dead: Option<&Value>,
     kagami_similar: Option<&Value>,
     round_number: usize,
@@ -526,6 +873,7 @@ pub async fn run_approach_pipeline(
         read_ctx,
         pr_context_text,
         gate_eval,
+        kagami_boundaries,
         kagami_dead,
         kagami_similar,
         round_number,
@@ -588,6 +936,7 @@ async fn run_approach_inner(
     read_ctx: Arc<RepoReadContext>,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
+    kagami_boundaries: Option<&ChangedBoundarySummary>,
     kagami_dead: Option<&Value>,
     kagami_similar: Option<&Value>,
     round_number: usize,
@@ -602,6 +951,7 @@ async fn run_approach_inner(
         &read_ctx.head_sha,
         pr_context_text,
         gate_eval,
+        kagami_boundaries,
         kagami_dead,
         kagami_similar,
     );
@@ -880,6 +1230,54 @@ mod tests {
 
     #[test]
     fn test_packet_respects_18kb_cap() {
+        use crate::kagami::{ChangedSymbolBoundary, CrossBoundaryEdge};
+
+        let boundary_syms: Vec<ChangedSymbolBoundary> = (0..25)
+            .map(|i| ChangedSymbolBoundary {
+                file: format!("src/module_{i}/handler.rs"),
+                symbol: format!("Handler::handle_{i}"),
+                kind: "method".to_string(),
+                lang: "rust".to_string(),
+                lines: [10 + i, 40 + i],
+                direct_callers: 5 + i,
+                direct_callees: 3,
+                external_caller_files: (0..6)
+                    .map(|j| format!("src/caller_{i}_{j}.rs"))
+                    .collect(),
+                external_callee_files: vec![format!("src/db_{i}.rs")],
+                bridges: vec![CrossBoundaryEdge {
+                    direction: "caller".to_string(),
+                    symbol: format!("fetchEndpoint{i}"),
+                    file: format!("web/src/client_{i}.ts"),
+                    lang: "ts".to_string(),
+                    edge_kind: "wire_rpc".to_string(),
+                    via_bridge: Some(format!("WireContract:/api/v1/item/{i}")),
+                    cross_lang: true,
+                }],
+            })
+            .collect();
+        let dead_items: Vec<DeadScaffoldingItem> = (0..20)
+            .map(|i| DeadScaffoldingItem {
+                file: format!("src/dead_{i}.rs"),
+                symbol: format!("unused_helper_{i}"),
+                kind: "function".to_string(),
+                reason: "unreferenced".to_string(),
+                lines: [1 + i, 12 + i],
+                confidence: Some("resolved".to_string()),
+            })
+            .collect();
+        let similar_items: Vec<SimilarImplementationItem> = (0..15)
+            .map(|i| SimilarImplementationItem {
+                file_a: format!("src/dup_a_{i}.rs"),
+                symbol_a: format!("compute_a_{i}"),
+                lines_a: [10, 40],
+                file_b: format!("src/dup_b_{i}.rs"),
+                symbol_b: format!("compute_b_{i}"),
+                lines_b: [20, 50],
+                score: 0.94,
+            })
+            .collect();
+
         let mut packet = ApproachContextPacket {
             pr_intent: ApproachPrIntent {
                 pr_context: "x".repeat(4000),
@@ -887,8 +1285,25 @@ mod tests {
             },
             file_concentration: Vec::new(),
             kagami_boundary_map: KagamiBoundaryMap {
-                dead_scaffolding: json!({ "blob": "d".repeat(12000) }),
-                similar_implementations: json!({ "blob": "s".repeat(12000) }),
+                changed_symbol_boundaries: Some(ChangedBoundarySummary {
+                    total_changed_symbols: 25,
+                    symbols_with_external_callers: 25,
+                    symbols_with_bridges: 25,
+                    symbols: boundary_syms,
+                    truncated: false,
+                }),
+                dead_scaffolding: Some(DeadScaffoldingSummary {
+                    total_dead: 20,
+                    unreferenced: 20,
+                    unreachable_clusters: 0,
+                    items: dead_items,
+                    truncated: false,
+                }),
+                similar_implementations: Some(SimilarImplementationsSummary {
+                    total_pairs: 15,
+                    items: similar_items,
+                    truncated: false,
+                }),
             },
             new_surface_inventory: NewSurfaceInventory {
                 public_types: vec!["a/very/long/path/to/some/module/file.rs: pub struct Foo".repeat(3); 40],
@@ -902,6 +1317,34 @@ mod tests {
         };
         let serialized = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES).unwrap();
         assert!(serialized.len() <= MAX_CONTEXT_PACKET_BYTES);
+
+        // Proportional trimming must preserve all three Kagami sections (not null them out prematurely)
+        let b = packet
+            .kagami_boundary_map
+            .changed_symbol_boundaries
+            .as_ref()
+            .expect("changed_symbol_boundaries must survive proportional trimming");
+        assert!(!b.symbols.is_empty());
+        assert_eq!(b.total_changed_symbols, 25);
+        assert!(b.truncated);
+
+        let d = packet
+            .kagami_boundary_map
+            .dead_scaffolding
+            .as_ref()
+            .expect("dead_scaffolding must survive proportional trimming");
+        assert!(!d.items.is_empty());
+        assert_eq!(d.total_dead, 20);
+        assert!(d.truncated);
+
+        let s = packet
+            .kagami_boundary_map
+            .similar_implementations
+            .as_ref()
+            .expect("similar_implementations must survive proportional trimming");
+        assert!(!s.items.is_empty());
+        assert_eq!(s.total_pairs, 15);
+        assert!(s.truncated);
     }
 
     #[test]
@@ -918,5 +1361,52 @@ mod tests {
         assert_eq!(inv.routes.len(), 1);
         assert!(inv.routes[0].contains("#[get("));
         assert_eq!(inv.public_types.len(), 1);
+    }
+
+    #[test]
+    fn test_kagami_boundary_map_typed_parsing_from_raw_kagami_json() {
+        let dead_val = json!({
+            "total_dead": 2,
+            "unreferenced": 2,
+            "unreachable_clusters": 0,
+            "symbols": [
+                {
+                    "symbol": "stale_helper",
+                    "kind": "function",
+                    "lang": "rust",
+                    "file": "src/util.rs",
+                    "span": { "start_line": 12, "end_line": 20 },
+                    "reason": "unreferenced",
+                    "confidence": "resolved"
+                }
+            ]
+        });
+        let sim_val = json!([
+            {
+                "score": 0.91234,
+                "match_kind": "near",
+                "symbol_a": "parse_a",
+                "file_a": "src/a.rs",
+                "lang_a": "rust",
+                "span_a": { "start_line": 5, "end_line": 25 },
+                "symbol_b": "parse_b",
+                "file_b": "src/b.rs",
+                "lang_b": "rust",
+                "span_b": { "start_line": 10, "end_line": 30 },
+                "ir_nodes_a": 24,
+                "ir_nodes_b": 24,
+                "reason": "similar"
+            }
+        ]);
+        let dead = DeadScaffoldingSummary::from_kagami_value(&dead_val).expect("dead summary");
+        assert_eq!(dead.total_dead, 2);
+        assert_eq!(dead.items.len(), 1);
+        assert_eq!(dead.items[0].symbol, "stale_helper");
+        assert_eq!(dead.items[0].lines, [12, 20]);
+
+        let sim = SimilarImplementationsSummary::from_kagami_value(&sim_val).expect("sim summary");
+        assert_eq!(sim.total_pairs, 1);
+        assert_eq!(sim.items[0].symbol_a, "parse_a");
+        assert_eq!(sim.items[0].score, 0.912);
     }
 }
