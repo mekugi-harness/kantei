@@ -541,6 +541,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
 
         let run_git = |args: &[&str]| -> String {
             let out = StdCommand::new("git")
@@ -613,10 +614,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("README.md"),
-            "# Blast Demo\n\nSee [API](docs/api.md) and `target_fn` in `src/lib.rs`.\n",
+            "# Blast Demo\n\nSee [API](docs/api.md), [Tests](tests/integration.rs), and `target_fn` in `src/lib.rs`.\n",
         )
         .unwrap();
         std::fs::write(dir.join("docs/api.md"), "# API\n\nDetails.\n").unwrap();
+        std::fs::write(dir.join("tests/integration.rs"), "#[test]\nfn it_works() {}\n").unwrap();
         run_git(&["add", "-A"]);
         run_git(&["commit", "-q", "-m", "head"]);
         let head_sha = run_git(&["rev-parse", "HEAD"]);
@@ -637,16 +639,43 @@ mod tests {
             kagami,
         };
 
-        // 1. Optional symbol on .md defaults to <doc>
+        // 1. Optional symbol on .md defaults to <doc>, and no_tests filters unanchored test file links
         let md_br = dispatch_tool(
             &ctx,
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
-            &json!({ "file": "README.md" }),
+            &json!({ "file": "README.md", "direction": "callees" }),
         )
         .expect("omitting symbol on .md should default to <doc>");
         assert_eq!(md_br["target"]["name"], "<doc>");
         assert_eq!(md_br["target"]["file"], "README.md");
+        assert!(
+            md_br["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["file"].as_str() == Some("tests/integration.rs"))
+        );
+        let md_br_no_tests = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "README.md", "direction": "callees", "no_tests": true }),
+        )
+        .unwrap();
+        assert!(
+            md_br_no_tests["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["file"].as_str() != Some("tests/integration.rs")),
+            "no_tests=true must exclude unanchored Markdown links to test files; got {:?}",
+            md_br_no_tests["impacts"]
+        );
+        assert_eq!(
+            md_br_no_tests["total_impacted"].as_u64().unwrap() as usize,
+            md_br_no_tests["impacts"].as_array().unwrap().len()
+        );
 
         // 2. Omitting symbol on non-Markdown file still fails with missing symbol
         let err = dispatch_tool(

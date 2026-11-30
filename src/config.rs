@@ -195,13 +195,25 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
                 ),
                 None => DEFAULT_KAGAMI_MIN_SIMILARITY,
             };
+            let mut scip_files = Vec::new();
+            for raw in raw_kagami.scip_files {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let p = Path::new(trimmed);
+                if p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "[kagami].scip_files entries in .kantei.toml must be relative paths inside the repository (got '{trimmed}')"
+                    );
+                }
+                scip_files.push(trimmed.to_string());
+            }
             KagamiConfig {
-                scip_files: raw_kagami
-                    .scip_files
-                    .into_iter()
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect(),
+                scip_files,
                 min_confidence,
                 cross_lang_similar: raw_kagami.cross_lang_similar,
                 min_similarity,
@@ -314,6 +326,8 @@ min_similarity = 0.9
         assert!(parse_kantei_config("[kagami]\nmin_confidence = \"bogus\"\n").is_err());
         assert!(parse_kantei_config("[kagami]\nmin_similarity = -0.1\n").is_err());
         assert!(parse_kantei_config("[kagami]\nmin_similarity = 1.1\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nscip_files = [\"/etc/passwd\"]\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nscip_files = [\"../outside.scip\"]\n").is_err());
     }
 
     #[test]

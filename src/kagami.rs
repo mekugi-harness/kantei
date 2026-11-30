@@ -81,12 +81,18 @@ fn resolve_git_toplevel(repo: &Path) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipSource {
+    pub path: PathBuf,
+    pub repo_confined: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct KagamiAnalysisOptions {
     pub min_confidence: Confidence,
     pub cross_lang_similar: bool,
     pub min_similarity: f64,
-    pub scip_files: Vec<PathBuf>,
+    pub scip_files: Vec<ScipSource>,
 }
 
 impl Default for KagamiAnalysisOptions {
@@ -114,12 +120,18 @@ impl KagamiAnalysisOptions {
             let p = PathBuf::from(raw);
             let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
             if seen.insert(resolved.clone()) {
-                scip_files.push(resolved);
+                scip_files.push(ScipSource {
+                    path: resolved,
+                    repo_confined: true,
+                });
             }
         }
         for p in cli_scip_files {
             if seen.insert(p.clone()) {
-                scip_files.push(p.clone());
+                scip_files.push(ScipSource {
+                    path: p.clone(),
+                    repo_confined: false,
+                });
             }
         }
         Self {
@@ -785,7 +797,7 @@ fn build_indexed_ref(
     analysis_root: &Path,
     git_ref: &str,
     focus_paths: &HashSet<String>,
-    scip_files: &[PathBuf],
+    scip_files: &[ScipSource],
     timeout: Duration,
 ) -> Result<Arc<IndexedRef>, String> {
     let t0 = Instant::now();
@@ -935,18 +947,20 @@ fn build_indexed_ref(
         let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
         let mut scip_edges_applied = 0usize;
         let mut scip_errors = Vec::new();
-        for scip_path in scip_files {
+        for scip_source in scip_files {
             if cancel.is_cancelled() {
                 return Err(CancelledError.into());
             }
-            match load_scip_file(scip_path) {
+            match validate_scip_source(scip_source, analysis_root)
+                .and_then(|safe_path| load_scip_file(&safe_path))
+            {
                 Ok(scip_idx) => {
                     scip_edges_applied += apply_scip_overlay(&mut graph, &scip_idx, analysis_root);
                 }
                 Err(e) => {
                     scip_errors.push(format!(
                         "kagami scip failed for '{}': {e:#}",
-                        scip_path.display()
+                        scip_source.path.display()
                     ));
                 }
             }
@@ -964,8 +978,81 @@ fn build_indexed_ref(
     .map_err(|e| e.into_message("index"))
 }
 
+fn validate_scip_source(source: &ScipSource, analysis_root: &Path) -> Result<PathBuf> {
+    let target = if source.repo_confined {
+        let canon_root = std::fs::canonicalize(analysis_root).with_context(|| {
+            format!(
+                "canonicalize repository root '{}'",
+                analysis_root.display()
+            )
+        })?;
+        let canon_file = std::fs::canonicalize(&source.path).with_context(|| {
+            format!("resolve configured scip path '{}'", source.path.display())
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            bail!(
+                "configured scip path '{}' escapes repository root '{}'",
+                source.path.display(),
+                canon_root.display()
+            );
+        }
+        canon_file
+    } else {
+        source.path.clone()
+    };
+    let meta = std::fs::metadata(&target)
+        .with_context(|| format!("stat scip path '{}'", target.display()))?;
+    if !meta.is_file() {
+        bail!("scip path '{}' is not a regular file", target.display());
+    }
+    Ok(target)
+}
+
+fn dead_mod_scope_map(
+    graph: &CodeGraph,
+) -> HashMap<(String, String, SymbolKind, usize, usize), String> {
+    let mut map = HashMap::new();
+    for ext in &graph.extracts {
+        if ext.symbol_mod_scopes.is_empty() {
+            continue;
+        }
+        for sym in &ext.symbols {
+            if let Some(mod_scope) = ext.symbol_mod_scopes.get(&sym.id) {
+                map.insert(
+                    (
+                        sym.file.clone(),
+                        sym.qualified_name.clone(),
+                        sym.kind,
+                        sym.span.start_line,
+                        sym.span.end_line,
+                    ),
+                    mod_scope.clone(),
+                );
+            }
+        }
+    }
+    map
+}
+
+fn dead_symbol_mod_scope(
+    scope_map: &HashMap<(String, String, SymbolKind, usize, usize), String>,
+    sym: &DeadSymbol,
+) -> String {
+    scope_map
+        .get(&(
+            sym.file.clone(),
+            sym.symbol.clone(),
+            sym.kind,
+            sym.span.start_line,
+            sym.span.end_line,
+        ))
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn resolve_doc_target_path(doc_file: &str, raw_target: &str) -> String {
-    let path_part = raw_target.split('#').next().unwrap_or("").trim();
+    let without_frag = raw_target.split('#').next().unwrap_or("");
+    let path_part = without_frag.split("::").next().unwrap_or("").trim();
     if path_part.is_empty() {
         return normalize_path(doc_file);
     }
@@ -1275,7 +1362,7 @@ impl KagamiIndex {
                 ));
             }
         };
-        let report = analyze_blast_radius(
+        let mut report = analyze_blast_radius(
             &indexed.graph,
             &norm_file,
             effective_symbol,
@@ -1289,6 +1376,22 @@ impl KagamiIndex {
             },
         )
         .map_err(|e| format!("kagami blast-radius failed: {e}"))?;
+        if !query.include_tests {
+            let before = report.impacts.len();
+            report
+                .impacts
+                .retain(|impact| !impact.is_test && !crate::git::is_test_path(&impact.file));
+            if report.impacts.len() != before {
+                report.total_impacted = report.impacts.len();
+                let mut by_language = std::collections::BTreeMap::new();
+                for impact in &report.impacts {
+                    *by_language
+                        .entry(impact.lang.as_str().to_string())
+                        .or_insert(0) += 1;
+                }
+                report.by_language = by_language;
+            }
+        }
         serde_json::to_value(&report).map_err(|e| format!("serialize kagami blast-radius: {e}"))
     }
 
@@ -1339,21 +1442,33 @@ impl KagamiIndex {
                         kinds: DeadKinds::All,
                     },
                 );
-                let base_keys: HashSet<(String, String, SymbolKind)> = base_report
-                    .symbols
-                    .into_iter()
-                    .map(|s| (s.file, s.symbol, s.kind))
-                    .collect();
+                let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
+                let base_mod_scopes = dead_mod_scope_map(&base_idx.graph);
+                let mut base_counts: HashMap<(String, String, String, SymbolKind), usize> =
+                    HashMap::new();
+                for s in base_report.symbols {
+                    let mod_scope = dead_symbol_mod_scope(&base_mod_scopes, &s);
+                    *base_counts
+                        .entry((s.file, mod_scope, s.symbol, s.kind))
+                        .or_insert(0) += 1;
+                }
 
                 let mut filtered = Vec::with_capacity(report.symbols.len());
                 let mut unreferenced = 0usize;
                 let mut unreachable_clusters = 0usize;
                 for sym in report.symbols {
-                    let is_preexisting = scope
-                        .head_to_base
-                        .get(&sym.file)
-                        .is_some_and(|base_file| {
-                            base_keys.contains(&(base_file.clone(), sym.symbol.clone(), sym.kind))
+                    let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &sym);
+                    let is_preexisting =
+                        scope.head_to_base.get(&sym.file).is_some_and(|base_file| {
+                            let key = (base_file.clone(), mod_scope, sym.symbol.clone(), sym.kind);
+                            if let Some(count) = base_counts.get_mut(&key)
+                                && *count > 0
+                            {
+                                *count -= 1;
+                                true
+                            } else {
+                                false
+                            }
                         });
                     if is_preexisting {
                         continue;
@@ -1395,7 +1510,7 @@ impl KagamiIndex {
         }
 
         let md_langs = HashSet::from([Language::Markdown]);
-        let doc_min_confidence = self.inner.options.min_confidence.min(Confidence::Resolved);
+        let doc_min_confidence = self.inner.options.min_confidence;
         let mut report = analyze_dead(
             &head_idx.graph,
             &DeadOptions {
@@ -1415,6 +1530,11 @@ impl KagamiIndex {
 
         let changed_md_set: HashSet<&str> =
             scope.changed_md_paths.iter().map(String::as_str).collect();
+        let any_md_changed = !changed_md_set.is_empty()
+            || scope
+                .all_changed_paths
+                .iter()
+                .any(|p| is_markdown_path(p));
         let referencing_docs =
             docs_referencing_changed_files(&head_idx.graph, &scope.all_changed_paths);
 
@@ -1432,7 +1552,7 @@ impl KagamiIndex {
                             &scope.all_changed_paths,
                         ))
                     || (is_diff && d.reason == "stale_ref")
-                    || (!changed_md_set.is_empty()
+                    || (any_md_changed
                         && (d.reason == "unreferenced" || d.reason == "unreachable_cluster"))
             })
             .collect();
@@ -1440,7 +1560,7 @@ impl KagamiIndex {
             return Ok(None);
         }
 
-        let final_symbols = if self.inner.base_sha != self.inner.head_sha {
+        let final_symbols = if is_diff {
             let base_doc_paths: HashSet<String> = relevant
                 .iter()
                 .filter_map(|d| base_path_for_doc(&d.file, scope, &changed_md_set))
@@ -1463,11 +1583,12 @@ impl KagamiIndex {
                         kinds: DeadKinds::Docs,
                     },
                 );
-                let base_keys: HashSet<(String, String, String)> = base_report
-                    .symbols
-                    .into_iter()
-                    .map(|s| (s.file, s.symbol, s.reason))
-                    .collect();
+                let mut base_counts: HashMap<(String, String, String), usize> = HashMap::new();
+                for s in base_report.symbols {
+                    *base_counts
+                        .entry((s.file, s.symbol, s.reason))
+                        .or_insert(0) += 1;
+                }
                 relevant
                     .into_iter()
                     .filter(|d| {
@@ -1480,11 +1601,19 @@ impl KagamiIndex {
                         } else {
                             d.symbol.clone()
                         };
-                        !base_keys.contains(&(
+                        let key = (
                             base_file.to_string(),
                             expected_base_sym,
                             d.reason.clone(),
-                        ))
+                        );
+                        if let Some(count) = base_counts.get_mut(&key)
+                            && *count > 0
+                        {
+                            *count -= 1;
+                            false
+                        } else {
+                            true
+                        }
                     })
                     .collect()
             }
@@ -2536,7 +2665,10 @@ struct PreexistingDeadType {
         std::fs::write(&scip_path, serde_json::to_string_pretty(&scip_json).unwrap()).unwrap();
 
         let scip_opts = KagamiAnalysisOptions {
-            scip_files: vec![scip_path],
+            scip_files: vec![ScipSource {
+                path: scip_path,
+                repo_confined: true,
+            }],
             ..KagamiAnalysisOptions::default()
         };
         let (idx_scip, pf_scip) = KagamiIndex::build(
@@ -2573,13 +2705,16 @@ struct PreexistingDeadType {
 
         // Missing SCIP file reports error diagnostic while keeping graph usable
         let bad_scip_opts = KagamiAnalysisOptions {
-            scip_files: vec![repo.path().join("missing.scip")],
+            scip_files: vec![ScipSource {
+                path: repo.path().join("missing.scip"),
+                repo_confined: false,
+            }],
             ..KagamiAnalysisOptions::default()
         };
         let (idx_bad, pf_bad) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha.clone(),
-            head_sha,
+            head_sha.clone(),
             &scope,
             bad_scip_opts,
             DEFAULT_KAGAMI_TIMEOUT,
@@ -2595,6 +2730,40 @@ struct PreexistingDeadType {
                 .blast_radius(&BlastQuery::new("src/plugin.rs", Some("dynamic_entry".to_string())))
                 .is_ok()
         );
+
+        // Symlink escape from repo-confined config SCIP path is rejected
+        let outside_file = std::env::temp_dir().join(format!(
+            "kantei-scip-outside-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&outside_file, "{}").unwrap();
+        let link_path = repo.path().join("escape.scip.json");
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside_file, &link_path);
+            let escape_opts = KagamiAnalysisOptions {
+                scip_files: vec![ScipSource {
+                    path: link_path,
+                    repo_confined: true,
+                }],
+                ..KagamiAnalysisOptions::default()
+            };
+            let (_idx_esc, pf_esc) = KagamiIndex::build(
+                repo.path().to_path_buf(),
+                head_sha.clone(),
+                head_sha,
+                &scope,
+                escape_opts,
+                DEFAULT_KAGAMI_TIMEOUT,
+            );
+            assert_eq!(pf_esc.diagnostic.status, "error");
+            assert!(
+                pf_esc.diagnostic.message.contains("escapes repository root"),
+                "msg={}",
+                pf_esc.diagnostic.message
+            );
+        }
+        let _ = std::fs::remove_file(&outside_file);
     }
 
     #[test]
@@ -2621,6 +2790,135 @@ struct PreexistingDeadType {
         assert_eq!(opts.min_confidence, Confidence::Exact);
         assert!(opts.cross_lang_similar);
         assert_eq!(opts.min_similarity, 0.92);
-        assert_eq!(opts.scip_files, vec![root_a, cli_b]);
+        assert_eq!(
+            opts.scip_files,
+            vec![
+                ScipSource {
+                    path: root_a,
+                    repo_confined: true,
+                },
+                ScipSource {
+                    path: cli_b,
+                    repo_confined: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_review_edge_cases_inline_mod_namesakes_deleted_md_root_directives_and_dup_links() {
+        // 1. Two inline Rust modules defining the same function name + line shift
+        let repo = TempGitRepo::new("inline-mod-namesakes");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"moddemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write("src/main.rs", "mod parser;\nfn main() {}\n");
+        repo.write("src/parser.rs", "mod old {\n    fn parse() -> i32 { 1 }\n}\n");
+        let base_sha = repo.commit_all("base");
+        repo.write(
+            "src/parser.rs",
+            "// shift line 1\n// shift line 2\nmod old {\n    fn parse() -> i32 { 1 }\n}\nmod new {\n    fn parse() -> i32 { 2 }\n}\n",
+        );
+        let head_sha = repo.commit_all("head");
+        let scope = KagamiDiffScope::from_paths(&["src/parser.rs".to_string()]);
+        let (_idx, pf) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let dead = pf.dead.expect("expected dead report");
+        let syms = dead["symbols"].as_array().unwrap();
+        assert_eq!(syms.len(), 1, "expected only new::parse; syms={syms:?}");
+        assert_eq!(syms[0]["symbol"].as_str(), Some("parse"));
+        assert_eq!(syms[0]["span"]["start_line"].as_u64(), Some(7));
+
+        // 2. Deleting only README.md newly orphans docs/guide.md
+        let del_repo = TempGitRepo::new("delete-md-root");
+        del_repo.write("README.md", "# Root\n\nSee [Guide](docs/guide.md).\n");
+        del_repo.write("docs/guide.md", "# Guide\n\nContent.\n");
+        let del_base = del_repo.commit_all("base");
+        std::fs::remove_file(del_repo.path().join("README.md")).unwrap();
+        let del_head = del_repo.commit_all("delete readme");
+        let del_changed = crate::git::changed_files(del_repo.path(), &del_base, &del_head).unwrap();
+        let del_scope = KagamiDiffScope::from_changed_files(&del_changed, &HashSet::new());
+        let (_idx2, pf2) = KagamiIndex::build(
+            del_repo.path().to_path_buf(),
+            del_head,
+            del_base,
+            &del_scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let del_docs = pf2.doc_diagnostics.expect("expected orphaned guide diagnostic");
+        assert!(
+            del_docs["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["file"] == "docs/guide.md" && s["reason"] == "unreferenced"),
+            "docs={del_docs:?}"
+        );
+
+        // 3. Unchanged kagami:ref directive breaks when target symbol is removed + duplicate broken link added
+        let dir_repo = TempGitRepo::new("directive-and-dup-links");
+        dir_repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"dirdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        dir_repo.write("src/main.rs", "mod api;\nfn main() { api::run(); }\n");
+        dir_repo.write("src/api.rs", "pub fn run() {}\n");
+        dir_repo.write(
+            "README.md",
+            "# Demo\n\n<!-- kagami:ref ./src/api.rs::run -->\n\nOld [broken](docs/missing.md).\n",
+        );
+        let dir_base = dir_repo.commit_all("base");
+        dir_repo.write("src/main.rs", "mod api;\nfn main() {}\n");
+        dir_repo.write("src/api.rs", "pub fn other() {}\n");
+        dir_repo.write(
+            "README.md",
+            "# Demo\n\n<!-- kagami:ref ./src/api.rs::run -->\n\nOld [broken](docs/missing.md).\n\nNew [broken2](docs/missing.md).\n",
+        );
+        let dir_head = dir_repo.commit_all("head");
+        let dir_changed = crate::git::changed_files(dir_repo.path(), &dir_base, &dir_head).unwrap();
+        let dir_scope = KagamiDiffScope::from_changed_files(&dir_changed, &HashSet::new());
+        let (_idx3, pf3) = KagamiIndex::build(
+            dir_repo.path().to_path_buf(),
+            dir_head,
+            dir_base,
+            &dir_scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let dir_docs = pf3.doc_diagnostics.expect("expected doc diagnostics");
+        let dir_items = dir_docs["symbols"].as_array().unwrap();
+        assert!(
+            dir_items.iter().any(|s| {
+                s["file"] == "README.md"
+                    && s["reason"] == "broken_anchor"
+                    && s["symbol"].as_str().is_some_and(|t| t.contains("api.rs::run"))
+            }),
+            "expected broken_anchor for kagami:ref directive; items={dir_items:?}"
+        );
+        let dup_broken_count = dir_items
+            .iter()
+            .filter(|s| {
+                s["file"] == "README.md"
+                    && s["reason"] == "broken_link"
+                    && s["symbol"] == "docs/missing.md"
+            })
+            .count();
+        assert_eq!(
+            dup_broken_count, 1,
+            "expected 1 newly added duplicate broken link (2 head - 1 base); items={dir_items:?}"
+        );
+        // Also verify target path helper resolves path::symbol directly for unchanged docs
+        assert_eq!(
+            resolve_doc_target_path("README.md", "./src/api.rs::run"),
+            "src/api.rs"
+        );
     }
 }
