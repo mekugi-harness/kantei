@@ -97,9 +97,19 @@ enum RuntimeEvent {
 struct TempRuntimeFile(PathBuf);
 impl Drop for TempRuntimeFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
 
-fn write_temp_runtime() -> Result<TempRuntimeFile> {
+fn resolve_abs_temp_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir();
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    Ok(std::env::current_dir()
+        .context("resolve current directory for temp dir")?
+        .join(dir))
+}
+
+fn write_temp_runtime(temp_dir: &Path) -> Result<TempRuntimeFile> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("kantei-runtime-{}-{nanos}.mjs", std::process::id()));
+    let path = temp_dir.join(format!("kantei-runtime-{}-{nanos}.mjs", std::process::id()));
     std::fs::write(&path, EMBEDDED_RUNTIME).with_context(|| format!("write runtime bundle to {}", path.display()))?;
     Ok(TempRuntimeFile(path))
 }
@@ -236,11 +246,13 @@ pub async fn run_stage_with_profile(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
     enable_code_mode: bool, profile: ToolProfile, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
 ) -> Result<StageOutput> {
-    let runtime_file = write_temp_runtime()?;
+    let temp_dir = resolve_abs_temp_dir()?;
+    let runtime_file = write_temp_runtime(&temp_dir)?;
     let mut cmd = Command::new("bun");
     cmd.arg("--no-env-file")
         .arg(&runtime_file.0)
-        .current_dir(std::env::temp_dir())
+        .current_dir(&temp_dir)
+        .env("TMPDIR", &temp_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -432,5 +444,11 @@ mod tests {
         assert_eq!(claude_json["base_url"], "https://anthropic.example.com");
         assert!(claude_json.get("api_key").is_none());
         assert!(claude_json.get("initial_turn_state").is_none());
+    }
+
+    #[test]
+    fn test_resolve_abs_temp_dir_always_absolute() {
+        let dir = resolve_abs_temp_dir().unwrap();
+        assert!(dir.is_absolute());
     }
 }

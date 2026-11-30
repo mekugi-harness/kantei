@@ -238,6 +238,9 @@ export async function runClaudeBackend(
 
   const preToolUseHook: HookCallback | undefined = allowTools
     ? async input => {
+        // Yield a macrotask so any already-buffered assistant message in the SDK stream
+        // is consumed by the for-await loop before evaluating per-turn tool budgets.
+        await new Promise<void>(resolve => setImmediate(resolve));
         const toolUseId =
           input && typeof input === 'object' && 'tool_use_id' in input
             ? String((input as { tool_use_id?: unknown }).tool_use_id ?? '')

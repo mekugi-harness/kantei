@@ -19,7 +19,10 @@ const bundles = [
 ];
 
 function stripCheckoutRoot(source: string): string {
-  let out = source.replaceAll(`${repoRootPosix}/`, './');
+  // Normalize Bun's CJS-wrapper __filename strings first so even JS-escaped non-ASCII
+  // checkout paths (e.g. caf\xE9) become deterministic relative node_modules paths.
+  let out = source.replace(/var __filename="[^"]*\/node_modules\//g, 'var __filename="./node_modules/');
+  out = out.replaceAll(`${repoRootPosix}/`, './');
   if (repoRootWinEscaped !== repoRootPosix) {
     out = out.replaceAll(`${repoRootWinEscaped}\\\\`, './');
   }

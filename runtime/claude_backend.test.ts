@@ -327,6 +327,145 @@ setInterval(() => {}, 10_000);
       }
     }
     expect(alive).toBe(false);
+
+    // 3. Fake claude CLI with allow_tool_calls=true and max_steps=1 verifying real SDK
+    // PreToolUse hook_callback ordering: 2 parallel calls in turn 1 allowed, turn 2 denied.
+    const fakeClaudeHooks = path.join(tmpDir, 'fake-claude-hooks');
+    await writeFile(
+      fakeClaudeHooks,
+      `#!/usr/bin/env bun
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+let hookCallbackId = '';
+const decisions = [];
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    const preHooks = msg.request?.hooks?.PreToolUse ?? [];
+    hookCallbackId = preHooks[0]?.hookCallbackIds?.[0] ?? '';
+    process.stdout.write(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: msg.request_id, response: {} },
+    }) + '\\n');
+  } else if (msg.type === 'user') {
+    // Emit assistant turn 1 with two tool_use blocks AND immediately send PreToolUse for both
+    process.stdout.write(JSON.stringify({
+      type: 'assistant',
+      message: {
+        id: 'msg_1',
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_1', name: 'mcp__kantei__exec', input: { code: 'text(1)' } },
+          { type: 'tool_use', id: 'tu_2', name: 'mcp__kantei__exec', input: { code: 'text(2)' } },
+        ],
+      },
+      parent_tool_use_id: null,
+      uuid: '00000000-0000-0000-0000-000000000010',
+      session_id: 'hook-session',
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'control_request',
+      request_id: 'req_tu_1',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: hookCallbackId,
+        input: { hook_event_name: 'PreToolUse', tool_name: 'mcp__kantei__exec', tool_input: {}, tool_use_id: 'tu_1' },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'control_request',
+      request_id: 'req_tu_2',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: hookCallbackId,
+        input: { hook_event_name: 'PreToolUse', tool_name: 'mcp__kantei__exec', tool_input: {}, tool_use_id: 'tu_2' },
+      },
+    }) + '\\n');
+  } else if (msg.type === 'control_response') {
+    const dec = msg.response?.response?.hookSpecificOutput?.permissionDecision;
+    decisions.push([msg.response?.request_id, dec]);
+    if (decisions.length === 2) {
+      // Emit assistant turn 2 requesting another tool call -> must be denied at max_steps=1
+      process.stdout.write(JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu_3', name: 'mcp__kantei__exec', input: { code: 'text(3)' } }],
+        },
+        parent_tool_use_id: null,
+        uuid: '00000000-0000-0000-0000-000000000011',
+        session_id: 'hook-session',
+      }) + '\\n');
+      process.stdout.write(JSON.stringify({
+        type: 'control_request',
+        request_id: 'req_tu_3',
+        request: {
+          subtype: 'hook_callback',
+          callback_id: hookCallbackId,
+          input: { hook_event_name: 'PreToolUse', tool_name: 'mcp__kantei__exec', tool_input: {}, tool_use_id: 'tu_3' },
+        },
+      }) + '\\n');
+    } else if (decisions.length === 3) {
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        duration_ms: 5,
+        duration_api_ms: 4,
+        num_turns: 2,
+        result: JSON.stringify({ decisions }),
+        stop_reason: 'end_turn',
+        total_cost_usd: 0,
+        usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
+        modelUsage: {},
+        permission_denials: [],
+        uuid: '00000000-0000-0000-0000-000000000012',
+        session_id: 'hook-session',
+      }) + '\\n');
+      rl.close();
+      process.exit(0);
+    }
+  }
+});
+`,
+    );
+    await chmod(fakeClaudeHooks, 0o755);
+
+    const hooksPayload: StartMessage = {
+      ...startPayload,
+      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeHooks, max_steps: 1 },
+      tools: [{ name: 'read_file', description: 'read file' }],
+      allow_tool_calls: true,
+      max_steps: 1,
+    };
+    const hooksProc = Bun.spawn(['bun', '--no-env-file', bundlePath], {
+      cwd: tmpDir,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    hooksProc.stdin.write(JSON.stringify(hooksPayload) + '\n');
+    hooksProc.stdin.flush();
+
+    const hooksStdout = await new Response(hooksProc.stdout).text();
+    const hooksExit = await hooksProc.exited;
+    expect(hooksExit).toBe(0);
+    const hooksEvents = hooksStdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line));
+    const hooksResult = hooksEvents.find(e => e.type === 'result');
+    expect(hooksResult?.budget_exhausted).toBe(true);
+    expect(JSON.parse(hooksResult.text)).toEqual({
+      decisions: [
+        ['req_tu_1', 'allow'],
+        ['req_tu_2', 'allow'],
+        ['req_tu_3', 'deny'],
+      ],
+    });
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
