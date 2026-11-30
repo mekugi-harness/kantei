@@ -1,5 +1,4 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
+import { test, expect } from 'bun:test';
 import { executeJavaScript } from './sandbox.ts';
 
 test('executes concurrent read-only tool calls via Promise.all', async () => {
@@ -19,23 +18,22 @@ test('executes concurrent read-only tool calls via Promise.all', async () => {
     },
     new AbortController().signal,
   );
-  assert.deepEqual(seen.sort(), ['read_file:a.rs', 'read_file:b.rs']);
-  assert.deepEqual(JSON.parse(out), {
+  expect(seen.sort()).toEqual(['read_file:a.rs', 'read_file:b.rs']);
+  expect(JSON.parse(out)).toEqual({
     a: { ok: true, path: 'a.rs' },
     b: { ok: true, path: 'b.rs' },
   });
 });
 
 test('rejects unknown tools', async () => {
-  await assert.rejects(
+  await expect(
     executeJavaScript(
       `await tools.read_file({}); await __call('shell', '{}');`,
       ['read_file'],
       async () => ({ ok: true }),
       new AbortController().signal,
     ),
-    /Unknown tool: shell/,
-  );
+  ).rejects.toThrow(/Unknown tool: shell/);
 });
 
 test('enforces default 20 KiB output cap', async () => {
@@ -45,15 +43,16 @@ test('enforces default 20 KiB output cap', async () => {
     async () => ({ ok: true }),
     new AbortController().signal,
   );
-  assert.equal(ok.length, 20 * 1024);
+  expect(ok.length).toBe(20 * 1024);
 
-  await assert.rejects(
+  await expect(
     executeJavaScript(
       `text('a'.repeat(20 * 1024 + 1));`,
       [],
       async () => ({ ok: true }),
       new AbortController().signal,
     ),
+  ).rejects.toThrow(
     /JavaScript output limit exceeded \(20480 bytes\); filter\/slice results in JS before calling text\(\.\.\.\)/,
   );
 });

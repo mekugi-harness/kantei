@@ -256,6 +256,8 @@ impl Default for UiMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingInfo {
+    #[serde(default)]
+    pub backend: String,
     pub critic_model: String,
     pub critic_effort: String,
     pub falsifier_model: String,

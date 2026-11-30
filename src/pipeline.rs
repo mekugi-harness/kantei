@@ -1,6 +1,7 @@
 use crate::approach;
 use crate::approach_gate::{self, ApproachMode};
-use crate::auth::{self, ResolvedAuth, ServiceTier};
+use crate::auth::{ResolvedAuth, ServiceTier};
+use crate::backend::Backend;
 use crate::config;
 use crate::decision_log;
 use crate::git;
@@ -28,7 +29,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "0.8";
+pub const SCHEMA_VERSION: &str = "0.9";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
 const REPRO_CONCURRENCY: usize = 2;
@@ -496,6 +497,7 @@ fn extract_json_object(raw: &str) -> &str {
 }
 
 pub fn build_routing_info(
+    backend: Backend,
     critic_model: &str,
     falsifier_model: &str,
     auditor_model: &str,
@@ -504,14 +506,15 @@ pub fn build_routing_info(
 ) -> RoutingInfo {
     let critic_effort = explicit_effort
         .map(str::to_string)
-        .unwrap_or_else(|| auth::default_effort_for_model(critic_model).to_string());
+        .unwrap_or_else(|| backend.default_effort_for_model(critic_model).to_string());
     let falsifier_effort = explicit_effort
         .map(str::to_string)
-        .unwrap_or_else(|| auth::default_effort_for_model(falsifier_model).to_string());
+        .unwrap_or_else(|| backend.default_effort_for_model(falsifier_model).to_string());
     let auditor_effort = explicit_effort
         .map(str::to_string)
-        .unwrap_or_else(|| auth::default_effort_for_model(auditor_model).to_string());
+        .unwrap_or_else(|| backend.default_effort_for_model(auditor_model).to_string());
     RoutingInfo {
+        backend: backend.as_str().to_string(),
         critic_model: critic_model.to_string(),
         critic_effort,
         falsifier_model: falsifier_model.to_string(),
@@ -574,6 +577,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
     let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
     let routing = build_routing_info(
+        opts.auth.backend(),
         &opts.model,
         &falsifier_model,
         &auditor_model,

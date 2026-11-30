@@ -1,0 +1,128 @@
+import {
+  Agent,
+  Runner,
+  MemorySession,
+  OpenAIProvider,
+  MaxTurnsExceededError,
+  tool,
+  setTracingDisabled,
+  type AgentInputItem,
+} from '@openai/agents';
+import { z } from 'zod';
+import {
+  createClient,
+  type BackendContext,
+  type BackendRunResult,
+  type OpenAIProviderConfig,
+  type StartMessage,
+} from './provider.ts';
+import { executeJavaScript } from './sandbox.ts';
+
+export const EXEC_TOOL_DESCRIPTION =
+  'Run raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or console; unawaited promises are discarded) to compose the enabled read-only tools.* functions. Locate relevant symbols before reading bodies, read only needed line ranges, batch independent calls with await Promise.all(...) or await Promise.allSettled(...), and filter/slice/select fields in JS before calling text(value) to stay within the 20 KiB per-turn output cap.';
+
+export async function runOpenAIBackend(
+  start: StartMessage,
+  config: OpenAIProviderConfig,
+  ctx: BackendContext,
+): Promise<BackendRunResult> {
+  setTracingDisabled(true);
+  const { client, getTurnState } = createClient(config, start.cache_key);
+  const session = new MemorySession();
+  let calls = 0;
+  let step = 0;
+  let budgetExhausted = false;
+
+  const execTool = tool({
+    name: 'exec',
+    description: EXEC_TOOL_DESCRIPTION,
+    parameters: z.object({ code: z.string() }),
+    errorFunction: (_context, error) => ctx.sanitize(error instanceof Error ? error.message : error),
+    execute: async ({ code }) => {
+      return executeJavaScript(
+        code,
+        start.tools.map(t => t.name),
+        async (name, args, signal) => {
+          calls++;
+          return ctx.rpc('tool', { name, args, step }, signal);
+        },
+        ctx.signal,
+      );
+    },
+  });
+
+  const outputType = start.text_format
+    ? {
+        type: 'json_schema' as const,
+        name: start.text_format.name,
+        schema: start.text_format.schema as any,
+        strict: start.text_format.strict,
+      }
+    : undefined;
+
+  const makeAgent = (withTools: boolean) =>
+    new Agent({
+      name: 'kantei',
+      model: config.model,
+      instructions: start.instructions,
+      tools: start.tools.length > 0 ? [execTool] : [],
+      outputType,
+      modelSettings: {
+        store: false,
+        parallelToolCalls: false,
+        ...(!withTools && start.tools.length > 0 ? { toolChoice: 'none' as const } : {}),
+        reasoning: config.thinking_effort
+          ? { effort: config.thinking_effort as any, summary: 'auto' }
+          : undefined,
+        providerData: {
+          ...(start.cache_key ? { prompt_cache_key: start.cache_key } : {}),
+          ...(config.service_tier ? { service_tier: config.service_tier } : {}),
+        },
+      },
+    });
+
+  const runner = new Runner({
+    modelProvider: new OpenAIProvider({ openAIClient: client }),
+    tracingDisabled: true,
+  });
+
+  async function generate(input: AgentInputItem[], withTools: boolean, maxTurns: number): Promise<string> {
+    try {
+      const result = await runner.run(makeAgent(withTools), input, {
+        session,
+        stream: true,
+        maxTurns,
+        signal: ctx.signal,
+        callModelInputFilter: async ({ modelData }) => {
+          step++;
+          return modelData;
+        },
+      });
+      for await (const event of result) {
+        if (event.type === 'raw_model_stream_event' && event.data.type === 'response_done') {
+          ctx.emit({ type: 'usage', step, usage: event.data.response.usage });
+        }
+      }
+      await result.completed;
+      return typeof result.finalOutput === 'string' ? result.finalOutput : JSON.stringify(result.finalOutput);
+    } catch (error) {
+      if (!withTools || !(error instanceof MaxTurnsExceededError) || !error.state) throw error;
+      budgetExhausted = true;
+      await session.clearSession();
+      await session.addItems(error.state.history);
+      return generate([{ type: 'message', role: 'user', content: start.final_prompt }], false, 1);
+    }
+  }
+
+  const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
+  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
+  const text = await generate(initial, allowTools, Math.max(1, start.max_steps));
+  const turnState = getTurnState();
+  return {
+    text,
+    tool_calls: calls,
+    steps: step,
+    budget_exhausted: budgetExhausted,
+    ...(turnState ? { turn_state: turnState } : {}),
+  };
+}

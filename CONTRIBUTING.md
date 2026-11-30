@@ -12,4 +12,4 @@ just check
 
 - Keep changes scoped to the PR's stated intent.
 - Prefer direct merge commits (not squash) per repository workflow.
-- Ensure all Rust (`cargo clippy --all-targets -- -D warnings`, `cargo test`) and runtime (`npm test`, `npm run check`) checks pass.
+- Ensure all Rust (`cargo clippy --all-targets -- -D warnings`, `cargo test`) and runtime (`bun test`, `bun run check`) checks pass.

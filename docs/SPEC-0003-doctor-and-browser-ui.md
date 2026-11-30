@@ -6,7 +6,7 @@
 
 Two operational failure modes undermine code review harnesses on frontend/full-stack repositories:
 
-1. **Late host-environment failures:** Missing binaries, outdated Node versions, unreachable Docker daemons, or missing Playwright/Chromium shared libraries surface *after* LLM stages have already consumed tokens.
+1. **Late host-environment failures:** Missing binaries, outdated Bun versions, unreachable Docker daemons, or missing Playwright/Chromium shared libraries surface *after* LLM stages have already consumed tokens.
 2. **Blind spots on rendered UI regressions:** Static diff review cannot reliably observe runtime console errors, uncaught page exceptions, broken asset requests, mobile horizontal overflow, clipped interactive controls, or WCAG AA text contrast regressions.
 
 `kantei` addresses both with a single-pass `kantei doctor` diagnostic command and a fail-fast Stage-0 headless-browser UI/UX audit phase.
@@ -16,21 +16,24 @@ Two operational failure modes undermine code review harnesses on frontend/full-s
 `kantei doctor` verifies **all** host prerequisites in a single pass (no separate `--ui` flag):
 
 ```bash
-kantei doctor [--format <markdown|json>] [--repo <path>]
+kantei doctor [--format <markdown|json>] [--repo <path>] [--backend <openai|claude>] [--claude-bin <path>]
 ```
 
-Defaults: `--format markdown`, `--repo .`.
+Defaults: `--format markdown`, `--repo .`. When `--backend` is omitted, `doctor` inspects both `openai` and `claude` and passes backend readiness (`auth`) if at least one backend is ready.
 
 ### Checks Performed
 
 | Check | Requirement | Failure Remediation |
 | --- | --- | --- |
 | `git` | `git --version` succeeds | Install `git` on `PATH` |
-| `node` | `node --version` >= `22.12.0` | Upgrade Node.js to >= 22.12.0 |
-| `auth` | `~/.codex/auth.json` tokens or `OPENAI_API_KEY` (never prints tokens/secrets) | Run `codex login` or export `OPENAI_API_KEY` |
+| `bun` | `bun --version` >= `1.2.0` | Install or upgrade Bun to >= `1.2.0` |
+| `auth_openai` | `~/.codex/auth.json` tokens or `OPENAI_API_KEY` (never prints tokens/secrets) | Run `codex login` or export `OPENAI_API_KEY` |
+| `claude_bin` | `claude --version` succeeds via `--claude-bin`, `CLAUDE_CODE_EXECUTABLE`, or `PATH` | Install Claude Code CLI or pass `--claude-bin` |
+| `auth_claude` | `ANTHROPIC_API_KEY`, cloud provider env, or `claude auth status` logged in (never prints tokens/secrets) | Run `claude auth login` or export `ANTHROPIC_API_KEY` |
+| `auth` | Omitted `--backend` only: passes when `openai` is ready OR `claude` (`claude_bin` + `auth_claude`) is ready | Configure either OpenAI or Claude auth |
 | `kagami` | `kagami --version` succeeds | Install `kagami` on `PATH` |
 | `docker` | `docker --version` + daemon reachable via `docker info` | Install Docker and start the daemon |
-| `playwright_core` | `playwright-core` resolvable from Node | `npm install -D playwright-core && npx playwright install chromium && npx playwright install-deps chromium` |
+| `playwright_core` | `playwright-core` resolvable from Bun | `npm install -D playwright-core && npx playwright install chromium && npx playwright install-deps chromium` |
 | `chromium_binary` | Chromium executable path from `playwright-core` exists on disk | `npx playwright install chromium && npx playwright install-deps chromium` |
 | `chromium_libs` | On Linux, `ldd <chromium_bin>` reports zero `"not found"` shared libraries | `npx playwright install-deps chromium` |
 | `chromium_launch` | 5-second headless `about:blank` launch probe (cached on disk by `(chromium_mtime, ldd_hash)` for `<10ms` repeat checks) | `npx playwright install chromium && npx playwright install-deps chromium` |
@@ -74,7 +77,7 @@ When required:
 ## 5. Isolated Preview Server & Playwright Stdio Probe
 
 - **Isolation & cleanup:** The preview server runs in an isolated detached worktree under `<repo>/.worktrees/` with RAII worktree removal and Unix process-group (`process_group(0)`) teardown (`SIGTERM` followed by `SIGKILL` on Drop/exit).
-- **Deterministic audit (`runtime/ui_probe.ts`):** Bundled to `src/dist/ui_probe.mjs` with `playwright-core` kept external (optional peer dependency so CI `npm ci` / `npm run check` stay green without downloading Chromium). Visits each `route x viewport` with `reducedMotion: 'reduce'` and disabled CSS animations/transitions (`animations: 'disabled'`), collecting:
+- **Deterministic audit (`runtime/ui_probe.ts`):** Bundled to `src/dist/ui_probe.mjs` via `Bun.build` with `playwright-core` kept external (optional peer dependency so CI `bun install --frozen-lockfile` / `bun run check` stay green without downloading Chromium). Visits each `route x viewport` with `reducedMotion: 'reduce'` and disabled CSS animations/transitions (`animations: 'disabled'`), collecting:
   - `console_error`: browser `console.error` messages
   - `page_error`: uncaught page exceptions
   - `failed_request`: HTTP responses with status `>= 400` or failed network requests

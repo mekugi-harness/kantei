@@ -252,7 +252,7 @@ function handleResolve(repoDir?: string, extraSearchDirs?: string[]) {
 
   return {
     ok: false,
-    error: 'playwright-core could not be resolved from Node search paths',
+    error: 'playwright-core could not be resolved from Bun search paths',
   };
 }
 

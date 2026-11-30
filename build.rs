@@ -4,10 +4,12 @@ use std::process::Command;
 fn main() {
     let sources = [
         "runtime/main.ts",
+        "runtime/openai_backend.ts",
+        "runtime/claude_backend.ts",
         "runtime/provider.ts",
         "runtime/sandbox.ts",
         "runtime/ui_probe.ts",
-        "runtime/build.mjs",
+        "runtime/build.ts",
     ];
     for src in sources {
         println!("cargo:rerun-if-changed={src}");
@@ -31,10 +33,10 @@ fn main() {
                 }))
     });
     if needs_rebuild {
-        let status = Command::new("node")
-            .arg("runtime/build.mjs")
+        let status = Command::new("bun")
+            .arg("runtime/build.ts")
             .status()
-            .expect("failed to spawn node runtime/build.mjs to refresh src/dist/runtime.mjs");
-        assert!(status.success(), "node runtime/build.mjs failed");
+            .expect("failed to spawn bun runtime/build.ts to refresh src/dist/runtime.mjs");
+        assert!(status.success(), "bun runtime/build.ts failed");
     }
 }
