@@ -7,7 +7,7 @@ When Code Mode is enabled for your stage, use the Code Mode `exec` tool (`exec` 
 Available Code Mode API:
 - `tools.read_file({ path, start_line?, end_line?, ref? })`: read lines `[start_line..end_line]` at `ref` (`'head'` or `'base'`; default window is 120 lines from `start_line`).
 - `tools.rg({ pattern, path_glob?, ref?, max_matches? })`: regex search at `ref` (`'head'` or `'base'`).
-- `tools.kagami_blast_radius({ file, symbol, depth? })`: cross-language callers, callees, and wire-contract bridges.
+- `tools.kagami_blast_radius({ file, symbol, depth?, ref? })`: cross-language callers, callees, and wire-contract bridges at `ref` (`'head'` or `'base'`).
 - `tools.git_diff({ path? })`: unified diff between base and head (withheld in Approach Stage A).
 - `tools.list_files({ prefix?, limit? })`: list tracked repository files at head.
 - `text(value)`: append text evidence to the tool output (non-strings are `JSON.stringify`'d).

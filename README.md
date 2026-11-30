@@ -30,7 +30,7 @@ Bare adversarial review by prompting creates a one-way additive ratchet: reviewe
 ## Planned Capabilities
 
 - **Isolated diff review:** Runs against `base..head` in fresh read-only contexts, decoupled from the coding agent's conversation history.
-- **Cross-language contract context via `kagami`:** Consumes `kagami` (`blast-radius`, `dead`, `similar`) as a deterministic static-analysis backend while keeping `kantei` in a separate repo.
+- **Cross-language contract context via `kagami`:** Embeds `kagami` (`blast-radius`, `dead`, `similar`) as a Rust library dependency operating in memory on pinned git refs while keeping `kantei` in a separate repo.
 - **Proof-gated blocking findings:** Drops speculative findings that lack a differential failing-test reproduction or a `kagami`-corroborated reachability path.
 - **Counter-pressure against bloat:** Pairs a scoped critic with a cross-family falsifier, a subtractive auditor, a round-to-round decision log, and a heuristic-spiral circuit breaker.
 - **Three integration surfaces:** Local pre-PR check, CI/PR gate, and a structured JSON step callable by any coding agent loop.

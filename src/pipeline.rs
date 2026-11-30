@@ -5,7 +5,7 @@ use crate::backend::Backend;
 use crate::config;
 use crate::decision_log;
 use crate::git;
-use crate::kagami::KagamiClient;
+use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiIndex};
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
@@ -55,7 +55,6 @@ pub struct RunOptions {
     pub head_ref: String,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
-    pub kagami_bin: Option<String>,
     pub verify_repro: VerifyReproMode,
     pub sandbox: SandboxMode,
     pub sandbox_image: String,
@@ -414,41 +413,55 @@ fn build_auxiliary_prompt_plans(
     (advisory_plan, auditor_plan)
 }
 
+pub(crate) fn select_kagami_prod_paths(
+    files: &[git::ChangedFile],
+    generated_set: &HashSet<String>,
+) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| !f.is_test && !f.status.starts_with('D') && !generated_set.contains(&f.path))
+        .map(|f| f.path.clone())
+        .collect()
+}
+
 fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
     if stage == "static_gates" {
         return (0, 0, stage);
     }
-    if stage == "shard_overflow" {
+    if stage == "kagami" {
         return (1, 0, stage);
+    }
+    if stage == "shard_overflow" {
+        return (2, 0, stage);
     }
     if let Some(rest) = stage.strip_prefix("shard_critic_") {
         let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
-        return (2, idx, stage);
+        return (3, idx, stage);
     }
     if stage == "shard_critic" {
-        return (2, usize::MAX, stage);
+        return (3, usize::MAX, stage);
     }
     if stage == "xbound_critic" {
-        return (3, 0, stage);
-    }
-    if stage == "advisory_critic" {
         return (4, 0, stage);
     }
-    if stage == "subtractive_auditor" {
+    if stage == "advisory_critic" {
         return (5, 0, stage);
+    }
+    if stage == "subtractive_auditor" {
+        return (6, 0, stage);
     }
     if let Some(rest) = stage.strip_prefix("falsifier_") {
         let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
-        return (6, idx, stage);
+        return (7, idx, stage);
     }
     if let Some(rest) = stage.strip_prefix("repro_") {
         let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
-        return (7, idx, stage);
+        return (8, idx, stage);
     }
     if stage == "approach" {
-        return (8, 0, stage);
+        return (9, 0, stage);
     }
-    (9, 0, stage)
+    (10, 0, stage)
 }
 
 fn sort_stage_diagnostics(diags: &mut [StageDiagnostic]) {
@@ -745,33 +758,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    // Blocking prep off the async runtime: single-pass diff_by_file + kagami + approach_gate + sharding
+    // Blocking prep off the async runtime: single-pass diff_by_file + sharding + in-memory kagami + approach_gate
     let prep_repo = opts.repo.clone();
     let prep_base = base_sha.clone();
     let prep_head = head_sha.clone();
     let prep_files = files.clone();
-    let prep_kagami_bin = opts.kagami_bin.clone();
     let prep_approach_mode = opts.approach_mode;
     let prep_exclude_globs = kantei_cfg.diff.exclude_globs.clone();
     let prep_max_shard_bytes = kantei_cfg.diff.max_shard_bytes;
 
-    let (kagami, kagami_dead, kagami_similar, gate_eval, diffs, shard_plan) =
+    let (kagami, kagami_preflight, gate_eval, diffs, shard_plan, generated_set) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let kagami = KagamiClient::discover(prep_kagami_bin.as_deref());
-            let prod_paths: Vec<String> = prep_files
-                .iter()
-                .filter(|f| !f.is_test)
-                .map(|f| f.path.clone())
-                .collect();
-            let kagami_dead = kagami.dead_for_paths(&prep_repo, &prod_paths);
-            let kagami_similar = kagami.similar_for_paths(&prep_repo, &prod_paths);
-            let gate_eval = approach_gate::evaluate_gate_for_repo(
-                &prep_repo,
-                &prep_base,
-                &prep_head,
-                prep_approach_mode,
-                &prep_files,
-            )?;
             let diffs = git::diff_by_file(&prep_repo, &prep_base, &prep_head)?;
             let shard_plan = shard::build_shards(
                 &prep_repo,
@@ -781,9 +778,32 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 &prep_exclude_globs,
                 prep_max_shard_bytes,
             );
-            Ok((kagami, kagami_dead, kagami_similar, gate_eval, diffs, shard_plan))
+            let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
+            let prod_paths = select_kagami_prod_paths(&prep_files, &generated_set);
+            let kagami_timeout = DEFAULT_KAGAMI_TIMEOUT.min(
+                run_deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            let (kagami, kagami_preflight) = KagamiIndex::build(
+                prep_repo.clone(),
+                prep_head.clone(),
+                prep_base.clone(),
+                &prod_paths,
+                kagami_timeout,
+            );
+            let gate_eval = approach_gate::evaluate_gate_for_repo(
+                &prep_repo,
+                &prep_base,
+                &prep_head,
+                prep_approach_mode,
+                &prep_files,
+            )?;
+            Ok((kagami, kagami_preflight, gate_eval, diffs, shard_plan, generated_set))
         })
         .await??;
+
+    stage_diagnostics.push(kagami_preflight.diagnostic);
+    let kagami_dead = kagami_preflight.dead;
+    let kagami_similar = kagami_preflight.similar;
 
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
@@ -809,7 +829,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
     let file_manifest = build_manifest(&files, &generated_set);
     let shards_total = shard_plan.shards.len();
 
@@ -2580,6 +2599,8 @@ mod tests {
             StageDiagnostic::new("advisory_critic", "ok", ""),
             StageDiagnostic::new("xbound_critic", "ok", ""),
             StageDiagnostic::new("shard_critic_2", "ok", ""),
+            StageDiagnostic::new("kagami", "ok", "indexed 10 files"),
+            StageDiagnostic::new("static_gates", "ok", ""),
             ok_diag,
         ];
         sort_stage_diagnostics(&mut diags);
@@ -2587,6 +2608,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "static_gates",
+                "kagami",
                 "shard_critic_0",
                 "shard_critic_2",
                 "xbound_critic",
@@ -2595,6 +2618,43 @@ mod tests {
                 "falsifier_2",
                 "falsifier_10",
                 "approach",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_select_kagami_prod_paths_excludes_tests_deleted_and_generated() {
+        let mk = |path: &str, status: &str, is_test: bool| git::ChangedFile {
+            path: path.to_string(),
+            old_path: None,
+            status: status.to_string(),
+            is_test,
+            added: 10,
+            deleted: 2,
+        };
+        let files = vec![
+            mk("src/a.rs", "M", false),
+            mk("src/routes/[id]/+page.ts", "A", false),
+            mk("src/renamed.rs", "R100", false),
+            mk("src/deleted.rs", "D", false),
+            mk("src/a_test.rs", "M", true),
+            mk("src/dist/runtime.mjs", "M", false),
+            mk("Cargo.lock", "M", false),
+        ];
+        let generated_set: HashSet<String> = [
+            "src/dist/runtime.mjs".to_string(),
+            "Cargo.lock".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let selected = select_kagami_prod_paths(&files, &generated_set);
+        assert_eq!(
+            selected,
+            vec![
+                "src/a.rs".to_string(),
+                "src/routes/[id]/+page.ts".to_string(),
+                "src/renamed.rs".to_string(),
             ]
         );
     }

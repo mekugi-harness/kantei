@@ -1,6 +1,6 @@
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
-use crate::kagami::KagamiClient;
+use crate::kagami::KagamiIndex;
 use crate::types::UsageSummary;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub struct RepoReadContext {
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
-    pub kagami: KagamiClient,
+    pub kagami: KagamiIndex,
 }
 
 #[derive(Debug, Clone)]
@@ -174,14 +174,14 @@ pub fn tool_defs_for_profile(profile: ToolProfile) -> Vec<(&'static str, &'stati
         ToolProfile::FullReadOnly => vec![
             ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
             ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami. Args: { file, symbol, depth? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami at ref ('head' or 'base'). Args: { file, symbol, depth?, ref? }"),
             ("git_diff", "Unified diff between base and head, optionally scoped to one file. Args: { path? }"),
             ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
         ],
         ToolProfile::ApproachStageA => vec![
             ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
             ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami. Args: { file, symbol, depth? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami at ref ('head' or 'base'). Args: { file, symbol, depth?, ref? }"),
             ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
         ],
     }
@@ -377,7 +377,8 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
             let file = args.get("file").and_then(Value::as_str).ok_or("missing file")?;
             let symbol = args.get("symbol").and_then(Value::as_str).ok_or("missing symbol")?;
             let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
-            ctx.kagami.blast_radius(&ctx.repo, file, symbol, depth)
+            let use_base = matches!(args.get("ref").and_then(Value::as_str), Some("base"));
+            ctx.kagami.blast_radius(file, symbol, depth, use_base)
         }
         "git_diff" => {
             let path = args.get("path").and_then(Value::as_str);
