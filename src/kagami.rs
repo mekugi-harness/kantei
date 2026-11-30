@@ -434,7 +434,9 @@ pub struct KagamiDiffScope {
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
     pub has_diff_lines: bool,
     pub has_prod_code_deletions: bool,
+    pub has_code_deletions: bool,
     pub has_any_deletions: bool,
+    pub has_md_renames: bool,
 }
 
 impl KagamiDiffScope {
@@ -457,15 +459,23 @@ impl KagamiDiffScope {
                 let base_path = norm_old.unwrap_or_else(|| norm_path.clone());
                 scope.head_to_base.insert(norm_path.clone(), base_path);
             }
+            if (f.status.starts_with('R') || f.old_path.is_some())
+                && (is_markdown_path(&norm_path)
+                    || f.old_path.as_deref().is_some_and(is_markdown_path))
+            {
+                scope.has_md_renames = true;
+            }
             let file_has_deletions = f.deleted > 0 || f.status.starts_with('D');
             if file_has_deletions {
                 scope.has_any_deletions = true;
                 if !norm_path.is_empty()
-                    && !f.is_test
                     && !is_markdown_path(&norm_path)
                     && !generated_set.contains(&f.path)
                 {
-                    scope.has_prod_code_deletions = true;
+                    scope.has_code_deletions = true;
+                    if !f.is_test {
+                        scope.has_prod_code_deletions = true;
+                    }
                 }
             }
             if !norm_path.is_empty()
@@ -515,6 +525,7 @@ impl KagamiDiffScope {
             }
         }
         scope.has_prod_code_deletions = !scope.code_prod_paths.is_empty();
+        scope.has_code_deletions = !scope.code_prod_paths.is_empty();
         scope.has_any_deletions = !scope.all_changed_paths.is_empty();
         scope
     }
@@ -1714,22 +1725,8 @@ impl KagamiIndex {
             );
         }
 
-        // Run head-only passes first so lazy base builds never starve similar or boundaries.
-        let sim_budget = timeout.saturating_sub(t0.elapsed());
-        let t_sim = Instant::now();
-        let similar = if scope.code_prod_paths.is_empty() {
-            None
-        } else {
-            match index.similar_for_scope(scope, sim_budget) {
-                Ok(val) => val,
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
-            }
-        };
-        let sim_ms = t_sim.elapsed().as_millis();
-
+        // Run head-only passes first so lazy base builds never starve boundaries or similar.
+        // Boundaries run before similar because they are fast and gate cross-boundary review.
         let t_bound = Instant::now();
         let bound_budget = timeout.saturating_sub(t0.elapsed());
         let boundaries = if scope.code_prod_paths.is_empty()
@@ -1746,6 +1743,21 @@ impl KagamiIndex {
             }
         };
         let bound_ms = t_bound.elapsed().as_millis();
+
+        let sim_budget = timeout.saturating_sub(t0.elapsed());
+        let t_sim = Instant::now();
+        let similar = if scope.code_prod_paths.is_empty() {
+            None
+        } else {
+            match index.similar_for_scope(scope, sim_budget) {
+                Ok(val) => val,
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
+            }
+        };
+        let sim_ms = t_sim.elapsed().as_millis();
 
         let t_dead = Instant::now();
         let dead = if scope.code_prod_paths.is_empty() {
@@ -1964,23 +1976,27 @@ impl KagamiIndex {
                 .iter()
                 .filter_map(|s| scope.head_to_base.get(&s.file).cloned())
                 .collect();
-            if !base_exact_paths.is_empty() {
-                let base_idx = self.resolve_ref(true)?;
-                let base_report = analyze_dead(
-                    &base_idx.graph,
-                    &DeadOptions {
-                        scope: DeadScope::Prod,
-                        langs: Some(code_langs),
-                        allowlist: base_idx.allowlist.clone(),
-                        include_clusters: true,
-                        path_filter: None,
-                        exact_paths: Some(base_exact_paths),
-                        min_confidence: self.inner.options.min_confidence,
-                        kinds: DeadKinds::All,
-                    },
-                );
+            if !base_exact_paths.is_empty() || head_idx.pre_scip_dead_counts.is_some() {
+                let mut base_counts = if base_exact_paths.is_empty() {
+                    HashMap::new()
+                } else {
+                    let base_idx = self.resolve_ref(true)?;
+                    let base_report = analyze_dead(
+                        &base_idx.graph,
+                        &DeadOptions {
+                            scope: DeadScope::Prod,
+                            langs: Some(code_langs),
+                            allowlist: base_idx.allowlist.clone(),
+                            include_clusters: true,
+                            path_filter: None,
+                            exact_paths: Some(base_exact_paths),
+                            min_confidence: self.inner.options.min_confidence,
+                            kinds: DeadKinds::All,
+                        },
+                    );
+                    dead_key_counts(&base_idx.graph, &base_report.symbols)
+                };
                 let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
-                let mut base_counts = dead_key_counts(&base_idx.graph, &base_report.symbols);
                 let filtered = filter_newly_dead(
                     report.symbols,
                     &head_mod_scopes,
@@ -2037,10 +2053,11 @@ impl KagamiIndex {
         if has_config_or_ignore_drift(&scope.all_changed_paths, &head_idx.allowlist_path) {
             return Ok(UnchangedDeadOutcome::Skipped);
         }
-        // Check remaining preflight budget BEFORE calling resolve_ref(true) so a tight preflight
+        // Skip optional unchanged-file orphan scan if preflight budget is exhausted,
+        // and check remaining budget BEFORE calling resolve_ref(true) so a tight preflight
         // never poisons the shared base OnceLock for later Code Mode base queries.
-        if self.inner.base.get().is_none()
-            && (remaining.is_zero() || remaining.as_millis() <= head_idx.build_ms)
+        if remaining.is_zero()
+            || (self.inner.base.get().is_none() && remaining.as_millis() <= head_idx.build_ms)
         {
             return Ok(UnchangedDeadOutcome::Skipped);
         }
@@ -2112,6 +2129,51 @@ impl KagamiIndex {
         // Map every prod symbol in base by its DeadKey so we verify existence in base and
         // seed the reverse BFS directly from base_idx.graph without extra git I/O.
         let base_id_mod_scopes = symbol_id_mod_scopes(&base_idx.graph);
+        let base_to_head: HashMap<&str, &str> = scope
+            .head_to_base
+            .iter()
+            .map(|(h, b)| (b.as_str(), h.as_str()))
+            .collect();
+        // Track (caller_key, callee_key) edges that still exist in head so if a modified wrapper
+        // still calls an orphaned helper (and became dead itself), BFS traverses through the
+        // wrapper to cite the actual deleted call site rather than stopping at the wrapper.
+        let head_id_mod_scopes = symbol_id_mod_scopes(&head_idx.graph);
+        let mut head_live_edges: HashSet<(DeadKey, DeadKey)> = HashSet::new();
+        for edge in &head_idx.graph.edges {
+            if edge.kind == EdgeKind::EnvRef || edge.kind == EdgeKind::DocRef {
+                continue;
+            }
+            let (Some(src), Some(dst)) = (
+                head_idx.graph.symbols.get(&edge.from),
+                head_idx.graph.symbols.get(&edge.to),
+            ) else {
+                continue;
+            };
+            if src.is_test || !scope.all_changed_paths.contains(&src.file) {
+                continue;
+            }
+            let src_key = (
+                src.file.clone(),
+                head_id_mod_scopes
+                    .get(src.id.as_str())
+                    .copied()
+                    .unwrap_or("")
+                    .to_string(),
+                src.qualified_name.clone(),
+                src.kind,
+            );
+            let dst_key = (
+                dst.file.clone(),
+                head_id_mod_scopes
+                    .get(dst.id.as_str())
+                    .copied()
+                    .unwrap_or("")
+                    .to_string(),
+                dst.qualified_name.clone(),
+                dst.kind,
+            );
+            head_live_edges.insert((src_key, dst_key));
+        }
         let mut base_syms_by_key: HashMap<DeadKey, Vec<&str>> = HashMap::new();
         for sym in base_idx.graph.symbols.values() {
             if sym.is_test || sym.lang == Language::Markdown {
@@ -2211,7 +2273,46 @@ impl KagamiIndex {
                         (None, Some(lbl)) => Some(lbl.to_string()),
                         (None, None) => None,
                     };
-                    if scope.all_changed_paths.contains(&pred.file) {
+                    let pred_mod = base_id_mod_scopes
+                        .get(pred_id)
+                        .copied()
+                        .unwrap_or("")
+                        .to_string();
+                    let pred_head_file = base_to_head
+                        .get(pred.file.as_str())
+                        .copied()
+                        .unwrap_or(pred.file.as_str());
+                    let pred_head_key = (
+                        pred_head_file.to_string(),
+                        pred_mod,
+                        pred.qualified_name.clone(),
+                        pred.kind,
+                    );
+                    let curr_head_key = base_idx.graph.symbols.get(curr_id).map(|curr| {
+                        let curr_mod = base_id_mod_scopes
+                            .get(curr_id)
+                            .copied()
+                            .unwrap_or("")
+                            .to_string();
+                        let curr_head_file = base_to_head
+                            .get(curr.file.as_str())
+                            .copied()
+                            .unwrap_or(curr.file.as_str());
+                        (
+                            curr_head_file.to_string(),
+                            curr_mod,
+                            curr.qualified_name.clone(),
+                            curr.kind,
+                        )
+                    });
+                    let retained_in_dead_changed_caller = scope
+                        .all_changed_paths
+                        .contains(&pred.file)
+                        && head_dead_keys.contains(&pred_head_key)
+                        && curr_head_key
+                            .as_ref()
+                            .is_some_and(|ck| head_live_edges.contains(&(pred_head_key.clone(), ck.clone())));
+                    if scope.all_changed_paths.contains(&pred.file) && !retained_in_dead_changed_caller {
                         callers.push(FormerCallerInDiff {
                             file: pred.file.clone(),
                             symbol: pred.qualified_name.clone(),
@@ -2221,19 +2322,8 @@ impl KagamiIndex {
                         continue;
                     }
                     if !visited.contains(pred_id) {
-                        let pred_mod = base_id_mod_scopes
-                            .get(pred_id)
-                            .copied()
-                            .unwrap_or("")
-                            .to_string();
-                        let pred_key = (
-                            pred.file.clone(),
-                            pred_mod,
-                            pred.qualified_name.clone(),
-                            pred.kind,
-                        );
-                        // Expand intermediate unchanged nodes ONLY if they are also dead in head.
-                        if head_dead_keys.contains(&pred_key) {
+                        // Expand intermediate nodes ONLY if they are also dead in head.
+                        if head_dead_keys.contains(&pred_head_key) {
                             visited.insert(pred_id);
                             let inter_via = match next_via {
                                 Some(prev) => Some(format!("{prev} <- {}", pred.qualified_name)),
@@ -2367,9 +2457,9 @@ impl KagamiIndex {
                             &d.symbol,
                             &scope.all_changed_paths,
                         ))
-                    || (is_diff && scope.has_prod_code_deletions && d.reason == "stale_ref")
+                    || (is_diff && scope.has_code_deletions && d.reason == "stale_ref")
                     || (any_md_changed
-                        && scope.has_any_deletions
+                        && (scope.has_any_deletions || scope.has_md_renames)
                         && (d.reason == "unreferenced" || d.reason == "unreachable_cluster"))
             })
             .collect();
@@ -2494,12 +2584,21 @@ impl KagamiIndex {
             return Ok(Some(Value::Array(Vec::new())));
         }
         let indexed = self.resolve_ref(false)?;
-        let all_funcs: Vec<_> = indexed
+        let mut all_funcs: Vec<_> = indexed
             .graph
             .extracts
             .iter()
             .flat_map(|e| e.ir_funcs.iter().cloned())
             .collect();
+        // Partition hunk-touched functions ahead of untouched functions so Kagami's large-bucket
+        // sampler (>64 identical functions, first 32 focused) always prioritizes changed hunks.
+        all_funcs.sort_by_key(|func| {
+            let touched = scope
+                .changed_lines_by_file
+                .get(&func.file)
+                .is_some_and(|lines| lines.overlaps_span(func.span.start_line, func.span.end_line));
+            !touched
+        });
         let opts = SimilarOptions {
             min_similarity: self.inner.options.min_similarity,
             cross_lang: self.inner.options.cross_lang_similar,
@@ -5888,6 +5987,138 @@ struct PreexistingDeadType {
         assert!(
             idx.inner.base.get().is_none(),
             "additive PR with brand-new file and pre-existing stale_ref/orphan docs must not eagerly build base"
+        );
+    }
+
+    #[test]
+    fn test_review_fixes_edited_wrapper_chain_large_bucket_and_doc_edge_cases() {
+        // 1. Edited wrapper still calling unchanged leaf traverses through wrapper to cite main
+        let repo = TempGitRepo::new("edited-wrapper");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write("src/leaf.rs", "pub fn leaf() -> i32 { 42 }\n");
+        repo.write(
+            "src/wrap.rs",
+            "use crate::leaf;\npub fn wrap() -> i32 { leaf::leaf() }\n",
+        );
+        repo.write(
+            "src/main.rs",
+            "mod leaf;\nmod wrap;\nfn main() { let _ = wrap::wrap(); }\n",
+        );
+        let base_sha = repo.commit_all("base");
+
+        // main stops calling wrap; wrap is also edited (comment) but still calls leaf
+        repo.write(
+            "src/wrap.rs",
+            "use crate::leaf;\n// tweaked comment\npub fn wrap() -> i32 { leaf::leaf() }\n",
+        );
+        repo.write("src/main.rs", "mod leaf;\nmod wrap;\nfn main() {}\n");
+        let head_sha = repo.commit_all("remove main->wrap and edit wrap");
+
+        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let (_idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let unchanged = preflight.unchanged_dead.expect("leaf must be surfaced");
+        let leaf_sym = unchanged["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["symbol"] == "leaf")
+            .expect("leaf present");
+        let callers = leaf_sym["former_callers_in_diff"].as_array().unwrap();
+        assert!(
+            callers.iter().any(|c| c["file"] == "src/main.rs" && c["symbol"] == "main"),
+            "must traverse through edited dead wrapper to cite src/main.rs::main; got {callers:?}"
+        );
+
+        // 2. Large-bucket (>64 identical helpers) still surfaces 66th appended copy
+        let bucket_repo = TempGitRepo::new("large-bucket-similar");
+        bucket_repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let mut many = String::new();
+        for i in 0..65 {
+            many.push_str(&format!(
+                "pub fn dup_{i}(x: i32, y: i32) -> i32 {{\n    let mut acc = x;\n    for k in 0..y {{\n        if k % 2 == 0 {{\n            acc += k * 3;\n        }} else {{\n            acc -= k;\n        }}\n    }}\n    acc + 1\n}}\n\n"
+            ));
+        }
+        bucket_repo.write("src/big.rs", &many);
+        bucket_repo.write("src/main.rs", "mod big;\nfn main() { let _ = big::dup_0(1, 2); }\n");
+        let b_base = bucket_repo.commit_all("base 65 copies");
+
+        many.push_str(
+            "pub fn dup_65_new(x: i32, y: i32) -> i32 {\n    let mut acc = x;\n    for k in 0..y {\n        if k % 2 == 0 {\n            acc += k * 3;\n        } else {\n            acc -= k;\n        }\n    }\n    acc + 1\n}\n",
+        );
+        bucket_repo.write("src/big.rs", &many);
+        let b_head = bucket_repo.commit_all("append 66th copy");
+        let b_files = crate::git::changed_files(bucket_repo.path(), &b_base, &b_head).unwrap();
+        let b_diffs = crate::git::diff_by_file(bucket_repo.path(), &b_base, &b_head).unwrap();
+        let b_scope =
+            KagamiDiffScope::from_changed_files(&b_files, &HashSet::new()).with_diffs(&b_diffs);
+        let (_b_idx, b_preflight) = KagamiIndex::build(
+            bucket_repo.path().to_path_buf(),
+            b_head,
+            b_base,
+            &b_scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let b_pairs = b_preflight
+            .similar
+            .expect("similar present")
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert!(
+            b_pairs
+                .iter()
+                .any(|p| p["symbol_a"] == "dup_65_new" || p["symbol_b"] == "dup_65_new"),
+            "66th appended copy must not be dropped by >64 bucket sampling; got {b_pairs:?}"
+        );
+
+        // 3. Pure Markdown index rename (R100, 0 deleted lines) still detects orphaned linked page
+        let md_repo = TempGitRepo::new("md-index-rename");
+        md_repo.write("docs/index.md", "# Index\nSee [Setup](setup.md).\n");
+        md_repo.write("docs/setup.md", "# Setup\nInstall instructions.\n");
+        let m_base = md_repo.commit_all("base docs");
+        md_repo.git(&["mv", "docs/index.md", "docs/overview.md"]);
+        let m_head = md_repo.commit_all("rename index.md to overview.md");
+        let m_files = crate::git::changed_files(md_repo.path(), &m_base, &m_head).unwrap();
+        let m_diffs = crate::git::diff_by_file(md_repo.path(), &m_base, &m_head).unwrap();
+        let m_scope =
+            KagamiDiffScope::from_changed_files(&m_files, &HashSet::new()).with_diffs(&m_diffs);
+        assert!(m_scope.has_md_renames);
+        let (_m_idx, m_preflight) = KagamiIndex::build(
+            md_repo.path().to_path_buf(),
+            m_head,
+            m_base,
+            &m_scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let doc_diag = m_preflight
+            .doc_diagnostics
+            .expect("renamed index must trigger orphan doc diagnostics");
+        let doc_files: Vec<&str> = doc_diag["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["file"].as_str())
+            .collect();
+        assert!(
+            doc_files.contains(&"docs/setup.md"),
+            "docs/setup.md must be flagged as orphaned after docs/index.md rename; got {doc_files:?}"
         );
     }
 }
