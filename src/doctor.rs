@@ -84,7 +84,6 @@ pub fn run_doctor(repo: &Path, backend: Option<Backend>, claude_bin: Option<&str
         }
     }
 
-    checks.push(check_kagami());
     checks.push(check_docker());
 
     let browser = ui::preflight_browser(repo);
@@ -351,32 +350,6 @@ fn check_auth_claude(exe: Option<&Path>) -> DoctorCheck {
     }
 }
 
-fn check_kagami() -> DoctorCheck {
-    match Command::new("kagami").arg("--version").output() {
-        Ok(out) if out.status.success() => DoctorCheck {
-            name: "kagami".to_string(),
-            passed: true,
-            detail: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            remediation: None,
-        },
-        Ok(out) => DoctorCheck {
-            name: "kagami".to_string(),
-            passed: false,
-            detail: format!(
-                "kagami --version failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            remediation: Some("Reinstall kagami and ensure it is executable on PATH".to_string()),
-        },
-        Err(e) => DoctorCheck {
-            name: "kagami".to_string(),
-            passed: false,
-            detail: format!("kagami not found: {e}"),
-            remediation: Some("Install kagami and ensure it is on PATH".to_string()),
-        },
-    }
-}
-
 fn check_docker() -> DoctorCheck {
     let ver = match Command::new("docker").arg("--version").output() {
         Ok(out) if out.status.success() => {
@@ -504,7 +477,6 @@ mod tests {
             mk_check("claude_bin", false),
             mk_check("auth_claude", false),
             mk_check("auth", true),
-            mk_check("kagami", true),
             mk_check("docker", true),
         ];
         assert!(compute_doctor_ok(&only_openai, None));
@@ -517,7 +489,6 @@ mod tests {
             mk_check("claude_bin", true),
             mk_check("auth_claude", true),
             mk_check("auth", true),
-            mk_check("kagami", true),
             mk_check("docker", true),
         ];
         assert!(compute_doctor_ok(&only_claude, None));
@@ -530,7 +501,6 @@ mod tests {
             mk_check("claude_bin", true),
             mk_check("auth_claude", false),
             mk_check("auth", false),
-            mk_check("kagami", true),
             mk_check("docker", true),
         ];
         assert!(!compute_doctor_ok(&neither, None));
@@ -564,7 +534,7 @@ mod tests {
         assert!(decoded.checks.iter().any(|c| c.name == "claude_bin"));
         assert!(decoded.checks.iter().any(|c| c.name == "auth_claude"));
         assert!(decoded.checks.iter().any(|c| c.name == "auth"));
-        assert!(decoded.checks.iter().any(|c| c.name == "kagami"));
+        assert!(!decoded.checks.iter().any(|c| c.name == "kagami"));
         assert!(decoded.checks.iter().any(|c| c.name == "docker"));
         assert!(decoded.checks.iter().any(|c| c.name == "playwright_core"));
         assert!(decoded.checks.iter().any(|c| c.name == "chromium_binary"));

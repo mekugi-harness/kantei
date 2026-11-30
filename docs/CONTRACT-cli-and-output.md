@@ -14,7 +14,6 @@ kantei run [options]
 - `--head <ref>`: Head git ref for comparison (default: `HEAD`).
 - `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
 - `--decision-log <path>`: Optional path to persist and read prior-round accepted trade-offs and resolved/dismissed findings (prevents multi-push self-contradiction).
-- `--kagami-bin <path>`: Optional path to `kagami` binary for cross-language blast-radius, dead-code, and similarity context (auto-detected on `PATH` if omitted).
 - `--format <json|markdown>`: Output format (default: `json`).
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
@@ -33,7 +32,7 @@ kantei run [options]
 - `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
 
 ### Side-Effect Guarantees
-- `kantei run` is **read-only** with respect to the user's working tree and git index.
+- `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).
 - When `--verify-repro` executes tests, it must operate inside an isolated temporary worktree and remove it on exit.
 - When `--decision-log` is provided, only that explicit state file is updated.
 
@@ -150,7 +149,7 @@ kantei run [options]
     "excluded_generated_files": [],
     "stage_diagnostics": [
       {
-        "stage": "shard_critic_0 | xbound_critic | advisory_critic | subtractive_auditor | falsifier_0 | approach",
+        "stage": "static_gates | kagami | shard_critic_0 | xbound_critic | advisory_critic | subtractive_auditor | falsifier_0 | approach",
         "status": "ok | error | skipped",
         "message": "",
         "input_tokens": 12000,

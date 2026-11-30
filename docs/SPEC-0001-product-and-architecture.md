@@ -26,7 +26,7 @@ Adversarial LLM code review frequently degrades codebases over 1–3 rounds by i
 
 ### Non-Goals
 - **Replacing deterministic tooling:** Style, formatting, type errors, and standard lint rules belong in static gates run before LLM stages.
-- **Living inside `kagami`:** `kagami` is a pure, offline, deterministic Rust static analyzer (polyglot blast radius, dead code, canonical-IR similarity). `kantei` stays a **separate repository** that consumes `kagami --format json` as a static-analysis backend, keeping LLM orchestration, prompts, provider keys, review-round state, and worktree repro execution completely out of `kagami`.
+- **Living inside `kagami`:** `kagami` is a pure, offline, deterministic Rust static analyzer (polyglot blast radius, dead code, canonical-IR similarity). `kantei` stays a **separate repository** that embeds `kagami` as a Rust library dependency (`default-features = false`), indexing pinned git refs (`head_sha`/`base_sha`) in memory while keeping LLM orchestration, prompts, provider keys, review-round state, and worktree repro execution completely out of `kagami`.
 - **Tight coupling to a single agent loop:** The harness runs standalone via CLI so it stays free of coder session bias and can be evaluated independently.
 - **Unbounded autonomous fix loops:** Multi-round self-fixing spirals cause oscillation and bloat; fix loops are capped and opt-in.
 - **Auto-merging PRs:** The harness emits verdicts and evidence; merge authority remains external.
@@ -46,8 +46,8 @@ Each stage runs in a fresh context with a narrow, counter-balanced mandate:
    - Runs repository-configured linters, typecheckers, tests, and race detectors first.
    - *Rationale:* Prevents LLM reviewers from wasting budget or inventing workarounds for deterministically catchable issues.
 
-2. **Boundary-Aware Context Assembly (via `kagami`)**
-   - Extracts changed symbols from `base..head` and queries `kagami` (`blast-radius --format json`, `dead --format json`, `similar --format json`) to assemble callers, callees, cross-language `WireContract`/`ExecTarget`/`EnvKey` bridges, newly unreachable code, and newly introduced near-duplicate helpers.
+2. **Boundary-Aware Context Assembly (via embedded `kagami`)**
+   - Indexes pinned git refs (`head_sha`, and lazily `base_sha`) in memory and queries `kagami` (`blast-radius`, `dead`, `similar`) to assemble callers, callees, cross-language `WireContract`/`ExecTarget`/`EnvKey` bridges, newly unreachable code, and newly introduced near-duplicate helpers without touching the working tree.
    - Attaches explicit PR scope metadata (PR intent, non-goals, intentional deprecations, stacked-PR boundaries) and any persisted prior-round decision log.
    - *Rationale:* In the 616-thread `mekugi` audit, `cross_file_contract` achieved a 69.8% valid-bug rate (6.4% noise), while missing stacked-PR context drove a large share of false positives.
 

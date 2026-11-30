@@ -34,7 +34,7 @@ struct Cli { #[command(subcommand)] command: Commands }
 enum Commands {
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
-    /// Check host prerequisites (git, bun, auth, kagami, docker, Playwright/Chromium)
+    /// Check host prerequisites (git, bun, auth, docker, Playwright/Chromium)
     Doctor {
         /// Output format for the diagnostics report
         #[arg(long, value_enum, default_value = "markdown")]
@@ -68,9 +68,6 @@ struct RunArgs {
     /// Path to the JSON decision log persisting prior-round trade-offs and findings
     #[arg(long)]
     decision_log: Option<PathBuf>,
-    /// Path to the kagami binary for static analysis context (auto-detected on PATH if omitted)
-    #[arg(long)]
-    kagami_bin: Option<String>,
     /// Output format for the review report
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
@@ -232,7 +229,7 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, pr_context, decision_log, kagami_bin, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin } = *args;
+            let RunArgs { repo, base, head, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin } = *args;
             let backend: Backend = backend.into();
             let (model, thinking_effort, service_tier) = match resolve_run_settings(backend, model, thinking_effort, service_tier) {
                 Ok(v) => v,
@@ -250,7 +247,7 @@ async fn main() -> ExitCode {
                 ApproachMode::Auto
             };
             let opts = RunOptions {
-                repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log, kagami_bin,
+                repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log,
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
@@ -518,6 +515,7 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "doctor", "--ui"]).is_err());
         assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--backend", "claude", "--claude-bin", "/usr/bin/claude"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
     }
 
     #[test]

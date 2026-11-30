@@ -31,7 +31,6 @@ Defaults: `--format markdown`, `--repo .`. When `--backend` is omitted, `doctor`
 | `claude_bin` | `claude --version` succeeds via `--claude-bin`, `CLAUDE_CODE_EXECUTABLE`, or `PATH` | Install Claude Code CLI or pass `--claude-bin` |
 | `auth_claude` | `ANTHROPIC_API_KEY`, cloud provider env, or `claude auth status` logged in (never prints tokens/secrets) | Run `claude auth login` or export `ANTHROPIC_API_KEY` |
 | `auth` | Omitted `--backend` only: passes when `openai` is ready OR `claude` (`claude_bin` + `auth_claude`) is ready | Configure either OpenAI or Claude auth |
-| `kagami` | `kagami --version` succeeds | Install `kagami` on `PATH` |
 | `docker` | `docker --version` + daemon reachable via `docker info` | Install Docker and start the daemon |
 | `playwright_core` | `playwright-core` resolvable from Bun | `npm install -D playwright-core && npx playwright install chromium && npx playwright install-deps chromium` |
 | `chromium_binary` | Chromium executable path from `playwright-core` exists on disk | `npx playwright install chromium && npx playwright install-deps chromium` |

@@ -6,8 +6,10 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+kagami = { git = "https://github.com/mekugi-harness/kagami", tag = "v0.6.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
-toml = "0.8"
+toml = "0.9"
