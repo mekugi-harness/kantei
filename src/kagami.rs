@@ -113,10 +113,21 @@ impl KagamiAnalysisOptions {
         cfg: &KanteiKagamiConfig,
         cli_scip_files: &[PathBuf],
     ) -> Self {
+        #[derive(Hash, PartialEq, Eq)]
+        enum ScipDedupKey {
+            Canonical(PathBuf),
+            Raw(std::ffi::OsString),
+        }
+
         let repo_root = resolve_git_toplevel(repo).unwrap_or_else(|| repo.to_path_buf());
-        let dedup_key = |p: &Path| -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) };
+        let dedup_key = |p: &Path| -> ScipDedupKey {
+            match std::fs::canonicalize(p) {
+                Ok(c) => ScipDedupKey::Canonical(c),
+                Err(_) => ScipDedupKey::Raw(p.as_os_str().to_os_string()),
+            }
+        };
         let mut scip_files: Vec<ScipSource> = Vec::new();
-        let mut seen_idx: HashMap<PathBuf, usize> = HashMap::new();
+        let mut seen_idx: HashMap<ScipDedupKey, usize> = HashMap::new();
         for raw in &cfg.scip_files {
             let p = PathBuf::from(raw);
             let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
@@ -132,8 +143,11 @@ impl KagamiAnalysisOptions {
         for p in cli_scip_files {
             let key = dedup_key(p);
             if let Some(&idx) = seen_idx.get(&key) {
-                // Explicit operator CLI --scip takes precedence over PR config confinement.
-                scip_files[idx].repo_confined = false;
+                // Explicit operator CLI --scip replaces any matching PR config entry.
+                scip_files[idx] = ScipSource {
+                    path: p.clone(),
+                    repo_confined: false,
+                };
             } else {
                 seen_idx.insert(key, scip_files.len());
                 scip_files.push(ScipSource {
@@ -2775,32 +2789,41 @@ struct PreexistingDeadType {
     fn test_analysis_options_merges_config_and_cli_scip_paths() {
         let repo = TempGitRepo::new("opts-merge");
         repo.write("src/main.rs", "fn main() {}\n");
+        repo.write("target/a.scip", "{}");
         let _ = repo.commit_all("init");
         let subdir = repo.path().join("src");
         let cfg = KanteiKagamiConfig {
-            scip_files: vec!["target/a.scip".to_string()],
+            scip_files: vec![
+                "target/a.scip".to_string(),
+                "target/a.scip/".to_string(),
+            ],
             min_confidence: Confidence::Exact,
             cross_lang_similar: true,
             min_similarity: 0.92,
         };
-        let root_a = resolve_git_toplevel(&subdir)
-            .unwrap()
-            .join("target/a.scip");
+        let toplevel = resolve_git_toplevel(&subdir).unwrap();
+        let cli_a_alias = toplevel.join("target").join(".").join("a.scip");
         let cli_b = PathBuf::from("/tmp/b.scip.json");
         let opts = KagamiAnalysisOptions::from_config_and_cli(
             &subdir,
             &cfg,
-            &[root_a.clone(), cli_b.clone()],
+            &[cli_a_alias.clone(), cli_b.clone()],
         );
         assert_eq!(opts.min_confidence, Confidence::Exact);
         assert!(opts.cross_lang_similar);
         assert_eq!(opts.min_similarity, 0.92);
+        // Existing target/a.scip deduplicates with its CLI alias (retaining the CLI path & policy),
+        // while the malformed trailing-slash config entry remains separate and does not swallow CLI a.scip.
         assert_eq!(
             opts.scip_files,
             vec![
                 ScipSource {
-                    path: root_a,
+                    path: cli_a_alias,
                     repo_confined: false,
+                },
+                ScipSource {
+                    path: toplevel.join("target/a.scip/"),
+                    repo_confined: true,
                 },
                 ScipSource {
                     path: cli_b,
