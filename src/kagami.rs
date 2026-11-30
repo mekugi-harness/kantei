@@ -27,6 +27,12 @@ pub const DEFAULT_KAGAMI_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PARSE_TIMEOUT_MICROS: u64 = 2_000_000;
 const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const SIMILAR_LIMIT: usize = 15;
+const DEAD_ROW_LIMIT: usize = 25;
+const DOC_DIAGNOSTICS_ROW_LIMIT: usize = 25;
+const UNCHANGED_DEAD_LIMIT: usize = 10;
+const UNCHANGED_DEAD_CIRCUIT_BREAKER: usize = 25;
+const UNCHANGED_DEAD_BFS_MAX_DEPTH: usize = 6;
+const UNCHANGED_DEAD_MAX_CALLERS: usize = 5;
 const MAX_BLAST_ANALYSIS_SYMBOLS: usize = 200;
 const MAX_BOUNDARY_SUMMARY_SYMBOLS: usize = 30;
 const MAX_BOUNDARY_EXTERNAL_FILES: usize = 8;
@@ -426,6 +432,9 @@ pub struct KagamiDiffScope {
     pub all_changed_paths: HashSet<String>,
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
+    pub has_diff_lines: bool,
+    pub has_prod_code_deletions: bool,
+    pub has_any_deletions: bool,
 }
 
 impl KagamiDiffScope {
@@ -448,6 +457,17 @@ impl KagamiDiffScope {
                 let base_path = norm_old.unwrap_or_else(|| norm_path.clone());
                 scope.head_to_base.insert(norm_path.clone(), base_path);
             }
+            let file_has_deletions = f.deleted > 0 || f.status.starts_with('D');
+            if file_has_deletions {
+                scope.has_any_deletions = true;
+                if !norm_path.is_empty()
+                    && !f.is_test
+                    && !is_markdown_path(&norm_path)
+                    && !generated_set.contains(&f.path)
+                {
+                    scope.has_prod_code_deletions = true;
+                }
+            }
             if !norm_path.is_empty()
                 && !f.is_test
                 && !f.status.starts_with('D')
@@ -464,6 +484,7 @@ impl KagamiDiffScope {
     }
 
     pub fn with_diffs(mut self, diffs: &HashMap<String, String>) -> Self {
+        self.has_diff_lines = true;
         for (raw_path, diff_text) in diffs {
             let norm = normalize_path(raw_path);
             if norm.is_empty() {
@@ -493,6 +514,8 @@ impl KagamiDiffScope {
                 scope.code_prod_paths.push(norm);
             }
         }
+        scope.has_prod_code_deletions = !scope.code_prod_paths.is_empty();
+        scope.has_any_deletions = !scope.all_changed_paths.is_empty();
         scope
     }
 }
@@ -527,19 +550,56 @@ impl BlastQuery {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FormerCallerInDiff {
+    pub file: String,
+    pub symbol: String,
+    pub base_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnchangedDeadSymbol {
+    #[serde(flatten)]
+    pub dead: DeadSymbol,
+    pub former_callers_in_diff: Vec<FormerCallerInDiff>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnchangedDeadReport {
+    pub total_unchanged_dead: usize,
+    pub unreferenced: usize,
+    pub unreachable_clusters: usize,
+    pub symbols: Vec<UnchangedDeadSymbol>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+enum UnchangedDeadOutcome {
+    Skipped,
+    Suppressed { raw_count: usize },
+    Report(Value),
+}
+
 #[derive(Debug, Clone)]
 pub struct KagamiPreflight {
     pub dead: Option<Value>,
+    pub unchanged_dead: Option<Value>,
     pub doc_diagnostics: Option<Value>,
     pub similar: Option<Value>,
     pub boundaries: Option<ChangedBoundarySummary>,
     pub diagnostic: StageDiagnostic,
 }
 
+type DeadKey = (String, String, String, SymbolKind);
+
 struct IndexedRef {
     graph: Arc<CodeGraph>,
     known_paths: HashSet<String>,
     allowlist: HashSet<String>,
+    allowlist_path: String,
+    pre_scip_dead_counts: Option<HashMap<DeadKey, usize>>,
     files_indexed: usize,
     build_ms: u128,
     scip_edges_applied: usize,
@@ -1091,6 +1151,7 @@ fn build_indexed_ref(
     git_ref: &str,
     focus_paths: &HashSet<String>,
     scip_files: &[ScipSource],
+    min_confidence: Confidence,
     timeout: Duration,
 ) -> Result<Arc<IndexedRef>, String> {
     let t0 = Instant::now();
@@ -1238,6 +1299,24 @@ fn build_indexed_ref(
             parse_timeout_micros,
         };
         let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
+        let pre_scip_counts_candidate = if !scip_files.is_empty() {
+            let pre_report = analyze_dead(
+                &graph,
+                &DeadOptions {
+                    scope: DeadScope::Prod,
+                    langs: Some(non_markdown_langs()),
+                    allowlist: allowlist.clone(),
+                    include_clusters: true,
+                    path_filter: None,
+                    exact_paths: None,
+                    min_confidence,
+                    kinds: DeadKinds::All,
+                },
+            );
+            Some(dead_key_counts(&graph, &pre_report.symbols))
+        } else {
+            None
+        };
         let mut scip_edges_applied = 0usize;
         let mut scip_errors = Vec::new();
         for scip_source in scip_files {
@@ -1258,11 +1337,18 @@ fn build_indexed_ref(
                 }
             }
         }
+        let pre_scip_dead_counts = if scip_edges_applied > 0 {
+            pre_scip_counts_candidate
+        } else {
+            None
+        };
         let files_indexed = graph.extracts.len();
         Ok(Arc::new(IndexedRef {
             graph: Arc::new(graph),
             known_paths,
             allowlist,
+            allowlist_path: allowlist_rel,
+            pre_scip_dead_counts,
             files_indexed,
             build_ms: t0.elapsed().as_millis(),
             scip_edges_applied,
@@ -1342,6 +1428,95 @@ fn dead_symbol_mod_scope(
         ))
         .cloned()
         .unwrap_or_default()
+}
+
+fn dead_key_counts(graph: &CodeGraph, symbols: &[DeadSymbol]) -> HashMap<DeadKey, usize> {
+    let mod_scopes = dead_mod_scope_map(graph);
+    let mut counts: HashMap<DeadKey, usize> = HashMap::new();
+    for s in symbols {
+        let mod_scope = dead_symbol_mod_scope(&mod_scopes, s);
+        *counts
+            .entry((s.file.clone(), mod_scope, s.symbol.clone(), s.kind))
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+fn filter_newly_dead<F>(
+    post_symbols: Vec<DeadSymbol>,
+    head_mod_scopes: &HashMap<(String, String, SymbolKind, usize, usize), String>,
+    base_counts: &mut HashMap<DeadKey, usize>,
+    pre_scip_counts: Option<&HashMap<DeadKey, usize>>,
+    map_head_file_to_base: F,
+) -> Vec<DeadSymbol>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(pre_map) = pre_scip_counts {
+        let mut newly_dead_pre: HashMap<DeadKey, usize> = HashMap::new();
+        for (head_key, &pre_count) in pre_map {
+            let net = match map_head_file_to_base(&head_key.0) {
+                Some(base_file) => {
+                    let base_key = (
+                        base_file,
+                        head_key.1.clone(),
+                        head_key.2.clone(),
+                        head_key.3,
+                    );
+                    let base_c = base_counts.get(&base_key).copied().unwrap_or(0);
+                    pre_count.saturating_sub(base_c)
+                }
+                None => pre_count,
+            };
+            if net > 0 {
+                newly_dead_pre.insert(head_key.clone(), net);
+            }
+        }
+        post_symbols
+            .into_iter()
+            .filter(|sym| {
+                let mod_scope = dead_symbol_mod_scope(head_mod_scopes, sym);
+                let key = (sym.file.clone(), mod_scope, sym.symbol.clone(), sym.kind);
+                if let Some(count) = newly_dead_pre.get_mut(&key)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    } else {
+        post_symbols
+            .into_iter()
+            .filter(|sym| {
+                let mod_scope = dead_symbol_mod_scope(head_mod_scopes, sym);
+                let is_preexisting = map_head_file_to_base(&sym.file).is_some_and(|base_file| {
+                    let key = (base_file, mod_scope, sym.symbol.clone(), sym.kind);
+                    if let Some(count) = base_counts.get_mut(&key)
+                        && *count > 0
+                    {
+                        *count -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                !is_preexisting
+            })
+            .collect()
+    }
+}
+
+fn dead_reason_rank(reason: &str) -> u8 {
+    if reason == "unreachable_cluster" { 1 } else { 0 }
+}
+
+fn has_config_or_ignore_drift(changed: &HashSet<String>, allowlist_path: &str) -> bool {
+    changed.contains(".kagami.toml")
+        || changed.contains(allowlist_path)
+        || changed.iter().any(|p| is_dot_ignore_file(p))
 }
 
 fn resolve_doc_target_path(doc_file: &str, raw_target: &str) -> String {
@@ -1454,6 +1629,7 @@ impl KagamiIndex {
             &head_sha,
             &focus_set,
             &options.scip_files,
+            options.min_confidence,
             timeout,
         );
         let index = Self {
@@ -1482,6 +1658,7 @@ impl KagamiIndex {
                     index,
                     KagamiPreflight {
                         dead: None,
+                        unchanged_dead: None,
                         doc_diagnostics: None,
                         similar: None,
                         boundaries: None,
@@ -1528,6 +1705,7 @@ impl KagamiIndex {
                 index,
                 KagamiPreflight {
                     dead: None,
+                    unchanged_dead: None,
                     doc_diagnostics: None,
                     similar: None,
                     boundaries: None,
@@ -1536,11 +1714,13 @@ impl KagamiIndex {
             );
         }
 
-        let t_dead = Instant::now();
-        let dead = if scope.code_prod_paths.is_empty() {
+        // Run head-only passes first so lazy base builds never starve similar or boundaries.
+        let sim_budget = timeout.saturating_sub(t0.elapsed());
+        let t_sim = Instant::now();
+        let similar = if scope.code_prod_paths.is_empty() {
             None
         } else {
-            match index.dead_for_scope(scope) {
+            match index.similar_for_scope(scope, sim_budget) {
                 Ok(val) => val,
                 Err(err) => {
                     errors.push(err);
@@ -1548,17 +1728,7 @@ impl KagamiIndex {
                 }
             }
         };
-        let dead_ms = t_dead.elapsed().as_millis();
-
-        let t_docs = Instant::now();
-        let doc_diagnostics = match index.doc_diagnostics_for_scope(scope) {
-            Ok(val) => val,
-            Err(err) => {
-                errors.push(err);
-                None
-            }
-        };
-        let doc_ms = t_docs.elapsed().as_millis();
+        let sim_ms = t_sim.elapsed().as_millis();
 
         let t_bound = Instant::now();
         let bound_budget = timeout.saturating_sub(t0.elapsed());
@@ -1577,12 +1747,11 @@ impl KagamiIndex {
         };
         let bound_ms = t_bound.elapsed().as_millis();
 
-        let sim_budget = timeout.saturating_sub(t0.elapsed());
-        let t_sim = Instant::now();
-        let similar = if scope.code_prod_paths.is_empty() {
+        let t_dead = Instant::now();
+        let dead = if scope.code_prod_paths.is_empty() {
             None
         } else {
-            match index.similar_for_paths(&scope.code_prod_paths, sim_budget) {
+            match index.dead_for_scope(scope) {
                 Ok(val) => val,
                 Err(err) => {
                     errors.push(err);
@@ -1590,7 +1759,38 @@ impl KagamiIndex {
                 }
             }
         };
-        let sim_ms = t_sim.elapsed().as_millis();
+        let dead_ms = t_dead.elapsed().as_millis();
+
+        let t_unchanged = Instant::now();
+        let unchanged_budget = timeout.saturating_sub(t0.elapsed());
+        let mut unchanged_suppressed: Option<usize> = None;
+        let unchanged_dead = if !scope.has_prod_code_deletions {
+            None
+        } else {
+            match index.unchanged_dead_for_scope(scope, unchanged_budget) {
+                Ok(UnchangedDeadOutcome::Report(val)) => Some(val),
+                Ok(UnchangedDeadOutcome::Suppressed { raw_count }) => {
+                    unchanged_suppressed = Some(raw_count);
+                    None
+                }
+                Ok(UnchangedDeadOutcome::Skipped) => None,
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
+            }
+        };
+        let unchanged_ms = t_unchanged.elapsed().as_millis();
+
+        let t_docs = Instant::now();
+        let doc_diagnostics = match index.doc_diagnostics_for_scope(scope) {
+            Ok(val) => val,
+            Err(err) => {
+                errors.push(err);
+                None
+            }
+        };
+        let doc_ms = t_docs.elapsed().as_millis();
 
         let diagnostic = if errors.is_empty() {
             let dead_count = dead
@@ -1615,11 +1815,24 @@ impl KagamiIndex {
                 ),
                 None => String::new(),
             };
+            let unchanged_suffix = if let Some(raw_count) = unchanged_suppressed {
+                format!(
+                    ", unchanged_dead=suppressed({raw_count}>{UNCHANGED_DEAD_CIRCUIT_BREAKER}, {unchanged_ms}ms)"
+                )
+            } else if let Some(ref val) = unchanged_dead {
+                let cnt = val
+                    .get("total_unchanged_dead")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                format!(", unchanged_dead={cnt} ({unchanged_ms}ms)")
+            } else {
+                String::new()
+            };
             StageDiagnostic::new(
                 "kagami",
                 "ok",
                 format!(
-                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead={dead_count} ({dead_ms}ms), docs={doc_count} ({doc_ms}ms), similar={sim_count} ({sim_ms}ms){bound_suffix}"
+                    "indexed {files_indexed} files ({symbol_count} symbols) in {build_ms}ms{scip_suffix}; dead={dead_count} ({dead_ms}ms){unchanged_suffix}, docs={doc_count} ({doc_ms}ms), similar={sim_count} ({sim_ms}ms){bound_suffix}"
                 ),
             )
         } else {
@@ -1637,6 +1850,7 @@ impl KagamiIndex {
             index,
             KagamiPreflight {
                 dead,
+                unchanged_dead,
                 doc_diagnostics,
                 similar,
                 boundaries,
@@ -1658,6 +1872,7 @@ impl KagamiIndex {
                     &self.inner.base_sha,
                     &self.inner.focus_paths,
                     &[],
+                    self.inner.options.min_confidence,
                     self.inner.timeout,
                 )
             })
@@ -1765,42 +1980,22 @@ impl KagamiIndex {
                     },
                 );
                 let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
-                let base_mod_scopes = dead_mod_scope_map(&base_idx.graph);
-                let mut base_counts: HashMap<(String, String, String, SymbolKind), usize> =
-                    HashMap::new();
-                for s in base_report.symbols {
-                    let mod_scope = dead_symbol_mod_scope(&base_mod_scopes, &s);
-                    *base_counts
-                        .entry((s.file, mod_scope, s.symbol, s.kind))
-                        .or_insert(0) += 1;
-                }
-
-                let mut filtered = Vec::with_capacity(report.symbols.len());
+                let mut base_counts = dead_key_counts(&base_idx.graph, &base_report.symbols);
+                let filtered = filter_newly_dead(
+                    report.symbols,
+                    &head_mod_scopes,
+                    &mut base_counts,
+                    head_idx.pre_scip_dead_counts.as_ref(),
+                    |f| scope.head_to_base.get(f).cloned(),
+                );
                 let mut unreferenced = 0usize;
                 let mut unreachable_clusters = 0usize;
-                for sym in report.symbols {
-                    let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &sym);
-                    let is_preexisting =
-                        scope.head_to_base.get(&sym.file).is_some_and(|base_file| {
-                            let key = (base_file.clone(), mod_scope, sym.symbol.clone(), sym.kind);
-                            if let Some(count) = base_counts.get_mut(&key)
-                                && *count > 0
-                            {
-                                *count -= 1;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if is_preexisting {
-                        continue;
-                    }
+                for sym in &filtered {
                     if sym.reason == "unreachable_cluster" {
                         unreachable_clusters += 1;
                     } else {
                         unreferenced += 1;
                     }
-                    filtered.push(sym);
                 }
                 report.total_dead = filtered.len();
                 report.unreferenced = unreferenced;
@@ -1809,9 +2004,308 @@ impl KagamiIndex {
             }
         }
 
+        report.symbols.sort_by(|a, b| {
+            dead_reason_rank(&a.reason)
+                .cmp(&dead_reason_rank(&b.reason))
+                .then_with(|| b.confidence.cmp(&a.confidence))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        let truncated = report.symbols.len() > DEAD_ROW_LIMIT;
+        if truncated {
+            report.symbols.truncate(DEAD_ROW_LIMIT);
+        }
+
+        let mut val = serde_json::to_value(&report)
+            .map_err(|e| format!("serialize kagami dead: {e}"))?;
+        if truncated && let Some(obj) = val.as_object_mut() {
+            obj.insert("truncated".to_string(), Value::Bool(true));
+        }
+        Ok(Some(val))
+    }
+
+    fn unchanged_dead_for_scope(
+        &self,
+        scope: &KagamiDiffScope,
+        remaining: Duration,
+    ) -> Result<UnchangedDeadOutcome, String> {
+        if self.inner.base_sha == self.inner.head_sha || !scope.has_prod_code_deletions {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+        let head_idx = self.resolve_ref(false)?;
+        if has_config_or_ignore_drift(&scope.all_changed_paths, &head_idx.allowlist_path) {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+        // Check remaining preflight budget BEFORE calling resolve_ref(true) so a tight preflight
+        // never poisons the shared base OnceLock for later Code Mode base queries.
+        if self.inner.base.get().is_none()
+            && (remaining.is_zero() || remaining.as_millis() <= head_idx.build_ms)
+        {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+
+        let base_idx = self.resolve_ref(true)?;
+        if has_config_or_ignore_drift(&scope.all_changed_paths, &base_idx.allowlist_path) {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+
+        let code_langs = non_markdown_langs();
+        let head_report = analyze_dead(
+            &head_idx.graph,
+            &DeadOptions {
+                scope: DeadScope::Prod,
+                langs: Some(code_langs.clone()),
+                allowlist: head_idx.allowlist.clone(),
+                include_clusters: true,
+                path_filter: None,
+                exact_paths: None,
+                min_confidence: self.inner.options.min_confidence,
+                kinds: DeadKinds::All,
+            },
+        );
+        if head_report.symbols.is_empty() {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+
+        let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
+        let mut head_dead_keys: HashSet<DeadKey> = HashSet::with_capacity(head_report.symbols.len());
+        let mut unchanged_post: Vec<DeadSymbol> = Vec::new();
+        for sym in head_report.symbols {
+            let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &sym);
+            head_dead_keys.insert((sym.file.clone(), mod_scope, sym.symbol.clone(), sym.kind));
+            if !scope.all_changed_paths.contains(&sym.file)
+                && sym.confidence >= Confidence::Resolved
+            {
+                unchanged_post.push(sym);
+            }
+        }
+        if unchanged_post.is_empty() {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+
+        let base_report = analyze_dead(
+            &base_idx.graph,
+            &DeadOptions {
+                scope: DeadScope::Prod,
+                langs: Some(code_langs),
+                allowlist: base_idx.allowlist.clone(),
+                include_clusters: true,
+                path_filter: None,
+                exact_paths: None,
+                min_confidence: self.inner.options.min_confidence,
+                kinds: DeadKinds::All,
+            },
+        );
+        let mut base_counts = dead_key_counts(&base_idx.graph, &base_report.symbols);
+        let newly_dead = filter_newly_dead(
+            unchanged_post,
+            &head_mod_scopes,
+            &mut base_counts,
+            head_idx.pre_scip_dead_counts.as_ref(),
+            |f| Some(f.to_string()),
+        );
+        if newly_dead.is_empty() {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+
+        // Map every prod symbol in base by its DeadKey so we verify existence in base and
+        // seed the reverse BFS directly from base_idx.graph without extra git I/O.
+        let base_id_mod_scopes = symbol_id_mod_scopes(&base_idx.graph);
+        let mut base_syms_by_key: HashMap<DeadKey, Vec<&str>> = HashMap::new();
+        for sym in base_idx.graph.symbols.values() {
+            if sym.is_test || sym.lang == Language::Markdown {
+                continue;
+            }
+            let mod_scope = base_id_mod_scopes
+                .get(sym.id.as_str())
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            base_syms_by_key
+                .entry((
+                    sym.file.clone(),
+                    mod_scope,
+                    sym.qualified_name.clone(),
+                    sym.kind,
+                ))
+                .or_default()
+                .push(sym.id.as_str());
+        }
+
+        // Build reverse prod-liveness adjacency matching kagami::graph::dead edge filters
+        // plus interface_impls reverse hops (method_id -> {receiver_type_id, interface_id}).
+        let mut rev_adj: HashMap<&str, Vec<(&str, Option<&'static str>)>> = HashMap::new();
+        for edge in &base_idx.graph.edges {
+            if edge.kind == EdgeKind::EnvRef || edge.kind == EdgeKind::DocRef {
+                continue;
+            }
+            let Some(src) = base_idx.graph.symbols.get(&edge.from) else {
+                continue;
+            };
+            if src.is_test
+                || (src.lang == Language::Markdown
+                    && matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec))
+            {
+                continue;
+            }
+            rev_adj
+                .entry(edge.to.as_str())
+                .or_default()
+                .push((edge.from.as_str(), None));
+        }
+        for imp in &base_idx.graph.interface_impls {
+            let recv_ok = base_idx
+                .graph
+                .symbols
+                .get(&imp.receiver_type_id)
+                .is_some_and(|s| !s.is_test);
+            let iface_ok = base_idx
+                .graph
+                .symbols
+                .get(&imp.interface_id)
+                .is_some_and(|s| !s.is_test);
+            for mid in &imp.method_ids {
+                let entry = rev_adj.entry(mid.as_str()).or_default();
+                if recv_ok {
+                    entry.push((imp.receiver_type_id.as_str(), Some("interface_impl")));
+                }
+                if iface_ok {
+                    entry.push((imp.interface_id.as_str(), Some("interface_impl")));
+                }
+            }
+        }
+
+        let mut attributed: Vec<UnchangedDeadSymbol> = Vec::new();
+        for cand in newly_dead {
+            let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &cand);
+            let key = (cand.file.clone(), mod_scope, cand.symbol.clone(), cand.kind);
+            let Some(start_ids) = base_syms_by_key.get(&key) else {
+                // Must exist in base_idx.graph.symbols (eliminates newly unignored files or base parse timeouts).
+                continue;
+            };
+
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: VecDeque<(&str, usize, Option<String>)> = VecDeque::new();
+            for &sid in start_ids {
+                if visited.insert(sid) {
+                    queue.push_back((sid, 0, None));
+                }
+            }
+
+            let mut callers: Vec<FormerCallerInDiff> = Vec::new();
+            while let Some((curr_id, depth, via_chain)) = queue.pop_front() {
+                if depth >= UNCHANGED_DEAD_BFS_MAX_DEPTH {
+                    continue;
+                }
+                let Some(preds) = rev_adj.get(curr_id) else {
+                    continue;
+                };
+                for &(pred_id, hop_label) in preds {
+                    let Some(pred) = base_idx.graph.symbols.get(pred_id) else {
+                        continue;
+                    };
+                    let next_via = match (&via_chain, hop_label) {
+                        (Some(prev), Some(lbl)) => Some(format!("{prev} <- {lbl}")),
+                        (Some(prev), None) => Some(prev.clone()),
+                        (None, Some(lbl)) => Some(lbl.to_string()),
+                        (None, None) => None,
+                    };
+                    if scope.all_changed_paths.contains(&pred.file) {
+                        callers.push(FormerCallerInDiff {
+                            file: pred.file.clone(),
+                            symbol: pred.qualified_name.clone(),
+                            base_line: pred.span.start_line,
+                            via: next_via,
+                        });
+                        continue;
+                    }
+                    if !visited.contains(pred_id) {
+                        let pred_mod = base_id_mod_scopes
+                            .get(pred_id)
+                            .copied()
+                            .unwrap_or("")
+                            .to_string();
+                        let pred_key = (
+                            pred.file.clone(),
+                            pred_mod,
+                            pred.qualified_name.clone(),
+                            pred.kind,
+                        );
+                        // Expand intermediate unchanged nodes ONLY if they are also dead in head.
+                        if head_dead_keys.contains(&pred_key) {
+                            visited.insert(pred_id);
+                            let inter_via = match next_via {
+                                Some(prev) => Some(format!("{prev} <- {}", pred.qualified_name)),
+                                None => Some(pred.qualified_name.clone()),
+                            };
+                            queue.push_back((pred_id, depth + 1, inter_via));
+                        }
+                    }
+                }
+            }
+
+            if callers.is_empty() {
+                continue;
+            }
+            callers.sort_by(|a, b| {
+                a.file
+                    .cmp(&b.file)
+                    .then_with(|| a.base_line.cmp(&b.base_line))
+                    .then_with(|| a.symbol.cmp(&b.symbol))
+                    .then_with(|| a.via.cmp(&b.via))
+            });
+            callers.dedup_by(|a, b| {
+                a.file == b.file && a.base_line == b.base_line && a.symbol == b.symbol
+            });
+            callers.truncate(UNCHANGED_DEAD_MAX_CALLERS);
+            attributed.push(UnchangedDeadSymbol {
+                dead: cand,
+                former_callers_in_diff: callers,
+            });
+        }
+
+        if attributed.is_empty() {
+            return Ok(UnchangedDeadOutcome::Skipped);
+        }
+        if attributed.len() > UNCHANGED_DEAD_CIRCUIT_BREAKER {
+            return Ok(UnchangedDeadOutcome::Suppressed {
+                raw_count: attributed.len(),
+            });
+        }
+
+        attributed.sort_by(|a, b| {
+            dead_reason_rank(&a.dead.reason)
+                .cmp(&dead_reason_rank(&b.dead.reason))
+                .then_with(|| b.dead.confidence.cmp(&a.dead.confidence))
+                .then_with(|| a.dead.file.cmp(&b.dead.file))
+                .then_with(|| a.dead.span.start_line.cmp(&b.dead.span.start_line))
+                .then_with(|| a.dead.symbol.cmp(&b.dead.symbol))
+        });
+        let total_unchanged_dead = attributed.len();
+        let mut unreferenced = 0usize;
+        let mut unreachable_clusters = 0usize;
+        for sym in &attributed {
+            if sym.dead.reason == "unreachable_cluster" {
+                unreachable_clusters += 1;
+            } else {
+                unreferenced += 1;
+            }
+        }
+        let truncated = total_unchanged_dead > UNCHANGED_DEAD_LIMIT;
+        if truncated {
+            attributed.truncate(UNCHANGED_DEAD_LIMIT);
+        }
+        let report = UnchangedDeadReport {
+            total_unchanged_dead,
+            unreferenced,
+            unreachable_clusters,
+            symbols: attributed,
+            truncated,
+        };
         serde_json::to_value(&report)
-            .map(Some)
-            .map_err(|e| format!("serialize kagami dead: {e}"))
+            .map(UnchangedDeadOutcome::Report)
+            .map_err(|e| format!("serialize kagami unchanged dead: {e}"))
     }
 
     pub fn doc_diagnostics_for_scope(
@@ -1873,8 +2367,9 @@ impl KagamiIndex {
                             &d.symbol,
                             &scope.all_changed_paths,
                         ))
-                    || (is_diff && d.reason == "stale_ref")
+                    || (is_diff && scope.has_prod_code_deletions && d.reason == "stale_ref")
                     || (any_md_changed
+                        && scope.has_any_deletions
                         && (d.reason == "unreferenced" || d.reason == "unreachable_cluster"))
             })
             .collect();
@@ -1947,6 +2442,14 @@ impl KagamiIndex {
             return Ok(None);
         }
 
+        let mut final_symbols = final_symbols;
+        final_symbols.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.span.start_line.cmp(&b.span.start_line))
+                .then_with(|| a.reason.cmp(&b.reason))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
         let mut unreferenced = 0usize;
         let mut unreachable_clusters = 0usize;
         for sym in &final_symbols {
@@ -1959,11 +2462,71 @@ impl KagamiIndex {
         report.total_dead = final_symbols.len();
         report.unreferenced = unreferenced;
         report.unreachable_clusters = unreachable_clusters;
+        let truncated = final_symbols.len() > DOC_DIAGNOSTICS_ROW_LIMIT;
+        if truncated {
+            final_symbols.truncate(DOC_DIAGNOSTICS_ROW_LIMIT);
+        }
         report.symbols = final_symbols;
 
-        serde_json::to_value(&report)
+        let mut val = serde_json::to_value(&report)
+            .map_err(|e| format!("serialize kagami doc diagnostics: {e}"))?;
+        if truncated && let Some(obj) = val.as_object_mut() {
+            obj.insert("truncated".to_string(), Value::Bool(true));
+        }
+        Ok(Some(val))
+    }
+
+    pub fn similar_for_scope(
+        &self,
+        scope: &KagamiDiffScope,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        if !scope.has_diff_lines {
+            return self.similar_for_paths(&scope.code_prod_paths, timeout);
+        }
+        let focus_paths: HashSet<String> = scope
+            .code_prod_paths
+            .iter()
+            .map(|p| normalize_path(p))
+            .filter(|p| !p.is_empty() && scope.changed_lines_by_file.contains_key(p))
+            .collect();
+        if focus_paths.is_empty() {
+            return Ok(Some(Value::Array(Vec::new())));
+        }
+        let indexed = self.resolve_ref(false)?;
+        let all_funcs: Vec<_> = indexed
+            .graph
+            .extracts
+            .iter()
+            .flat_map(|e| e.ir_funcs.iter().cloned())
+            .collect();
+        let opts = SimilarOptions {
+            min_similarity: self.inner.options.min_similarity,
+            cross_lang: self.inner.options.cross_lang_similar,
+            include_docs: false,
+            limit: 0,
+            focus_paths: Some(focus_paths),
+            ..SimilarOptions::default()
+        };
+        let mut pairs = run_with_cancel_timeout(timeout, |cancel| {
+            find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
+        })
+        .map_err(|e| e.into_message("similar"))?;
+        pairs.retain(|pair| {
+            let a_hit = scope
+                .changed_lines_by_file
+                .get(&pair.file_a)
+                .is_some_and(|lines| lines.overlaps_span(pair.span_a.start_line, pair.span_a.end_line));
+            let b_hit = scope
+                .changed_lines_by_file
+                .get(&pair.file_b)
+                .is_some_and(|lines| lines.overlaps_span(pair.span_b.start_line, pair.span_b.end_line));
+            a_hit || b_hit
+        });
+        pairs.truncate(SIMILAR_LIMIT);
+        serde_json::to_value(&pairs)
             .map(Some)
-            .map_err(|e| format!("serialize kagami doc diagnostics: {e}"))
+            .map_err(|e| format!("serialize kagami similar: {e}"))
     }
 
     pub fn similar_for_paths(
@@ -4986,5 +5549,345 @@ struct PreexistingDeadType {
             "backticked multi-hop chain must tokenize each hop; got {quoted_chain_ok:?}"
         );
         assert_eq!(quoted_chain_ok.hops_checked, 2);
+    }
+
+    #[test]
+    fn test_unchanged_file_orphan_detection_with_causal_callers_and_deleted_file() {
+        let repo = TempGitRepo::new("unchanged-orphan");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            "src/helper.rs",
+            "pub fn still_used() -> i32 { 1 }\n\
+             pub fn used_by_mod() -> i32 { 2 }\n\
+             pub fn used_by_deleted() -> i32 { 3 }\n\
+             pub fn chain_mid() -> i32 { chain_leaf() }\n\
+             fn chain_leaf() -> i32 { 4 }\n\
+             fn preexisting_dead() -> i32 { 5 }\n",
+        );
+        repo.write(
+            "src/doomed.rs",
+            "use crate::helper;\npub fn run_doomed() -> i32 { helper::used_by_deleted() }\n",
+        );
+        repo.write(
+            "src/main.rs",
+            "mod helper;\nmod doomed;\nfn main() {\n    let _ = helper::still_used();\n    let _ = helper::used_by_mod();\n    let _ = helper::chain_mid();\n    let _ = doomed::run_doomed();\n}\n",
+        );
+        let base_sha = repo.commit_all("base");
+
+        // Remove calls in main.rs and delete src/doomed.rs while leaving src/helper.rs untouched
+        std::fs::remove_file(repo.path().join("src/doomed.rs")).expect("remove doomed.rs");
+        repo.write(
+            "src/main.rs",
+            "mod helper;\nfn main() {\n    let _ = helper::still_used();\n}\n",
+        );
+        let head_sha = repo.commit_all("remove callers and delete doomed.rs");
+
+        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        assert!(scope.has_prod_code_deletions);
+
+        let (_idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+
+        // Changed-files dead must stay isolated to changed files only
+        if let Some(dead) = preflight.dead.as_ref() {
+            let dead_files: Vec<&str> = dead["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["file"].as_str())
+                .collect();
+            assert!(
+                !dead_files.contains(&"src/helper.rs"),
+                "changed-file dead must not include unchanged files: {dead_files:?}"
+            );
+        }
+
+        let unchanged = preflight
+            .unchanged_dead
+            .expect("unchanged_dead must surface newly orphaned helpers");
+        let syms = unchanged["symbols"].as_array().unwrap();
+        let by_name: HashMap<&str, &Value> = syms
+            .iter()
+            .filter_map(|s| s["symbol"].as_str().map(|n| (n, s)))
+            .collect();
+
+        assert!(by_name.contains_key("used_by_mod"), "missing used_by_mod: {syms:?}");
+        assert!(by_name.contains_key("used_by_deleted"), "missing used_by_deleted: {syms:?}");
+        assert!(by_name.contains_key("chain_mid"), "missing chain_mid: {syms:?}");
+        assert!(by_name.contains_key("chain_leaf"), "missing chain_leaf: {syms:?}");
+        assert!(!by_name.contains_key("preexisting_dead"), "preexisting dead must be excluded");
+        assert!(!by_name.contains_key("still_used"), "live helper must be excluded");
+
+        let mod_callers = by_name["used_by_mod"]["former_callers_in_diff"].as_array().unwrap();
+        assert!(
+            mod_callers.iter().any(|c| c["file"] == "src/main.rs" && c["symbol"] == "main"),
+            "expected src/main.rs::main caller for used_by_mod, got {mod_callers:?}"
+        );
+        let del_callers = by_name["used_by_deleted"]["former_callers_in_diff"].as_array().unwrap();
+        assert!(
+            del_callers.iter().any(|c| c["file"] == "src/doomed.rs" && c["symbol"] == "run_doomed"),
+            "expected src/doomed.rs::run_doomed caller for used_by_deleted, got {del_callers:?}"
+        );
+        let leaf_callers = by_name["chain_leaf"]["former_callers_in_diff"].as_array().unwrap();
+        assert!(
+            leaf_callers.iter().any(|c| c["file"] == "src/main.rs" && c["via"].as_str().is_some_and(|v| v.contains("chain_mid"))),
+            "expected chain_leaf to attribute src/main.rs via chain_mid, got {leaf_callers:?}"
+        );
+    }
+
+    #[test]
+    fn test_unchanged_file_orphan_guardrails_additive_config_drift_and_tight_budget() {
+        let repo = TempGitRepo::new("unchanged-guardrails");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write("src/helper.rs", "pub fn h() -> i32 { 1 }\n");
+        repo.write("src/main.rs", "mod helper;\nfn main() { let _ = helper::h(); }\n");
+        let base_sha = repo.commit_all("base");
+
+        // 1. Purely additive PR: no deletions -> unchanged_dead skipped and base OnceLock untouched
+        repo.write("src/extra.rs", "pub fn added() -> i32 { 2 }\n");
+        let add_sha = repo.commit_all("additive");
+        let add_files = crate::git::changed_files(repo.path(), &base_sha, &add_sha).unwrap();
+        let add_diffs = crate::git::diff_by_file(repo.path(), &base_sha, &add_sha).unwrap();
+        let add_scope =
+            KagamiDiffScope::from_changed_files(&add_files, &HashSet::new()).with_diffs(&add_diffs);
+        assert!(!add_scope.has_prod_code_deletions);
+        let (add_idx, add_preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            add_sha,
+            base_sha.clone(),
+            &add_scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        assert!(add_preflight.unchanged_dead.is_none());
+        assert!(
+            add_idx.inner.base.get().is_none(),
+            "additive PR must not eagerly build base graph"
+        );
+
+        // 2. Config drift (.kagami.toml changed) + deletion -> unchanged_dead skipped
+        repo.write(".kagami.toml", "[dead]\nallowlist = \".deadcode-allowlist\"\n");
+        repo.write("src/main.rs", "mod helper;\nfn main() {}\n");
+        let cfg_sha = repo.commit_all("config drift and delete call");
+        let cfg_files = crate::git::changed_files(repo.path(), &base_sha, &cfg_sha).unwrap();
+        let cfg_diffs = crate::git::diff_by_file(repo.path(), &base_sha, &cfg_sha).unwrap();
+        let cfg_scope =
+            KagamiDiffScope::from_changed_files(&cfg_files, &HashSet::new()).with_diffs(&cfg_diffs);
+        assert!(cfg_scope.has_prod_code_deletions);
+        let (_cfg_idx, cfg_preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            cfg_sha.clone(),
+            base_sha.clone(),
+            &cfg_scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        assert!(
+            cfg_preflight.unchanged_dead.is_none(),
+            "config drift (.kagami.toml) must suppress unchanged_dead pass"
+        );
+
+        // 3. Tight remaining preflight budget skips unchanged_dead WITHOUT poisoning base OnceLock
+        let mut no_cfg_scope = cfg_scope.clone();
+        no_cfg_scope.all_changed_paths.remove(".kagami.toml");
+        let (tight_idx, _tight_preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            cfg_sha,
+            base_sha,
+            &KagamiDiffScope::default(),
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        assert!(tight_idx.inner.base.get().is_none());
+        let out = tight_idx
+            .unchanged_dead_for_scope(&no_cfg_scope, Duration::ZERO)
+            .unwrap();
+        assert!(matches!(out, UnchangedDeadOutcome::Skipped));
+        assert!(
+            tight_idx.inner.base.get().is_none(),
+            "tight budget skip must not poison base OnceLock"
+        );
+        // Subsequent Code Mode base blast_radius still works cleanly
+        let base_blast = tight_idx.blast_radius(&BlastQuery {
+            use_base: true,
+            ..BlastQuery::new("src/helper.rs", Some("h".to_string()))
+        });
+        assert!(base_blast.is_ok(), "base blast_radius must still succeed: {base_blast:?}");
+    }
+
+    #[test]
+    fn test_scip_pre_post_intersection_prevents_false_positive_differential_dead() {
+        let mk_sym = |file: &str, name: &str| DeadSymbol {
+            symbol: name.to_string(),
+            kind: SymbolKind::Function,
+            lang: Language::Rust,
+            file: file.to_string(),
+            span: kagami::model::Span {
+                start_line: 1,
+                end_line: 3,
+            },
+            reason: "unreferenced".to_string(),
+            confidence: Confidence::Resolved,
+        };
+        let head_mod_scopes = HashMap::new();
+        let mut base_counts: HashMap<DeadKey, usize> = HashMap::from([(
+            (
+                "src/a.rs".to_string(),
+                String::new(),
+                "preexisting_dead".to_string(),
+                SymbolKind::Function,
+            ),
+            1,
+        )]);
+        // Pre-SCIP head: preexisting_dead, genuine_newly_dead, scip_proved_live
+        let pre_scip: HashMap<DeadKey, usize> = HashMap::from([
+            (
+                ("src/a.rs".to_string(), String::new(), "preexisting_dead".to_string(), SymbolKind::Function),
+                1,
+            ),
+            (
+                ("src/a.rs".to_string(), String::new(), "genuine_newly_dead".to_string(), SymbolKind::Function),
+                1,
+            ),
+            (
+                ("src/a.rs".to_string(), String::new(), "scip_proved_live".to_string(), SymbolKind::Function),
+                1,
+            ),
+        ]);
+        // Post-SCIP head: preexisting_dead, genuine_newly_dead, and scip_pruned_false_positive
+        // (the latter was live pre-SCIP via a guessed edge that SCIP pruned, while base had no SCIP).
+        let post_syms = vec![
+            mk_sym("src/a.rs", "preexisting_dead"),
+            mk_sym("src/a.rs", "genuine_newly_dead"),
+            mk_sym("src/a.rs", "scip_pruned_false_positive"),
+        ];
+        let filtered = filter_newly_dead(
+            post_syms,
+            &head_mod_scopes,
+            &mut base_counts,
+            Some(&pre_scip),
+            |f| Some(f.to_string()),
+        );
+        let names: Vec<&str> = filtered.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(names, vec!["genuine_newly_dead"]);
+    }
+
+    #[test]
+    fn test_similar_hunk_filtering_excludes_untouched_duplicates_and_prevents_eviction() {
+        let repo = TempGitRepo::new("similar-hunk");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        // Build 18 pre-existing identical helper functions (enough to generate >15 pairs and evict
+        // any newly added duplicate if file-level top-15 were applied before hunk filtering).
+        let mut base_big = String::new();
+        for i in 0..18 {
+            base_big.push_str(&format!(
+                "pub fn old_dup_{i}(x: i32, y: i32) -> i32 {{\n    let mut acc = x;\n    for k in 0..y {{\n        if k % 2 == 0 {{\n            acc += k * 3;\n        }} else {{\n            acc -= k;\n        }}\n    }}\n    acc + 1\n}}\n\n"
+            ));
+        }
+        base_big.push_str("pub fn anchor_fn(v: i32) -> i32 { v + 1 }\n");
+        repo.write("src/big.rs", &base_big);
+        repo.write(
+            "src/other.rs",
+            "pub fn target_pattern(a: i32, b: i32) -> i32 {\n    let mut sum = a * 2;\n    for idx in 0..b {\n        if idx % 3 == 0 {\n            sum += idx + 7;\n        } else {\n            sum -= idx * 2;\n        }\n    }\n    sum * 5\n}\n",
+        );
+        repo.write("src/main.rs", "mod big;\nmod other;\nfn main() { let _ = big::anchor_fn(1); let _ = other::target_pattern(1, 2); }\n");
+        let base_sha = repo.commit_all("base");
+
+        // Add a new duplicate of other::target_pattern at the bottom of src/big.rs
+        let mut head_big = base_big.clone();
+        head_big.push_str(
+            "\npub fn new_copy_pattern(a: i32, b: i32) -> i32 {\n    let mut sum = a * 2;\n    for idx in 0..b {\n        if idx % 3 == 0 {\n            sum += idx + 7;\n        } else {\n            sum -= idx * 2;\n        }\n    }\n    sum * 5\n}\n",
+        );
+        repo.write("src/big.rs", &head_big);
+        let head_sha = repo.commit_all("add new duplicate");
+
+        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+
+        let (_idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let sim = preflight.similar.expect("similar report present");
+        let pairs = sim.as_array().expect("similar array");
+        assert!(
+            !pairs.is_empty(),
+            "newly added duplicate must not be evicted by pre-existing untouched duplicates"
+        );
+        for p in pairs {
+            let a = p["symbol_a"].as_str().unwrap_or("");
+            let b = p["symbol_b"].as_str().unwrap_or("");
+            assert!(
+                a == "new_copy_pattern" || b == "new_copy_pattern",
+                "untouched pre-existing duplicate leaked past hunk filter: {a} <-> {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dead_row_cap_and_additive_doc_diagnostics_skip_base_build() {
+        let repo = TempGitRepo::new("caps-and-additive-docs");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write("README.md", "# Demo\nSee `src/main.rs` and `missing_symbol_xyz`.\n");
+        repo.write("docs/orphan.md", "# Orphan\nUnlinked doc.\n");
+        repo.write("src/main.rs", "fn main() {}\n");
+        let base_sha = repo.commit_all("base");
+
+        // Purely additive PR: add 30 dead helpers in a new file
+        let mut many_dead = String::new();
+        for i in 0..30 {
+            many_dead.push_str(&format!("fn dead_helper_{i}() -> i32 {{ {i} }}\n"));
+        }
+        repo.write("src/many.rs", &many_dead);
+        let head_sha = repo.commit_all("add 30 dead helpers");
+
+        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        assert!(!scope.has_prod_code_deletions);
+        assert!(!scope.has_any_deletions);
+
+        let (idx, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+        let dead = preflight.dead.expect("dead report present");
+        assert_eq!(dead["total_dead"].as_u64(), Some(30));
+        assert_eq!(dead["symbols"].as_array().unwrap().len(), DEAD_ROW_LIMIT);
+        assert_eq!(dead["truncated"].as_bool(), Some(true));
+        // Purely additive PR with a brand-new file should never have needed to build base
+        assert!(
+            idx.inner.base.get().is_none(),
+            "additive PR with brand-new file and pre-existing stale_ref/orphan docs must not eagerly build base"
+        );
     }
 }
