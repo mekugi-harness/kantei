@@ -2340,6 +2340,21 @@ impl KagamiIndex {
         for sym in head_idx.graph.symbols.values() {
             syms_by_file.entry(sym.file.as_str()).or_default().push(sym);
         }
+        let mut edges_by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (eidx, edge) in head_idx.graph.edges.iter().enumerate() {
+            edges_by_file
+                .entry(edge.file.as_str())
+                .or_default()
+                .push(eidx);
+            if let Some(from_sym) = head_idx.graph.symbols.get(&edge.from)
+                && from_sym.file != edge.file
+            {
+                edges_by_file
+                    .entry(from_sym.file.as_str())
+                    .or_default()
+                    .push(eidx);
+            }
+        }
 
         let mut symbols_corroborated = 0usize;
         let mut resolved_hop_ids: Vec<Vec<String>> = Vec::with_capacity(hops.len());
@@ -2431,17 +2446,11 @@ impl KagamiIndex {
                     {
                         matched = true;
                     }
-                    if !matched {
-                        for edge in &head_idx.graph.edges {
-                            let from_in_file = edge.file == hop.file
-                                || head_idx
-                                    .graph
-                                    .symbols
-                                    .get(&edge.from)
-                                    .is_some_and(|s| s.file == hop.file);
-                            if !from_in_file {
-                                continue;
-                            }
+                    if !matched
+                        && let Some(edge_indices) = edges_by_file.get(hop.file.as_str())
+                    {
+                        for &eidx in edge_indices {
+                            let edge = &head_idx.graph.edges[eidx];
                             if let Some(to_sym) = head_idx.graph.symbols.get(&edge.to)
                                 && symbol_matches_query(to_sym, sym_query)
                             {
@@ -2810,7 +2819,7 @@ pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
                         sym_end += 1;
                     }
                     let mut end = sym_end;
-                    if end + 2 <= bytes.len() && &evidence[end..end + 2] == "()" {
+                    if evidence[end..].starts_with("()") {
                         end += 2;
                     }
                     let sym_raw = evidence[sym_start..sym_end].trim_end_matches([':', '.']);
@@ -4491,5 +4500,14 @@ struct PreexistingDeadType {
             ".github/workflows/ci.yml",
         );
         assert!(ci_ok.valid, "valid non-kagami CI hop must not false-reject; got {ci_ok:?}");
+
+        // 6. Multi-byte UTF-8 punctuation/arrows immediately after symbol citations must never panic
+        let unicode_ok = idx.corroborate_reachability_trace(
+            "src/main.rs::main→src/auth.rs::verify_token—src/db.rs:1 (check_session)",
+            "src/auth.rs",
+        );
+        assert!(unicode_ok.valid, "unicode arrow after symbol must succeed; got {unicode_ok:?}");
+        assert_eq!(unicode_ok.hops_checked, 3);
+        assert_eq!(unicode_ok.symbols_corroborated, 3);
     }
 }
