@@ -292,18 +292,15 @@ fn is_runnable_test_file(rel: &str) -> bool {
     if base.is_empty() {
         return false;
     }
-    base.ends_with(".test.ts")
-        || base.ends_with(".test.tsx")
-        || base.ends_with(".test.js")
-        || base.ends_with(".test.jsx")
-        || base.ends_with(".test.mjs")
-        || base.ends_with(".test.cjs")
-        || base.ends_with(".spec.ts")
-        || base.ends_with(".spec.tsx")
-        || base.ends_with(".spec.js")
-        || base.ends_with(".spec.jsx")
-        || base.ends_with(".spec.mjs")
-        || base.ends_with(".spec.cjs")
+    let js_ts_test = [
+        ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".test.mjs", ".test.cjs",
+        "_test.ts", "_test.tsx", "_test.js", "_test.jsx", "_test.mjs", "_test.cjs",
+        ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx", ".spec.mjs", ".spec.cjs",
+        "_spec.ts", "_spec.tsx", "_spec.js", "_spec.jsx", "_spec.mjs", "_spec.cjs",
+    ]
+    .iter()
+    .any(|suf| base.ends_with(suf));
+    js_ts_test
         || base.ends_with("_test.py")
         || (base.starts_with("test_") && base.ends_with(".py"))
         || base.ends_with("_test.go")
@@ -578,8 +575,18 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let lower = combined.to_ascii_lowercase();
+            let compile_error = lower.contains("could not compile")
+                || lower.contains("build failed")
+                || lower.contains("syntaxerror:")
+                || lower.contains("cannot find module")
+                || lower.contains("importerror:")
+                || lower.contains("modulenotfounderror:");
             let is_pytest = cmd_str.contains("pytest");
-            let pytest_non_assertion_exit = is_pytest && matches!(code, 2..=5);
+            // Pytest exits 2 on collection-time ImportError/SyntaxError; keep those classified as
+            // compile_error (not infra_error) so base inapplicable_new_code checks still run,
+            // while rejecting interrupts, usage errors (3-4), and zero-tests-collected (5).
+            let pytest_non_assertion_exit =
+                is_pytest && (matches!(code, 3..=5) || (code == 2 && !compile_error));
             let no_tests_executed = lower.contains("no tests ran")
                 || lower.contains("collected 0 items")
                 || lower.contains("ran 0 tests")
@@ -593,12 +600,6 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
                 || no_tests_executed
                 || lower.contains("command not found")
                 || lower.contains("no such file or directory");
-            let compile_error = lower.contains("could not compile")
-                || lower.contains("build failed")
-                || lower.contains("syntaxerror:")
-                || lower.contains("cannot find module")
-                || lower.contains("importerror:")
-                || lower.contains("modulenotfounderror:");
             CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error }
         }
         Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true },
@@ -864,6 +865,47 @@ new file mode 100644
         assert!(!py_cmd.contains("fixtures/data.py"), "fixture must not be targeted: {py_cmd}");
         assert!(py_cmd.contains("test_repro_bug"), "py_cmd={py_cmd}");
         assert!(py_narrowed);
+
+        // Bun underscore test naming (`parser_test.ts`, `parser_spec.ts`) is recognized & narrowed
+        let bun_underscore_patch = concat!(
+            "diff --git a/src/parser_test.ts b/src/parser_test.ts\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/parser_test.ts\n",
+            "@@ -0,0 +1 @@\n",
+            "+test('underscore', () => {});\n",
+        );
+        let bun_u_targets = extract_patch_test_targets(bun_underscore_patch);
+        assert_eq!(bun_u_targets.new_test_files, vec!["src/parser_test.ts"]);
+        let (bun_u_cmd, bun_u_narrowed) =
+            discover_targeted_test_cmd_for_patch(&dir, "src/parser.ts", &bun_u_targets).unwrap();
+        assert!(bun_u_cmd.contains("src/parser_test.ts"), "bun_u_cmd={bun_u_cmd}");
+        assert!(bun_u_narrowed);
+        assert!(is_runnable_test_file("src/parser_spec.ts"));
+
+        // Pytest exit 2 with ImportError is a compile_error (NOT infra_error) so base new-code checks run,
+        // while pytest exit 5 (no tests collected) is an infra_error.
+        let py_import_err = run_test_command(
+            &dir,
+            "sh -c 'echo \"ImportError: cannot import name parse_json\" >&2; exit 2' # pytest",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-py-import",
+        );
+        assert!(py_import_err.infra_or_compile_error);
+        assert!(!py_import_err.infra_error, "pytest collection ImportError must stay eligible for base new-code check");
+
+        let py_empty = run_test_command(
+            &dir,
+            "sh -c 'echo \"no tests ran in 0.01s\"; exit 5' # pytest",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-py-empty",
+        );
+        assert!(py_empty.infra_or_compile_error);
+        assert!(py_empty.infra_error, "pytest exit 5 must be rejected as infra_error");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
