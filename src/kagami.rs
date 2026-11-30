@@ -205,10 +205,7 @@ pub fn parse_changed_file_lines(unified_diff: &str) -> ChangedFileLines {
         let Some(ln) = cur_new_line else {
             continue;
         };
-        if line.starts_with("diff --git ")
-            || line.starts_with("+++ ")
-            || line.starts_with("--- ")
-        {
+        if line.starts_with("diff --git ") {
             cur_new_line = None;
             continue;
         }
@@ -300,12 +297,14 @@ impl ChangedBoundarySummary {
         if interesting.is_empty() {
             return None;
         }
+        let trunc_tag = if self.truncated { ", truncated" } else { "" };
         let mut out = format!(
-            "Precomputed Cross-Boundary Symbol Map ({} changed symbols; {} with external callers; {} with cross-language/bridge edges):\n",
+            "Precomputed Cross-Boundary Symbol Map ({} changed symbols{trunc_tag}; {} with external callers; {} with cross-language/bridge edges):\n",
             self.total_changed_symbols,
             self.symbols_with_external_callers,
             self.symbols_with_bridges
         );
+        let mut omitted_by_bytes = false;
         for (included, sym) in interesting.iter().enumerate() {
             let mut line = format!(
                 "- {}:{}-{} `{}` ({}, callers={}, callees={})",
@@ -372,16 +371,23 @@ impl ChangedBoundarySummary {
                 }
             }
             line.push('\n');
-            if out.len() + line.len() > max_bytes.saturating_sub(64) {
+            if out.len() + line.len() > max_bytes.saturating_sub(96) {
                 let omitted = interesting.len().saturating_sub(included);
                 if omitted > 0 {
                     out.push_str(&format!(
                         "... ({omitted} more cross-boundary symbols omitted; use tools.kagami_blast_radius)\n"
                     ));
+                    omitted_by_bytes = true;
                 }
                 break;
             }
             out.push_str(&line);
+        }
+        if self.truncated && !omitted_by_bytes {
+            let note = "... (preflight boundary map was capped; use tools.kagami_blast_radius for additional changed symbols)\n";
+            if out.len() + note.len() <= max_bytes {
+                out.push_str(note);
+            }
         }
         Some(out.trim_end().to_string())
     }
@@ -2002,6 +2008,9 @@ impl KagamiIndex {
         scope: &KagamiDiffScope,
         timeout: Duration,
     ) -> Result<Option<ChangedBoundarySummary>, String> {
+        if timeout.is_zero() {
+            return Ok(None);
+        }
         let t0 = Instant::now();
         let prod_paths: HashSet<String> = scope
             .code_prod_paths
@@ -2053,7 +2062,7 @@ impl KagamiIndex {
         let mut boundaries = Vec::with_capacity(candidates.len().min(MAX_BLAST_ANALYSIS_SYMBOLS));
         let mut analyzed_truncated = candidates.len() > MAX_BLAST_ANALYSIS_SYMBOLS;
         for sym in candidates.into_iter().take(MAX_BLAST_ANALYSIS_SYMBOLS) {
-            if !timeout.is_zero() && t0.elapsed() >= timeout {
+            if t0.elapsed() >= timeout {
                 analyzed_truncated = true;
                 break;
             }
@@ -2263,12 +2272,36 @@ impl KagamiIndex {
 
         let mut existed = Vec::new();
         let mut new_only = Vec::new();
+        let mut head_file_sym_keys: Option<HashSet<(&str, &str, SymbolKind)>> = None;
+        let mut moved_candidate = false;
         for sym in selected {
             let scope = head_mod_scopes.get(sym.id.as_str()).copied().unwrap_or("");
             if base_keys.contains(&(sym.qualified_name.as_str(), sym.kind, scope)) {
                 existed.push(sym.qualified_name.clone());
             } else {
-                new_only.push(sym.qualified_name.clone());
+                // Guard against cross-file symbol moves: if a matching symbol disappeared from
+                // another file between base and head, do not classify it as brand-new code.
+                let head_keys = head_file_sym_keys.get_or_insert_with(|| {
+                    head_idx
+                        .graph
+                        .symbols
+                        .values()
+                        .filter(|s| !s.is_test && !is_non_code_boundary_kind(s.kind))
+                        .map(|s| (s.file.as_str(), s.name.as_str(), s.kind))
+                        .collect()
+                });
+                let vanished_from_other_base_file = base_idx.graph.symbols.values().any(|bs| {
+                    bs.file != norm_base
+                        && !bs.is_test
+                        && bs.kind == sym.kind
+                        && (bs.qualified_name == sym.qualified_name || bs.name == sym.name)
+                        && !head_keys.contains(&(bs.file.as_str(), bs.name.as_str(), bs.kind))
+                });
+                if vanished_from_other_base_file {
+                    moved_candidate = true;
+                } else {
+                    new_only.push(sym.qualified_name.clone());
+                }
             }
         }
         existed.sort();
@@ -2278,6 +2311,8 @@ impl KagamiIndex {
 
         if !existed.is_empty() {
             TargetSymbolNewness::ExistedOnBase { symbols: existed }
+        } else if moved_candidate {
+            TargetSymbolNewness::Unknown
         } else if !new_only.is_empty() {
             TargetSymbolNewness::NewInHead { symbols: new_only }
         } else {
@@ -2407,11 +2442,15 @@ impl KagamiIndex {
                         summary: String::new(),
                     };
                 }
-                if let Some(ext) = file_ext
-                    && ext.total_lines > 0
-                {
+                let total_lines = file_ext
+                    .map(|ext| ext.total_lines)
+                    .filter(|&n| n > 0)
+                    .or_else(|| {
+                        git_blob_line_count(&self.inner.repo, &self.inner.head_sha, &hop.file)
+                    });
+                if let Some(total) = total_lines {
                     let check_ln = hop.end_line.unwrap_or(ln).max(ln);
-                    if check_ln > ext.total_lines {
+                    if check_ln > total {
                         return ReachabilityCorroboration {
                             valid: false,
                             hops_checked: resolved_hop_ids.len(),
@@ -2419,7 +2458,7 @@ impl KagamiIndex {
                             graph_links_confirmed: 0,
                             rejection_reason: Some(format!(
                                 "reachability_trace cites out-of-range line {}:{} (file has {} lines; hop: {})",
-                                hop.file, check_ln, ext.total_lines, hop.raw
+                                hop.file, check_ln, total, hop.raw
                             )),
                             summary: String::new(),
                         };
@@ -2431,12 +2470,60 @@ impl KagamiIndex {
             let mut hop_ids: Vec<String> = Vec::new();
             if let Some(ref sym_query) = hop.symbol {
                 if file_ext.is_some() && !is_markdown_path(&hop.file) {
+                    let cited_range = hop.line.map(|ln| {
+                        let hi = hop.end_line.unwrap_or(ln).max(ln);
+                        (ln, hi)
+                    });
                     for s in file_syms {
-                        if symbol_matches_query(s, sym_query) {
+                        if !symbol_matches_query(s, sym_query) {
+                            continue;
+                        }
+                        if let Some((lo, hi)) = cited_range {
+                            let span_lo = s.span.start_line.saturating_sub(2);
+                            let span_hi = s.span.end_line.saturating_add(2);
+                            if lo <= span_hi && hi >= span_lo {
+                                hop_ids.push(s.id.clone());
+                            }
+                        } else {
                             hop_ids.push(s.id.clone());
                         }
                     }
                     let mut matched = !hop_ids.is_empty();
+                    if !matched
+                        && let Some(edge_indices) = edges_by_file.get(hop.file.as_str())
+                    {
+                        for &eidx in edge_indices {
+                            let edge = &head_idx.graph.edges[eidx];
+                            let Some(to_sym) = head_idx.graph.symbols.get(&edge.to) else {
+                                continue;
+                            };
+                            if !symbol_matches_query(to_sym, sym_query) {
+                                continue;
+                            }
+                            let line_matches = match cited_range {
+                                None => true,
+                                Some((lo, hi)) => {
+                                    let edge_near = edge.line > 0
+                                        && edge.line >= lo.saturating_sub(2)
+                                        && edge.line <= hi.saturating_add(2);
+                                    let from_encloses = head_idx
+                                        .graph
+                                        .symbols
+                                        .get(&edge.from)
+                                        .is_some_and(|fs| {
+                                            fs.file == hop.file
+                                                && fs.span.start_line <= hi
+                                                && fs.span.end_line >= lo
+                                        });
+                                    edge_near || from_encloses
+                                }
+                            };
+                            if line_matches {
+                                hop_ids.push(to_sym.id.clone());
+                                matched = true;
+                            }
+                        }
+                    }
                     if !matched
                         && let Some(ext) = file_ext
                         && ext
@@ -2444,31 +2531,34 @@ impl KagamiIndex {
                             .iter()
                             .any(|u| u.local_name == *sym_query || u.target_path.ends_with(sym_query))
                     {
-                        matched = true;
-                    }
-                    if !matched
-                        && let Some(edge_indices) = edges_by_file.get(hop.file.as_str())
-                    {
-                        for &eidx in edge_indices {
-                            let edge = &head_idx.graph.edges[eidx];
-                            if let Some(to_sym) = head_idx.graph.symbols.get(&edge.to)
-                                && symbol_matches_query(to_sym, sym_query)
-                            {
-                                hop_ids.push(to_sym.id.clone());
-                                matched = true;
-                            }
+                        let enclosed_by_unrelated = cited_range.is_some_and(|(lo, hi)| {
+                            file_syms.iter().any(|s| {
+                                !is_non_code_boundary_kind(s.kind)
+                                    && s.span.start_line <= lo
+                                    && s.span.end_line >= hi
+                            })
+                        });
+                        if !enclosed_by_unrelated {
+                            matched = true;
                         }
                     }
                     if !matched {
+                        let reason = match cited_range {
+                            Some((lo, _)) => format!(
+                                "reachability_trace cites symbol '{}' at {}:{} which does not match any definition or reference at that line (hop: {})",
+                                sym_query, hop.file, lo, hop.raw
+                            ),
+                            None => format!(
+                                "reachability_trace cites symbol '{}' not found in '{}' at head (hop: {})",
+                                sym_query, hop.file, hop.raw
+                            ),
+                        };
                         return ReachabilityCorroboration {
                             valid: false,
                             hops_checked: resolved_hop_ids.len(),
                             symbols_corroborated,
                             graph_links_confirmed: 0,
-                            rejection_reason: Some(format!(
-                                "reachability_trace cites symbol '{}' not found in '{}' at head (hop: {})",
-                                sym_query, hop.file, hop.raw
-                            )),
+                            rejection_reason: Some(reason),
                             summary: String::new(),
                         };
                     }
@@ -2790,8 +2880,99 @@ fn is_valid_symbol_token(raw: &str) -> bool {
     true
 }
 
+fn git_blob_line_count(repo: &Path, git_ref: &str, rel_path: &str) -> Option<usize> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let count = text.lines().count();
+    if count > 0 { Some(count) } else { None }
+}
+
 fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'[' | b']' | b'@')
+}
+
+fn strip_unmatched_leading_brackets(mut start: usize, end: usize, evidence: &str) -> (usize, &str) {
+    let bytes = evidence.as_bytes();
+    while start < end && bytes[start] == b'[' {
+        let rest = &evidence[start..end];
+        let opens = rest.bytes().filter(|&b| b == b'[').count();
+        let closes = rest.bytes().filter(|&b| b == b']').count();
+        if opens > closes {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    (start, &evidence[start..end])
+}
+
+fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
+    let bytes = evidence.as_bytes();
+    // Case A: `path with spaces`:line or "path with spaces":line
+    if colon_idx > 0 && matches!(bytes[colon_idx - 1], b'`' | b'"' | b'\'') {
+        let delim = bytes[colon_idx - 1];
+        if let Some(open_idx) = evidence[..colon_idx - 1].rfind(delim as char) {
+            let candidate = &evidence[open_idx + 1..colon_idx - 1];
+            if !candidate.contains('\n') && is_plausible_repo_path(candidate, false) {
+                return (open_idx + 1, candidate);
+            }
+        }
+    }
+
+    // Case B: `path with spaces:line` (colon inside backticks or quotes)
+    if let Some((open_idx, delim)) = find_enclosing_quote_start(evidence, colon_idx)
+        && evidence[colon_idx + 1..].find(delim as char).is_some_and(|rel| {
+            let after_colon = &evidence[colon_idx + 1..colon_idx + 1 + rel];
+            after_colon
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'L' | b'-'))
+        })
+    {
+        let candidate = &evidence[open_idx + 1..colon_idx];
+        if !candidate.contains('\n') && is_plausible_repo_path(candidate, false) {
+            return (open_idx + 1, candidate);
+        }
+    }
+
+    // Case C: unquoted path token
+    let mut path_end = colon_idx;
+    if path_end > 0 && matches!(bytes[path_end - 1], b'`' | b'"' | b'\'') {
+        path_end -= 1;
+    }
+    let mut path_start = path_end;
+    while path_start > 0 && is_path_byte(bytes[path_start - 1]) {
+        path_start -= 1;
+    }
+    strip_unmatched_leading_brackets(path_start, path_end, evidence)
+}
+
+fn find_enclosing_quote_start(evidence: &str, pos: usize) -> Option<(usize, u8)> {
+    let prefix = &evidence[..pos];
+    for delim in *b"`\"" {
+        let mut count = 0usize;
+        let mut last = None;
+        for (idx, b) in prefix.bytes().enumerate() {
+            if b == delim {
+                count += 1;
+                last = Some(idx);
+            }
+        }
+        if count % 2 == 1
+            && let Some(idx) = last
+            && !prefix[idx..].contains('\n')
+        {
+            return Some((idx, delim));
+        }
+    }
+    None
 }
 
 pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
@@ -2808,7 +2989,7 @@ pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
                 while start > 0 && is_path_byte(bytes[start - 1]) {
                     start -= 1;
                 }
-                let raw_path = &evidence[start..i];
+                let (start, raw_path) = strip_unmatched_leading_brackets(start, i, evidence);
                 if is_plausible_repo_path(raw_path, true) {
                     let sym_start = i + 2;
                     let mut sym_end = sym_start;
@@ -2843,16 +3024,8 @@ pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
                 continue;
             }
 
-            // Case 2: file:line (or `file`:line)
-            let mut path_end = i;
-            if path_end > 0 && matches!(bytes[path_end - 1], b'`' | b'"' | b'\'') {
-                path_end -= 1;
-            }
-            let mut path_start = path_end;
-            while path_start > 0 && is_path_byte(bytes[path_start - 1]) {
-                path_start -= 1;
-            }
-            let raw_path = &evidence[path_start..path_end];
+            // Case 2: file:line (or `file`:line or `file with spaces:line`)
+            let (path_start, raw_path) = scan_path_before_colon(evidence, i);
 
             let mut num_start = i + 1;
             if num_start < bytes.len() && bytes[num_start] == b'L' {
@@ -4509,5 +4682,151 @@ struct PreexistingDeadType {
         assert!(unicode_ok.valid, "unicode arrow after symbol must succeed; got {unicode_ok:?}");
         assert_eq!(unicode_ok.hops_checked, 3);
         assert_eq!(unicode_ok.symbols_corroborated, 3);
+
+        // 7. Out-of-range line in unindexed workflow file must be rejected
+        let ci_bad_line = idx.corroborate_reachability_trace(
+            ".github/workflows/ci.yml:99 (missing permissions)",
+            ".github/workflows/ci.yml",
+        );
+        assert!(!ci_bad_line.valid, "out-of-range workflow line must fail");
+    }
+
+    #[test]
+    fn test_review_hardening_moved_symbols_sql_comments_line_binding_and_path_delimiters() {
+        // 1. Deleted SQL comment (`-- note` => `--- note` in diff) must not cut off hunk parsing
+        let sql_diff = concat!(
+            "diff --git a/src/query.rs b/src/query.rs\n",
+            "--- a/src/query.rs\n",
+            "+++ b/src/query.rs\n",
+            "@@ -1,5 +1,5 @@\n",
+            " const Q: &str = \"\n",
+            "--- old sql comment\n",
+            " SELECT 1\n",
+            "-FROM old_tbl\n",
+            "+FROM new_tbl\n",
+            " \";\n",
+        );
+        let parsed = parse_changed_file_lines(sql_diff);
+        assert!(
+            parsed.added_lines.contains(&3),
+            "hunk lines after deleted `-- ` comment must still be parsed; got {parsed:?}"
+        );
+
+        // 2. Truncated boundary summary emits an explicit truncation notice in xbound summary
+        let trunc_summary = ChangedBoundarySummary {
+            total_changed_symbols: 50,
+            symbols_with_external_callers: 1,
+            symbols_with_bridges: 0,
+            symbols: vec![ChangedSymbolBoundary {
+                file: "src/a.rs".to_string(),
+                symbol: "foo".to_string(),
+                kind: "function".to_string(),
+                lang: "rust".to_string(),
+                lines: [1, 5],
+                direct_callers: 1,
+                direct_callees: 0,
+                external_caller_files: vec!["src/b.rs".to_string()],
+                external_callee_files: Vec::new(),
+                bridges: Vec::new(),
+            }],
+            truncated: true,
+        };
+        let xbound_trunc = trunc_summary.format_xbound_summary(4096).unwrap();
+        assert!(xbound_trunc.contains("truncated"), "xbound={xbound_trunc}");
+        assert!(
+            xbound_trunc.contains("preflight boundary map was capped"),
+            "xbound={xbound_trunc}"
+        );
+
+        // 3. Moved symbol between existing files must return Unknown (not NewInHead)
+        let repo = TempGitRepo::new("moved-and-trace-hardening");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"movedemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            "src/legacy.rs",
+            "pub fn parse_count(s: &str) -> usize {\n    s.len()\n}\n",
+        );
+        repo.write(
+            "src/parser.rs",
+            concat!(
+                "pub fn dispatch() -> usize {\n",
+                "    1\n",
+                "}\n\n",
+                "// gap 1\n// gap 2\n// gap 3\n\n",
+                "pub fn finish() -> usize {\n",
+                "    2\n",
+                "}\n",
+            ),
+        );
+        repo.write("src/ui views/view.ts", "export function render() {\n  return 1;\n}\n");
+        let base_sha = repo.commit_all("base");
+
+        // Move parse_count from src/legacy.rs into existing src/parser.rs
+        repo.write("src/legacy.rs", "pub fn remaining_legacy() -> usize { 0 }\n");
+        repo.write(
+            "src/parser.rs",
+            concat!(
+                "pub fn dispatch() -> usize {\n",
+                "    1\n",
+                "}\n\n",
+                "// gap 1\n// gap 2\n// gap 3\n\n",
+                "pub fn finish() -> usize {\n",
+                "    2\n",
+                "}\n\n",
+                "pub fn parse_count(s: &str) -> usize {\n",
+                "    s.len()\n",
+                "}\n",
+            ),
+        );
+        let head_sha = repo.commit_all("head");
+
+        let changed = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&changed, &HashSet::new()).with_diffs(&diffs);
+        let (idx, _pf) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha,
+            base_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+
+        // Zero budget must return immediately without scanning
+        assert!(
+            idx.changed_symbol_boundaries(&scope, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+
+        // Moved function parse_count must NOT be treated as NewInHead
+        assert_eq!(
+            idx.classify_target_symbol_newness("src/parser.rs", [13, 15], None),
+            TargetSymbolNewness::Unknown
+        );
+
+        // Symbol cited at an unrelated line in the same file must be rejected
+        let mismatched_line = idx.corroborate_reachability_trace(
+            "src/parser.rs:2 (finish)",
+            "src/parser.rs",
+        );
+        assert!(
+            !mismatched_line.valid,
+            "symbol at unrelated line must be rejected; got {mismatched_line:?}"
+        );
+
+        // Bracketed `[file:line]` and backticked paths with spaces must be accepted
+        let delimited_ok = idx.corroborate_reachability_trace(
+            "dispatch [src/parser.rs:1] -> `src/ui views/view.ts:1` (render)",
+            "src/parser.rs",
+        );
+        assert!(
+            delimited_ok.valid,
+            "bracketed and quoted space paths must corroborate; got {delimited_ok:?}"
+        );
+        assert_eq!(delimited_ok.hops_checked, 2);
+        assert_eq!(delimited_ok.symbols_corroborated, 2);
     }
 }

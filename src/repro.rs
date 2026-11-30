@@ -78,7 +78,10 @@ pub fn verify_repro(
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
     // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
-    let Some(cmd_str) = discover_targeted_test_cmd(&head_guard.path, &proposal.target_file) else {
+    let patch_targets = extract_patch_test_targets(&proposal.test_patch);
+    let Some((cmd_str, narrowed_to_patch)) =
+        discover_targeted_test_cmd_for_patch(&head_guard.path, &proposal.target_file, &patch_targets)
+    else {
         return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
     let head_container = container_name(run_id, &proposal.finding_id, "head");
@@ -95,6 +98,7 @@ pub fn verify_repro(
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
+    let mut used_inapplicable_new_code = false;
     let base_status = if let Err(apply_err) = apply_patch(&base_guard.path, &proposal.test_patch) {
         if let Some(status) = classify_base_inapplicability(
             repo,
@@ -103,6 +107,7 @@ pub fn verify_repro(
             kagami,
             "repro patch does not apply on base",
         ) {
+            used_inapplicable_new_code = true;
             status
         } else {
             return ReproOutcome {
@@ -125,6 +130,7 @@ pub fn verify_repro(
                 kagami,
                 "standalone repro failed to compile on base",
             ) {
+                used_inapplicable_new_code = true;
                 status
             } else {
                 return ReproOutcome {
@@ -143,6 +149,40 @@ pub fn verify_repro(
             };
         }
     };
+    // When relying on inapplicable_new_code without narrowing the test command to the patched
+    // test file/function, verify unpatched head passes the same suite so an unrelated pre-existing
+    // test failure cannot forge a blocker.
+    if used_inapplicable_new_code && !narrowed_to_patch {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&head_guard.path)
+            .args(["checkout", "--", "."])
+            .output();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&head_guard.path)
+            .args(["clean", "-fd"])
+            .output();
+        let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
+        let unpatched_res = run_test_command(
+            &head_guard.path,
+            &cmd_str,
+            effective_sandbox,
+            sandbox_image,
+            timeout,
+            &unpatched_container,
+        );
+        if unpatched_res.exit_code != 0 {
+            return ReproOutcome {
+                verified: false,
+                infra_error: unpatched_res.infra_error,
+                evidence: format!("PATCHED HEAD:\n{}\nUNPATCHED HEAD:\n{}", head_res.excerpt, unpatched_res.excerpt),
+                failure_reason: Some(
+                    "suite already failed on unpatched head; cannot confirm repro test caused the failure".into(),
+                ),
+            };
+        }
+    }
     ReproOutcome {
         verified: true,
         infra_error: false,
@@ -208,38 +248,219 @@ fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn discover_targeted_test_cmd(worktree: &Path, target_file: &str) -> Option<String> {
+#[derive(Debug, Default)]
+struct PatchTestTargets {
+    new_files: Vec<String>,
+    rust_fns: Vec<String>,
+    go_fns: Vec<String>,
+    py_fns: Vec<String>,
+}
+
+fn is_safe_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_safe_rel_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('/')
+        && !s.contains("..")
+        && !s.contains('\n')
+        && !s.contains('\r')
+}
+
+fn extract_patch_test_targets(patch: &str) -> PatchTestTargets {
+    let mut targets = PatchTestTargets::default();
+    let mut prev_minus_dev_null = false;
+    let mut saw_rust_test_attr = false;
+    for line in patch.lines() {
+        if line.starts_with("--- ") {
+            prev_minus_dev_null = line.trim() == "--- /dev/null";
+            saw_rust_test_attr = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let p = rest
+                .split('\t')
+                .next()
+                .unwrap_or(rest)
+                .trim()
+                .trim_matches('"');
+            let rel = p.strip_prefix("b/").unwrap_or(p);
+            if prev_minus_dev_null && rel != "/dev/null" && is_safe_rel_path(rel) {
+                targets.new_files.push(rel.to_string());
+            }
+            prev_minus_dev_null = false;
+            saw_rust_test_attr = false;
+            continue;
+        }
+        if line.starts_with("@@ ") || line.starts_with("diff --git ") {
+            saw_rust_test_attr = false;
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
+        let t = added.trim();
+        if t.contains("#[test]") || t.contains("#[tokio::test") || t.contains("#[actix_rt::test") {
+            saw_rust_test_attr = true;
+            continue;
+        }
+        if saw_rust_test_attr && t.starts_with("#[") {
+            continue;
+        }
+        if let Some(after_fn) = t
+            .strip_prefix("fn ")
+            .or_else(|| t.strip_prefix("async fn "))
+            .or_else(|| t.strip_prefix("pub fn "))
+            .or_else(|| t.strip_prefix("pub async fn "))
+        {
+            let name: String = after_fn
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if is_safe_ident(&name) && (saw_rust_test_attr || name.starts_with("test_")) {
+                targets.rust_fns.push(name);
+            }
+            saw_rust_test_attr = false;
+            continue;
+        }
+        if !t.is_empty() && !t.starts_with("//") {
+            saw_rust_test_attr = false;
+        }
+        if let Some(after_func) = t.strip_prefix("func ") {
+            let name: String = after_func
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.starts_with("Test") && is_safe_ident(&name) {
+                targets.go_fns.push(name);
+            }
+        }
+        if let Some(after_def) = t
+            .strip_prefix("def ")
+            .or_else(|| t.strip_prefix("async def "))
+        {
+            let name: String = after_def
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.starts_with("test_") && is_safe_ident(&name) {
+                targets.py_fns.push(name);
+            }
+        }
+    }
+    targets.rust_fns.sort();
+    targets.rust_fns.dedup();
+    targets.go_fns.sort();
+    targets.go_fns.dedup();
+    targets.py_fns.sort();
+    targets.py_fns.dedup();
+    targets
+}
+
+fn discover_targeted_test_cmd_for_patch(
+    worktree: &Path,
+    target_file: &str,
+    targets: &PatchTestTargets,
+) -> Option<(String, bool)> {
     let full = worktree.join(target_file);
     let mut cur = full.parent()?;
     while cur.starts_with(worktree) {
         if cur.join("Cargo.toml").exists() {
-            if let Some(pkg) = parse_cargo_pkg_name(&cur.join("Cargo.toml")) {
-                return Some(format!("cargo test -p {pkg} -- --nocapture"));
+            let pkg_flag = parse_cargo_pkg_name(&cur.join("Cargo.toml"))
+                .map(|pkg| format!(" -p {pkg}"))
+                .unwrap_or_default();
+            if targets.rust_fns.len() == 1 {
+                return Some((
+                    format!("cargo test{pkg_flag} {} -- --nocapture", targets.rust_fns[0]),
+                    true,
+                ));
             }
-            return Some("cargo test -- --nocapture".to_string());
+            if targets.new_files.len() == 1 {
+                let nf = worktree.join(&targets.new_files[0]);
+                if let Ok(rel) = nf.strip_prefix(cur)
+                    && rel.starts_with("tests")
+                    && let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
+                    && is_safe_ident(stem)
+                {
+                    return Some((
+                        format!("cargo test{pkg_flag} --test {stem} -- --nocapture"),
+                        true,
+                    ));
+                }
+            }
+            return Some((format!("cargo test{pkg_flag} -- --nocapture"), false));
         }
         if cur.join("go.mod").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let rel_dir = full.parent()?.strip_prefix(cur).ok()?;
             let pkg_path = if rel_dir.as_os_str().is_empty() { ".".to_string() } else { format!("./{}", rel_dir.to_string_lossy()) };
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
-            return Some(format!("{cd_prefix}go test -race -count=1 {pkg_path}"));
+            if !targets.go_fns.is_empty() {
+                let pat = format!("^({})$", targets.go_fns.join("|"));
+                return Some((
+                    format!("{cd_prefix}go test -race -count=1 -run {} {pkg_path}", shell_quote(&pat)),
+                    true,
+                ));
+            }
+            return Some((format!("{cd_prefix}go test -race -count=1 {pkg_path}"), false));
         }
         if cur.join("package.json").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
+            let rel_new_tests: Vec<String> = targets
+                .new_files
+                .iter()
+                .filter_map(|f| {
+                    let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
+                    Some(shell_quote(&rel.to_string_lossy()))
+                })
+                .collect();
+            let narrowed = !rel_new_tests.is_empty();
+            let file_args = if narrowed {
+                format!(" {}", rel_new_tests.join(" "))
+            } else {
+                String::new()
+            };
             if cur.join("node_modules/.bin/vitest").exists() {
-                return Some(format!("{cd_prefix}./node_modules/.bin/vitest run"));
+                return Some((
+                    format!("{cd_prefix}./node_modules/.bin/vitest run{file_args}"),
+                    narrowed,
+                ));
             }
-            return Some(format!("{cd_prefix}bun test"));
+            return Some((format!("{cd_prefix}bun test{file_args}"), narrowed));
         }
         if cur.join("pyproject.toml").exists() || cur.join("pytest.ini").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
-            if cur.join(".venv/bin/pytest").exists() {
-                return Some(format!("{cd_prefix}.venv/bin/pytest -q"));
+            let bin = if cur.join(".venv/bin/pytest").exists() {
+                ".venv/bin/pytest"
+            } else {
+                "pytest"
+            };
+            let rel_new_tests: Vec<String> = targets
+                .new_files
+                .iter()
+                .filter_map(|f| {
+                    let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
+                    Some(shell_quote(&rel.to_string_lossy()))
+                })
+                .collect();
+            let mut extra = String::new();
+            let mut narrowed = false;
+            if !rel_new_tests.is_empty() {
+                extra.push(' ');
+                extra.push_str(&rel_new_tests.join(" "));
+                narrowed = true;
             }
-            return Some(format!("{cd_prefix}pytest -q"));
+            if !targets.py_fns.is_empty() {
+                let expr = targets.py_fns.join(" or ");
+                extra.push_str(&format!(" -k {}", shell_quote(&expr)));
+                narrowed = true;
+            }
+            return Some((format!("{cd_prefix}{bin} -q{extra}"), narrowed));
         }
         if cur == worktree { break; }
         cur = cur.parent()?;
@@ -367,6 +588,12 @@ mod tests {
             "export function existingAdd(a, b) {\n  return a + b;\n}\n",
         )
         .unwrap();
+        // Pre-existing unrelated failing test in the same package must NOT forge a blocker
+        std::fs::write(
+            dir.join("src/unrelated_broken.test.js"),
+            "import { test, expect } from \"bun:test\";\ntest(\"unrelated broken\", () => { expect(1).toBe(2); });\n",
+        )
+        .unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "base"]);
         let base_sha = git(&["rev-parse", "HEAD"]);
@@ -456,6 +683,42 @@ new file mode 100644
             !existing_outcome.verified,
             "existing symbol must NOT qualify as inapplicable_new_code: {:?}",
             existing_outcome
+        );
+
+        // Passing repro test for newSub must NOT be verified even when an unrelated test fails
+        let passing_patch = r#"diff --git a/src/repro_passing.test.js b/src/repro_passing.test.js
+new file mode 100644
+--- /dev/null
++++ b/src/repro_passing.test.js
+@@ -0,0 +1,6 @@
++import { test, expect } from "bun:test";
++import { newSub } from "./math.js";
++
++test("newSub returns sum", () => {
++  expect(newSub(5, 2)).toBe(7);
++});
+"#;
+        let passing_proposal = ReproProposal {
+            finding_id: "C-003".to_string(),
+            target_file: "src/math.js".to_string(),
+            target_lines: [5, 7],
+            base_target_file: Some("src/math.js".to_string()),
+            test_patch: passing_patch.to_string(),
+        };
+        let passing_outcome = verify_repro(
+            &dir,
+            &base_sha,
+            &head_sha,
+            &passing_proposal,
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(30),
+            Some(&kagami),
+        );
+        assert!(
+            !passing_outcome.verified,
+            "passing repro test must NOT verify even when unrelated suite test fails: {:?}",
+            passing_outcome
         );
 
         let _ = std::fs::remove_dir_all(&dir);
