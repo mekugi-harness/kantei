@@ -1,5 +1,6 @@
 use crate::types::StageDiagnostic;
 use anyhow::{Context, Result, bail};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, analyze_dead};
@@ -13,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -93,6 +94,56 @@ impl KagamiOpError {
     }
 }
 
+struct CancelContext {
+    flag: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Arc<Mutex<Child>>>>>,
+}
+
+impl CancelContext {
+    fn new(cancelled: bool) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(cancelled)),
+            active_child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn register_child(&self, child: Arc<Mutex<Child>>) -> Result<ActiveChildGuard<'_>> {
+        if let Ok(mut slot) = self.active_child.lock() {
+            *slot = Some(Arc::clone(&child));
+        }
+        let guard = ActiveChildGuard { ctx: self };
+        if self.is_cancelled() {
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            drop(guard);
+            return Err(CancelledError.into());
+        }
+        Ok(guard)
+    }
+}
+
+struct ActiveChildGuard<'a> {
+    ctx: &'a CancelContext,
+}
+
+impl Drop for ActiveChildGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.ctx.active_child.lock() {
+            *slot = None;
+        }
+    }
+}
+
 struct CancelGuard {
     done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -111,28 +162,35 @@ impl Drop for CancelGuard {
     }
 }
 
-fn is_cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Acquire)
+fn trigger_cancel(flag: &AtomicBool, active_child: &Mutex<Option<Arc<Mutex<Child>>>>) {
+    flag.store(true, Ordering::Release);
+    let child = active_child.lock().ok().and_then(|slot| slot.clone());
+    if let Some(child_arc) = child
+        && let Ok(mut c) = child_arc.lock()
+    {
+        let _ = c.kill();
+    }
 }
 
 fn run_with_cancel_timeout<T, F>(timeout: Duration, work: F) -> Result<T, KagamiOpError>
 where
-    F: FnOnce(&AtomicBool) -> Result<T>,
+    F: FnOnce(&CancelContext) -> Result<T>,
 {
     if timeout.is_zero() {
-        let cancel = AtomicBool::new(true);
-        return match work(&cancel) {
+        let ctx = CancelContext::new(true);
+        return match work(&ctx) {
             Ok(v) => Ok(v),
-            Err(e) if e.is::<CancelledError>() || is_cancelled(&cancel) => {
+            Err(e) if e.is::<CancelledError>() || ctx.is_cancelled() => {
                 Err(KagamiOpError::TimedOut(timeout))
             }
             Err(e) => Err(KagamiOpError::Failed(format!("{e:#}"))),
         };
     }
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx = CancelContext::new(false);
     let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let cancel_thread = Arc::clone(&cancel);
+    let flag_thread = Arc::clone(&ctx.flag);
+    let child_thread = Arc::clone(&ctx.active_child);
     let done_thread = Arc::clone(&done);
     let deadline = Instant::now() + timeout;
 
@@ -144,7 +202,7 @@ where
         while !*finished {
             let now = Instant::now();
             if now >= deadline {
-                cancel_thread.store(true, Ordering::Release);
+                trigger_cancel(&flag_thread, &child_thread);
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -153,7 +211,7 @@ where
             };
             finished = guard;
             if wait_res.timed_out() && !*finished && Instant::now() >= deadline {
-                cancel_thread.store(true, Ordering::Release);
+                trigger_cancel(&flag_thread, &child_thread);
                 break;
             }
         }
@@ -164,9 +222,9 @@ where
         handle: Some(handle),
     };
 
-    match work(&cancel) {
+    match work(&ctx) {
         Ok(v) => Ok(v),
-        Err(e) if e.is::<CancelledError>() || is_cancelled(&cancel) => {
+        Err(e) if e.is::<CancelledError>() || ctx.is_cancelled() => {
             Err(KagamiOpError::TimedOut(timeout))
         }
         Err(e) => Err(KagamiOpError::Failed(format!("{e:#}"))),
@@ -206,26 +264,133 @@ fn is_manifest_file(rel_path: &str) -> bool {
         || rel_path.ends_with("/go.mod")
 }
 
+fn is_dot_ignore_file(rel_path: &str) -> bool {
+    rel_path == ".ignore" || rel_path.ends_with("/.ignore")
+}
+
+struct PinnedIgnoreRules {
+    matchers: Vec<(String, Gitignore)>,
+}
+
+impl PinnedIgnoreRules {
+    fn from_blobs(entries: &[(&str, &Arc<[u8]>)]) -> Self {
+        let mut sorted: Vec<(&str, &Arc<[u8]>)> = entries.to_vec();
+        sorted.sort_by_key(|(path, _)| (path.matches('/').count(), *path));
+
+        let mut matchers = Vec::new();
+        for (path, bytes) in sorted {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+            let mut builder = GitignoreBuilder::new(Path::new(dir));
+            for line in text.lines() {
+                let _ = builder.add_line(None, line);
+            }
+            if let Ok(gi) = builder.build() {
+                matchers.push((dir.to_string(), gi));
+            }
+        }
+        Self { matchers }
+    }
+
+    fn is_ignored(&self, rel_path: &str) -> bool {
+        if self.matchers.is_empty() {
+            return false;
+        }
+        let path = Path::new(rel_path);
+        let mut ignored = false;
+        for (dir, gi) in &self.matchers {
+            let in_scope = dir.is_empty()
+                || rel_path
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !in_scope {
+                continue;
+            }
+            match gi.matched_path_or_any_parents(path, false) {
+                ignore::Match::Ignore(_) => ignored = true,
+                ignore::Match::Whitelist(_) => ignored = false,
+                ignore::Match::None => {}
+            }
+        }
+        ignored
+    }
+}
+
 struct TreeBlob {
     path: String,
     oid: String,
 }
 
-fn list_git_tree_at_ref(repo: &Path, git_ref: &str) -> Result<(HashSet<String>, Vec<TreeBlob>)> {
-    let out = Command::new("git")
+fn run_git_output_cancellable(
+    repo: &Path,
+    args: &[&str],
+    cancel: &CancelContext,
+) -> Result<Vec<u8>> {
+    if cancel.is_cancelled() {
+        return Err(CancelledError.into());
+    }
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["ls-tree", "-r", "-z", git_ref])
-        .output()
-        .with_context(|| format!("run git ls-tree for {git_ref}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git ls-tree {git_ref} failed: {}", stderr.trim());
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn git {:?}", args))?;
+
+    let mut stdout = child.stdout.take().context("take git stdout")?;
+    let mut stderr = child.stderr.take().context("take git stderr")?;
+    let child_arc = Arc::new(Mutex::new(child));
+    let active_guard = cancel.register_child(Arc::clone(&child_arc))?;
+
+    let (stdout_buf, stderr_buf) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let mut out_buf = Vec::new();
+        let read_res = stdout.read_to_end(&mut out_buf);
+        let err_buf = stderr_handle.join().unwrap_or_default();
+        (read_res.map(|_| out_buf), err_buf)
+    });
+
+    drop(active_guard);
+    let status = child_arc
+        .lock()
+        .map_err(|_| anyhow::anyhow!("git child mutex poisoned"))?
+        .wait()
+        .with_context(|| format!("wait for git {:?}", args))?;
+
+    if cancel.is_cancelled() {
+        return Err(CancelledError.into());
     }
+    let stdout_bytes = stdout_buf.with_context(|| format!("read stdout of git {:?}", args))?;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_buf);
+        bail!("git {:?} failed: {}", args, stderr_text.trim());
+    }
+    Ok(stdout_bytes)
+}
+
+fn list_git_tree_at_ref(
+    repo: &Path,
+    git_ref: &str,
+    cancel: &CancelContext,
+) -> Result<(HashSet<String>, Vec<TreeBlob>)> {
+    let stdout = run_git_output_cancellable(
+        repo,
+        &["ls-tree", "--full-tree", "-r", "-z", git_ref],
+        cancel,
+    )?;
 
     let mut known_paths = HashSet::new();
     let mut blobs = Vec::new();
-    for entry in out.stdout.split(|&b| b == 0) {
+    for entry in stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
@@ -260,35 +425,22 @@ fn list_git_tree_at_ref(repo: &Path, git_ref: &str) -> Result<(HashSet<String>, 
     Ok((known_paths, blobs))
 }
 
-fn read_git_blob_single(repo: &Path, oid: &str) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["cat-file", "blob", oid])
-        .output()
-        .with_context(|| format!("run git cat-file blob {oid}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git cat-file blob {oid} failed: {}", stderr.trim());
-    }
-    Ok(out.stdout)
-}
-
 fn read_git_blobs_batch(
     repo: &Path,
     oids: &[String],
-    cancel: &AtomicBool,
+    cancel: &CancelContext,
 ) -> Result<HashMap<String, Arc<[u8]>>> {
     if oids.is_empty() {
         return Ok(HashMap::new());
     }
-    if is_cancelled(cancel) {
+    if cancel.is_cancelled() {
         return Err(CancelledError.into());
     }
 
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -298,14 +450,16 @@ fn read_git_blobs_batch(
 
     let stdin = child.stdin.take().context("take git cat-file stdin")?;
     let stdout = child.stdout.take().context("take git cat-file stdout")?;
-    let stderr = child.stderr.take();
+    let mut stderr = child.stderr.take();
+    let child_arc = Arc::new(Mutex::new(child));
+    let active_guard = cancel.register_child(Arc::clone(&child_arc))?;
 
     let mut loaded: HashMap<String, Arc<[u8]>> = HashMap::with_capacity(oids.len());
     let read_res: Result<()> = std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
             let mut w = BufWriter::new(stdin);
             for (idx, oid) in oids.iter().enumerate() {
-                if idx & 63 == 0 && is_cancelled(cancel) {
+                if idx & 63 == 0 && cancel.is_cancelled() {
                     break;
                 }
                 if w.write_all(oid.as_bytes()).is_err() || w.write_all(b"\n").is_err() {
@@ -320,7 +474,7 @@ fn read_git_blobs_batch(
         let mut loop_res: Result<()> = Ok(());
 
         for oid in oids {
-            if is_cancelled(cancel) {
+            if cancel.is_cancelled() {
                 loop_res = Err(CancelledError.into());
                 break;
             }
@@ -328,14 +482,22 @@ fn read_git_blobs_batch(
             let n = match reader.read_line(&mut header) {
                 Ok(n) => n,
                 Err(e) => {
-                    loop_res = Err(e).context("read git cat-file --batch header");
+                    loop_res = if cancel.is_cancelled() {
+                        Err(CancelledError.into())
+                    } else {
+                        Err(e).context("read git cat-file --batch header")
+                    };
                     break;
                 }
             };
             if n == 0 {
-                loop_res = Err(anyhow::anyhow!(
-                    "unexpected EOF from git cat-file --batch while reading {oid}"
-                ));
+                loop_res = if cancel.is_cancelled() {
+                    Err(CancelledError.into())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "unexpected EOF from git cat-file --batch while reading {oid}"
+                    ))
+                };
                 break;
             }
             let trimmed = header.trim_end_matches(['\r', '\n']);
@@ -345,7 +507,10 @@ fn read_git_blobs_batch(
                 continue;
             };
             if second == "missing" || second == "ambiguous" {
-                continue;
+                loop_res = Err(anyhow::anyhow!(
+                    "git object {oid} is {second} locally (GIT_NO_LAZY_FETCH=1)"
+                ));
+                break;
             }
             let Some(size_str) = parts.next() else {
                 continue;
@@ -362,7 +527,11 @@ fn read_git_blobs_batch(
                     &mut reader.by_ref().take((size as u64).saturating_add(1)),
                     &mut io::sink(),
                 ) {
-                    loop_res = Err(e).context("skip oversized git blob");
+                    loop_res = if cancel.is_cancelled() {
+                        Err(CancelledError.into())
+                    } else {
+                        Err(e).context("skip oversized git blob")
+                    };
                     break;
                 }
                 continue;
@@ -370,12 +539,20 @@ fn read_git_blobs_batch(
 
             let mut buf = vec![0u8; size];
             if let Err(e) = reader.read_exact(&mut buf) {
-                loop_res = Err(e).with_context(|| format!("read git blob {oid}"));
+                loop_res = if cancel.is_cancelled() {
+                    Err(CancelledError.into())
+                } else {
+                    Err(e).with_context(|| format!("read git blob {oid}"))
+                };
                 break;
             }
             let mut nl = [0u8; 1];
             if let Err(e) = reader.read_exact(&mut nl) {
-                loop_res = Err(e).with_context(|| format!("read trailing newline for {oid}"));
+                loop_res = if cancel.is_cancelled() {
+                    Err(CancelledError.into())
+                } else {
+                    Err(e).with_context(|| format!("read trailing newline for {oid}"))
+                };
                 break;
             }
             loaded.insert(oid.clone(), Arc::from(buf));
@@ -383,19 +560,28 @@ fn read_git_blobs_batch(
 
         if loop_res.is_err() {
             drop(reader);
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut c) = child_arc.lock() {
+                let _ = c.kill();
+            }
         }
         let _ = writer.join();
         loop_res
     });
 
-    read_res?;
+    drop(active_guard);
+    let status = child_arc
+        .lock()
+        .map_err(|_| anyhow::anyhow!("git cat-file child mutex poisoned"))?
+        .wait()
+        .context("wait for git cat-file --batch")?;
 
-    let status = child.wait().context("wait for git cat-file --batch")?;
+    read_res?;
+    if cancel.is_cancelled() {
+        return Err(CancelledError.into());
+    }
     if !status.success() {
         let mut err_text = String::new();
-        if let Some(mut se) = stderr {
+        if let Some(ref mut se) = stderr {
             let _ = se.read_to_string(&mut err_text);
         }
         bail!("git cat-file --batch exited {status}: {}", err_text.trim());
@@ -418,23 +604,52 @@ fn build_indexed_ref(
     };
 
     run_with_cancel_timeout(timeout, |cancel| {
-        if is_cancelled(cancel) {
+        if cancel.is_cancelled() {
             return Err(CancelledError.into());
         }
 
-        let (known_paths, blobs) = list_git_tree_at_ref(repo, git_ref)?;
-        if is_cancelled(cancel) {
+        let (known_paths, blobs) = list_git_tree_at_ref(repo, git_ref, cancel)?;
+        if cancel.is_cancelled() {
             return Err(CancelledError.into());
         }
 
-        let kagami_cfg = match blobs.iter().find(|b| b.path == ".kagami.toml") {
-            Some(cfg_blob) => {
-                let raw = read_git_blob_single(repo, &cfg_blob.oid)?;
-                let text = std::str::from_utf8(&raw).context("decode .kagami.toml as UTF-8")?;
+        // Load pinned .kagami.toml and committed .ignore files in one batch before filtering sources
+        let mut meta_oids: Vec<String> = Vec::new();
+        let mut meta_seen: HashSet<&str> = HashSet::new();
+        let mut kagami_toml_oid: Option<&str> = None;
+        let mut ignore_entries: Vec<(&str, &str)> = Vec::new();
+        for blob in &blobs {
+            if blob.path == ".kagami.toml" {
+                kagami_toml_oid = Some(blob.oid.as_str());
+                if meta_seen.insert(blob.oid.as_str()) {
+                    meta_oids.push(blob.oid.clone());
+                }
+            } else if !has_meta_dir_component(&blob.path) && is_dot_ignore_file(&blob.path) {
+                ignore_entries.push((blob.path.as_str(), blob.oid.as_str()));
+                if meta_seen.insert(blob.oid.as_str()) {
+                    meta_oids.push(blob.oid.clone());
+                }
+            }
+        }
+
+        let meta_blobs = read_git_blobs_batch(repo, &meta_oids, cancel)?;
+        if cancel.is_cancelled() {
+            return Err(CancelledError.into());
+        }
+
+        let kagami_cfg = match kagami_toml_oid.and_then(|oid| meta_blobs.get(oid)) {
+            Some(raw) => {
+                let text = std::str::from_utf8(raw).context("decode .kagami.toml as UTF-8")?;
                 KagamiConfig::parse(text).context("parse .kagami.toml")?
             }
             None => KagamiConfig::default(),
         };
+
+        let resolved_ignores: Vec<(&str, &Arc<[u8]>)> = ignore_entries
+            .into_iter()
+            .filter_map(|(path, oid)| meta_blobs.get(oid).map(|b| (path, b)))
+            .collect();
+        let dot_ignore = PinnedIgnoreRules::from_blobs(&resolved_ignores);
 
         let extra_ignores = kagami_cfg
             .build_ignore_globset()
@@ -469,7 +684,10 @@ fn build_indexed_ref(
             }
             let manifest = is_manifest_file(&blob.path);
             if !manifest {
-                if extra_ignores.is_match(&blob.path) || is_minified_asset(&blob.path) {
+                if extra_ignores.is_match(&blob.path)
+                    || dot_ignore.is_ignored(&blob.path)
+                    || is_minified_asset(&blob.path)
+                {
                     continue;
                 }
                 if is_vendored_path(&blob.path) && !focus_paths.contains(&blob.path) {
@@ -486,7 +704,7 @@ fn build_indexed_ref(
         }
 
         let blob_map = read_git_blobs_batch(repo, &unique_oids, cancel)?;
-        if is_cancelled(cancel) {
+        if cancel.is_cancelled() {
             return Err(CancelledError.into());
         }
 
@@ -518,7 +736,7 @@ fn build_indexed_ref(
             known_paths: Some(&known_paths),
             extra_ignores: Some(&extra_ignores),
             test_paths: test_paths.as_ref(),
-            cancel: Some(cancel),
+            cancel: Some(cancel.flag()),
             parse_timeout_micros,
         };
         let graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
@@ -767,7 +985,7 @@ impl KagamiIndex {
             ..SimilarOptions::default()
         };
         let pairs = run_with_cancel_timeout(timeout, |cancel| {
-            find_similar_all_cancellable(&all_funcs, &all_doc_units, &opts, Some(cancel))
+            find_similar_all_cancellable(&all_funcs, &all_doc_units, &opts, Some(cancel.flag()))
         })
         .map_err(|e| e.into_message("similar"))?;
         serde_json::to_value(&pairs)
@@ -928,6 +1146,57 @@ mod tests {
     }
 
     #[test]
+    fn test_indexing_from_repository_subdirectory_preserves_full_tree_paths() {
+        let repo = TempGitRepo::new("subdir");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"subdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            "src/main.rs",
+            "mod helper;\nfn main() { let _ = helper::used_from_main(); }\n",
+        );
+        repo.write(
+            "src/helper.rs",
+            "pub fn used_from_main() -> i32 { 1 }\nfn dead_in_helper() -> i32 { 2 }\n",
+        );
+        repo.write(
+            "other/pkg.ts",
+            "export function otherSiblingDead(): number { return 3; }\n",
+        );
+        let head_sha = repo.commit_all("init");
+
+        // Invoke from a subdirectory (src/) while passing repo-root-relative focus paths
+        let subdir = repo.path().join("src");
+        let focus = vec!["src/helper.rs".to_string(), "other/pkg.ts".to_string()];
+        let (index, preflight) = KagamiIndex::build(
+            subdir,
+            head_sha.clone(),
+            head_sha,
+            &focus,
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+
+        let dead = preflight.dead.expect("expected dead report");
+        let dead_names: Vec<&str> = dead["symbols"]
+            .as_array()
+            .expect("dead symbols array")
+            .iter()
+            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+            .collect();
+        assert!(dead_names.contains(&"dead_in_helper"), "dead={dead_names:?}");
+        assert!(dead_names.contains(&"otherSiblingDead"), "dead={dead_names:?}");
+        assert!(!dead_names.contains(&"used_from_main"), "dead={dead_names:?}");
+
+        let br = index
+            .blast_radius("src/helper.rs", "used_from_main", 2, false)
+            .expect("blast-radius from subdir should resolve root-relative path");
+        assert_eq!(br["target"]["file"], "src/helper.rs");
+        assert!(br["total_impacted"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
     fn test_similar_detects_copy_of_unchanged_helper_in_single_file_pr() {
         let repo = TempGitRepo::new("similar-unchanged");
         repo.write(
@@ -1080,17 +1349,30 @@ mod tests {
             "Cargo.toml",
             "[package]\nname = \"allow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
-        repo.write(".deadcode-allowlist", "allowlisted_dead_fn\n");
+        repo.write(
+            ".kagami.toml",
+            "ignore = [\"src/ignored_by_toml.rs\"]\n\n[dead]\nallowlist = \"custom-allowlist.txt\"\n",
+        );
+        repo.write("custom-allowlist.txt", "allowlisted_dead_fn\n");
+        repo.write(
+            "src/ignored_by_toml.rs",
+            "fn ignored_toml_dead_fn() -> i32 { 3 }\n",
+        );
         repo.write(
             "src/main.rs",
             "fn main() {}\nfn allowlisted_dead_fn() -> i32 { 1 }\nfn real_dead_fn() -> i32 { 2 }\n",
         );
-        let head_sha = repo.commit_all("with allowlist");
+        let head_sha = repo.commit_all("with .kagami.toml and custom allowlist");
 
-        // Remove .deadcode-allowlist from working tree to prove pinned ref is used
-        std::fs::remove_file(repo.path().join(".deadcode-allowlist")).expect("remove working tree allowlist");
+        // Corrupt working-tree .kagami.toml and remove custom-allowlist.txt to prove pinned ref is used
+        repo.write(".kagami.toml", "not valid toml = [[[\n");
+        std::fs::remove_file(repo.path().join("custom-allowlist.txt"))
+            .expect("remove working tree custom allowlist");
 
-        let focus = vec!["src/main.rs".to_string()];
+        let focus = vec![
+            "src/main.rs".to_string(),
+            "src/ignored_by_toml.rs".to_string(),
+        ];
         let (_index, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha.clone(),
@@ -1108,6 +1390,61 @@ mod tests {
             .collect();
         assert!(names.contains(&"real_dead_fn"), "names={names:?}");
         assert!(!names.contains(&"allowlisted_dead_fn"), "names={names:?}");
+        assert!(!names.contains(&"ignored_toml_dead_fn"), "names={names:?}");
+    }
+
+    #[test]
+    fn test_dot_ignore_read_from_pinned_ref_with_negation_and_subdir_scope() {
+        let repo = TempGitRepo::new("pinned-dot-ignore");
+        repo.write(".ignore", "fixtures/*.ts\n!fixtures/kept.ts\n");
+        repo.write("sub/.ignore", "skip_local.ts\n");
+        repo.write(
+            "fixtures/ignored.ts",
+            "function ignoredFixtureDead(): number { return 1; }\n",
+        );
+        repo.write(
+            "fixtures/kept.ts",
+            "function keptFixtureDead(): number { return 2; }\n",
+        );
+        repo.write(
+            "sub/skip_local.ts",
+            "function subdirIgnoredDead(): number { return 3; }\n",
+        );
+        repo.write(
+            "sub/live_local.ts",
+            "function subdirKeptDead(): number { return 4; }\n",
+        );
+        let head_sha = repo.commit_all("with committed .ignore files");
+
+        // Replace working-tree .ignore with opposite rules to prove pinned ref is used
+        repo.write(".ignore", "sub/live_local.ts\n");
+        std::fs::remove_file(repo.path().join("sub/.ignore")).expect("remove working tree sub/.ignore");
+
+        let focus = vec![
+            "fixtures/ignored.ts".to_string(),
+            "fixtures/kept.ts".to_string(),
+            "sub/skip_local.ts".to_string(),
+            "sub/live_local.ts".to_string(),
+        ];
+        let (_index, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head_sha.clone(),
+            head_sha,
+            &focus,
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        let dead = preflight.dead.expect("expected dead report");
+        let names: Vec<&str> = dead["symbols"]
+            .as_array()
+            .expect("dead symbols array")
+            .iter()
+            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+            .collect();
+        assert!(!names.contains(&"ignoredFixtureDead"), "names={names:?}");
+        assert!(names.contains(&"keptFixtureDead"), "names={names:?}");
+        assert!(!names.contains(&"subdirIgnoredDead"), "names={names:?}");
+        assert!(names.contains(&"subdirKeptDead"), "names={names:?}");
     }
 
     #[test]
