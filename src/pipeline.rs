@@ -5,7 +5,9 @@ use crate::backend::Backend;
 use crate::config;
 use crate::decision_log;
 use crate::git;
-use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiIndex};
+use crate::kagami::{
+    DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope, KagamiIndex,
+};
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
@@ -70,6 +72,7 @@ pub struct RunOptions {
     pub max_falsifier_steps: usize,
     pub timeout_secs: u64,
     pub auth: ResolvedAuth,
+    pub scip_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +346,7 @@ fn build_auxiliary_prompt_plans(
     test_diff_preview: &str,
     auditor_diff_preview: &str,
     dead_json: &str,
+    doc_diag_json: Option<&str>,
     sim_json: &str,
     advisory_schema_str: &str,
     auditor_schema_str: &str,
@@ -356,6 +360,12 @@ fn build_auxiliary_prompt_plans(
     // and when the auditor runs on the same model as the critic (otherwise KV cache cannot hit).
     let share_auditor = shard_prefixes.len() == 1 && auditor_model == critic_model && !has_truncated_prod_files;
     let shared_key = format!("kantei-{head_sha}-s0");
+    let doc_section = match doc_diag_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(docs) => format!(
+            "\n\nkagami doc health diagnostics (deterministic Markdown broken links, broken anchors, stale code refs, orphaned docs; surface valid issues in doc_and_wording_findings):\n{docs}"
+        ),
+        None => String::new(),
+    };
 
     let advisory_plan = if share_advisory {
         let shared_prefix = &shard_prefixes[0];
@@ -367,8 +377,8 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: shared_key.clone(),
             user_input: format!(
-            "{shared_prefix}\n\n=== STAGE ROLE ===\n{}{test_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
-            prompts::ADVISORY_CRITIC_INSTRUCTIONS
+                "{shared_prefix}\n\n=== STAGE ROLE ===\n{}{test_section}{doc_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
+                prompts::ADVISORY_CRITIC_INSTRUCTIONS
             ),
             // Match Shard 0's reasoning effort when sharing its prompt cache key: OpenAI/Codex
             // bakes reasoning.effort into the system preamble, so mismatched effort busts KV cache.
@@ -379,7 +389,7 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: format!("kantei-{head_sha}-advisory"),
             user_input: format!(
-                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{advisory_diff_preview}\n\n=== STAGE ROLE ===\n{}{doc_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
                 prompts::ADVISORY_CRITIC_INSTRUCTIONS
             ),
             thinking_effort: critic_effort.to_string(),
@@ -392,8 +402,8 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: shared_key,
             user_input: format!(
-            "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
-            prompts::AUDITOR_INSTRUCTIONS
+                "{shared_prefix}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}\n\nkagami similar (code-only, scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                prompts::AUDITOR_INSTRUCTIONS
             ),
             thinking_effort: auditor_effort.to_string(),
             defer_after_stage1a: true,
@@ -402,7 +412,7 @@ fn build_auxiliary_prompt_plans(
         StagePromptPlan {
             cache_key: format!("kantei-{head_sha}-auditor"),
             user_input: format!(
-                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (scoped to changed prod files):\n{dead_json}\n\nkagami similar (scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
+                "Target diff: {base_sha}..{head_sha}\n\nChanged files:\n{file_manifest}\n\nUnified diff:\n{auditor_diff_preview}\n\n=== STAGE ROLE ===\n{}\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}\n\nkagami similar (code-only, scoped to changed prod files):\n{sim_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{auditor_schema_str}",
                 prompts::AUDITOR_INSTRUCTIONS
             ),
             thinking_effort: auditor_effort.to_string(),
@@ -411,17 +421,6 @@ fn build_auxiliary_prompt_plans(
     };
 
     (advisory_plan, auditor_plan)
-}
-
-pub(crate) fn select_kagami_prod_paths(
-    files: &[git::ChangedFile],
-    generated_set: &HashSet<String>,
-) -> Vec<String> {
-    files
-        .iter()
-        .filter(|f| !f.is_test && !f.status.starts_with('D') && !generated_set.contains(&f.path))
-        .map(|f| f.path.clone())
-        .collect()
 }
 
 fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
@@ -766,6 +765,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let prep_approach_mode = opts.approach_mode;
     let prep_exclude_globs = kantei_cfg.diff.exclude_globs.clone();
     let prep_max_shard_bytes = kantei_cfg.diff.max_shard_bytes;
+    let prep_kagami_cfg = kantei_cfg.kagami.clone();
+    let prep_scip_files = opts.scip_files.clone();
 
     let (kagami, kagami_preflight, gate_eval, diffs, shard_plan, generated_set) =
         tokio::task::spawn_blocking(move || -> Result<_> {
@@ -779,7 +780,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prep_max_shard_bytes,
             );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-            let prod_paths = select_kagami_prod_paths(&prep_files, &generated_set);
+            let kagami_scope = KagamiDiffScope::from_changed_files(&prep_files, &generated_set);
+            let kagami_opts = KagamiAnalysisOptions::from_config_and_cli(
+                &prep_repo,
+                &prep_kagami_cfg,
+                &prep_scip_files,
+            );
             let kagami_timeout = DEFAULT_KAGAMI_TIMEOUT.min(
                 run_deadline.saturating_duration_since(std::time::Instant::now()),
             );
@@ -787,7 +793,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prep_repo.clone(),
                 prep_head.clone(),
                 prep_base.clone(),
-                &prod_paths,
+                &kagami_scope,
+                kagami_opts,
                 kagami_timeout,
             );
             let gate_eval = approach_gate::evaluate_gate_for_repo(
@@ -803,6 +810,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     stage_diagnostics.push(kagami_preflight.diagnostic);
     let kagami_dead = kagami_preflight.dead;
+    let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics;
     let kagami_similar = kagami_preflight.similar;
 
     let pr_context_text = match &opts.pr_context_path {
@@ -873,6 +881,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .as_ref()
         .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
         .unwrap_or_else(|| "null".to_string());
+    let doc_diag_json = kagami_doc_diagnostics
+        .as_ref()
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default());
     let sim_json = kagami_similar
         .as_ref()
         .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
@@ -887,6 +898,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &test_diff_preview,
         &auditor_diff_preview,
         &dead_json,
+        doc_diag_json.as_deref(),
         &sim_json,
         &advisory_schema_str,
         &auditor_schema_str,
@@ -2434,6 +2446,7 @@ mod tests {
     fn test_auxiliary_prompt_plans_1_shard_shares_prefix_and_cache_key() {
         let shard0_prefix = "Target diff: aaa..bbb\n\nFull changed file manifest:\n- src/lib.rs (M, +10 -2)\n\nAssigned Shard 1/1 (src):\n- src/lib.rs\n\nShard Unified Diff:\ndiff --git a/src/lib.rs b/src/lib.rs\n+fn foo() {}";
         let test_diff = "diff --git a/src/lib_test.rs b/src/lib_test.rs\n+#[test] fn t() {}";
+        let doc_diags = r#"{"total_dead":1,"symbols":[{"file":"docs/guide.md","reason":"broken_link","symbol":"missing.md"}]}"#;
         let (adv, aud) = build_auxiliary_prompt_plans(
             "deadbeef",
             "cafebabe",
@@ -2444,6 +2457,7 @@ mod tests {
             test_diff,
             "COMBINED_AUDITOR_DIFF",
             "null",
+            Some(doc_diags),
             "null",
             "{}",
             "{}",
@@ -2464,11 +2478,14 @@ mod tests {
         assert!(adv.user_input.starts_with(&expected_prefix));
         assert!(aud.user_input.starts_with(&expected_prefix));
 
-        // Test-file diffs must appear AFTER === STAGE ROLE === for Advisory Critic
+        // Test-file diffs and kagami doc diagnostics must appear AFTER === STAGE ROLE === for Advisory Critic
         let role_pos = adv.user_input.find("=== STAGE ROLE ===").unwrap();
         let test_pos = adv.user_input.find("Test-File Unified Diff").unwrap();
+        let doc_pos = adv.user_input.find("kagami doc health diagnostics").unwrap();
         assert!(test_pos > role_pos);
+        assert!(doc_pos > role_pos);
         assert!(adv.user_input[test_pos..].contains(test_diff));
+        assert!(adv.user_input[doc_pos..].contains("broken_link"));
     }
 
     #[test]
@@ -2483,6 +2500,7 @@ mod tests {
             "TEST_DIFF",
             "COMBINED_AUDITOR_DIFF",
             "null",
+            None,
             "null",
             "{}",
             "{}",
@@ -2499,6 +2517,7 @@ mod tests {
         assert!(!adv.defer_after_stage1a);
         assert!(!aud.defer_after_stage1a);
         assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
+        assert!(!adv.user_input.contains("kagami doc health diagnostics (deterministic Markdown"));
         assert!(aud.user_input.contains("COMBINED_AUDITOR_DIFF"));
     }
 
@@ -2516,6 +2535,7 @@ mod tests {
             "",
             "FULL_AUDITOR_PREVIEW",
             "null",
+            None,
             "null",
             "{}",
             "{}",
@@ -2542,6 +2562,7 @@ mod tests {
             "",
             "FULL_AUDITOR_PREVIEW",
             "null",
+            None,
             "null",
             "{}",
             "{}",
@@ -2623,23 +2644,24 @@ mod tests {
     }
 
     #[test]
-    fn test_select_kagami_prod_paths_excludes_tests_deleted_and_generated() {
-        let mk = |path: &str, status: &str, is_test: bool| git::ChangedFile {
+    fn test_kagami_diff_scope_splits_code_docs_and_tracks_renames_and_deletions() {
+        let mk = |path: &str, old_path: Option<&str>, status: &str, is_test: bool| git::ChangedFile {
             path: path.to_string(),
-            old_path: None,
+            old_path: old_path.map(str::to_string),
             status: status.to_string(),
             is_test,
             added: 10,
             deleted: 2,
         };
         let files = vec![
-            mk("src/a.rs", "M", false),
-            mk("src/routes/[id]/+page.ts", "A", false),
-            mk("src/renamed.rs", "R100", false),
-            mk("src/deleted.rs", "D", false),
-            mk("src/a_test.rs", "M", true),
-            mk("src/dist/runtime.mjs", "M", false),
-            mk("Cargo.lock", "M", false),
+            mk("src/a.rs", None, "M", false),
+            mk("src/routes/[id]/+page.ts", None, "A", false),
+            mk("src/renamed.rs", Some("src/old_name.rs"), "R100", false),
+            mk("src/deleted.rs", None, "D", false),
+            mk("src/a_test.rs", None, "M", true),
+            mk("src/dist/runtime.mjs", None, "M", false),
+            mk("Cargo.lock", None, "M", false),
+            mk("docs/guide.md", None, "M", false),
         ];
         let generated_set: HashSet<String> = [
             "src/dist/runtime.mjs".to_string(),
@@ -2648,14 +2670,22 @@ mod tests {
         .into_iter()
         .collect();
 
-        let selected = select_kagami_prod_paths(&files, &generated_set);
+        let scope = KagamiDiffScope::from_changed_files(&files, &generated_set);
         assert_eq!(
-            selected,
+            scope.code_prod_paths,
             vec![
                 "src/a.rs".to_string(),
                 "src/routes/[id]/+page.ts".to_string(),
                 "src/renamed.rs".to_string(),
             ]
         );
+        assert_eq!(scope.changed_md_paths, vec!["docs/guide.md".to_string()]);
+        assert_eq!(
+            scope.head_to_base.get("src/renamed.rs").map(String::as_str),
+            Some("src/old_name.rs")
+        );
+        assert!(!scope.head_to_base.contains_key("src/routes/[id]/+page.ts"));
+        assert!(scope.all_changed_paths.contains("src/deleted.rs"));
+        assert!(scope.all_changed_paths.contains("src/old_name.rs"));
     }
 }

@@ -1,8 +1,30 @@
 use crate::git;
 use crate::ui::{self, UiConfig};
 use anyhow::{Context, Result, bail};
+use kagami::model::Confidence;
 use serde::Deserialize;
 use std::path::Path;
+
+pub const DEFAULT_KAGAMI_MIN_SIMILARITY: f64 = 0.85;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KagamiConfig {
+    pub scip_files: Vec<String>,
+    pub min_confidence: Confidence,
+    pub cross_lang_similar: bool,
+    pub min_similarity: f64,
+}
+
+impl Default for KagamiConfig {
+    fn default() -> Self {
+        Self {
+            scip_files: Vec::new(),
+            min_confidence: Confidence::Resolved,
+            cross_lang_similar: false,
+            min_similarity: DEFAULT_KAGAMI_MIN_SIMILARITY,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffConfig {
@@ -29,6 +51,7 @@ pub struct KanteiConfig {
     raw_ui: Option<toml::Value>,
     pub diff: DiffConfig,
     pub static_gates: StaticGatesConfig,
+    pub kagami: KagamiConfig,
 }
 
 impl KanteiConfig {
@@ -51,6 +74,20 @@ struct RawKanteiToml {
     diff: Option<RawDiffConfig>,
     #[serde(default)]
     static_gates: Option<RawStaticGatesConfig>,
+    #[serde(default)]
+    kagami: Option<RawKagamiConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawKagamiConfig {
+    #[serde(default)]
+    scip_files: Vec<String>,
+    #[serde(default)]
+    min_confidence: Option<String>,
+    #[serde(default)]
+    cross_lang_similar: bool,
+    #[serde(default)]
+    min_similarity: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,10 +175,58 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
         None => StaticGatesConfig::default(),
     };
 
+    let kagami = match parsed.kagami {
+        Some(raw_kagami) => {
+            let min_confidence = match raw_kagami.min_confidence {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "heuristic" => Confidence::Heuristic,
+                    "resolved" => Confidence::Resolved,
+                    "exact" => Confidence::Exact,
+                    other => bail!(
+                        "[kagami].min_confidence in .kantei.toml must be 'heuristic', 'resolved', or 'exact' (got '{other}')"
+                    ),
+                },
+                None => Confidence::Resolved,
+            };
+            let min_similarity = match raw_kagami.min_similarity {
+                Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+                Some(v) => bail!(
+                    "[kagami].min_similarity in .kantei.toml must be between 0.0 and 1.0 (got {v})"
+                ),
+                None => DEFAULT_KAGAMI_MIN_SIMILARITY,
+            };
+            let mut scip_files = Vec::new();
+            for raw in raw_kagami.scip_files {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let p = Path::new(trimmed);
+                if p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "[kagami].scip_files entries in .kantei.toml must be relative paths inside the repository (got '{trimmed}')"
+                    );
+                }
+                scip_files.push(trimmed.to_string());
+            }
+            KagamiConfig {
+                scip_files,
+                min_confidence,
+                cross_lang_similar: raw_kagami.cross_lang_similar,
+                min_similarity,
+            }
+        }
+        None => KagamiConfig::default(),
+    };
+
     Ok(KanteiConfig {
         raw_ui: parsed.ui,
         diff,
         static_gates,
+        kagami,
     })
 }
 
@@ -193,6 +278,12 @@ blocking = true
 name = "docs-lint"
 command = "echo ok"
 blocking = false
+
+[kagami]
+scip_files = ["target/index.scip", "web/index.scip.json"]
+min_confidence = "exact"
+cross_lang_similar = true
+min_similarity = 0.9
 "#;
         let cfg = parse_kantei_config(raw).unwrap();
         let ui = cfg.validate_ui().unwrap().unwrap();
@@ -206,6 +297,19 @@ blocking = false
         assert!(cfg.static_gates.checks[0].blocking);
         assert_eq!(cfg.static_gates.checks[1].timeout_secs, 120);
         assert!(!cfg.static_gates.checks[1].blocking);
+        assert_eq!(
+            cfg.kagami.scip_files,
+            vec!["target/index.scip", "web/index.scip.json"]
+        );
+        assert_eq!(cfg.kagami.min_confidence, Confidence::Exact);
+        assert!(cfg.kagami.cross_lang_similar);
+        assert_eq!(cfg.kagami.min_similarity, 0.9);
+
+        let default_cfg = parse_kantei_config("").unwrap();
+        assert!(default_cfg.kagami.scip_files.is_empty());
+        assert_eq!(default_cfg.kagami.min_confidence, Confidence::Resolved);
+        assert!(!default_cfg.kagami.cross_lang_similar);
+        assert_eq!(default_cfg.kagami.min_similarity, DEFAULT_KAGAMI_MIN_SIMILARITY);
     }
 
     #[test]
@@ -219,6 +323,11 @@ blocking = false
             parse_kantei_config("[[static_gates.checks]]\nname = \"lint\"\ncommand = \"   \"\n")
                 .is_err()
         );
+        assert!(parse_kantei_config("[kagami]\nmin_confidence = \"bogus\"\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nmin_similarity = -0.1\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nmin_similarity = 1.1\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nscip_files = [\"/etc/passwd\"]\n").is_err());
+        assert!(parse_kantei_config("[kagami]\nscip_files = [\"../outside.scip\"]\n").is_err());
     }
 
     #[test]

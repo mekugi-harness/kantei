@@ -1,8 +1,9 @@
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
-use crate::kagami::KagamiIndex;
+use crate::kagami::{BlastQuery, KagamiIndex};
 use crate::types::UsageSummary;
 use anyhow::{Context, Result, bail};
+use kagami::graph::blast::Direction;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -174,14 +175,14 @@ pub fn tool_defs_for_profile(profile: ToolProfile) -> Vec<(&'static str, &'stati
         ToolProfile::FullReadOnly => vec![
             ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
             ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami at ref ('head' or 'base'). Args: { file, symbol, depth?, ref? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract/EnvKey bridges via kagami at ref ('head' or 'base'). Args: { file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? } (symbol optional for .md/.markdown, defaults to <doc>)"),
             ("git_diff", "Unified diff between base and head, optionally scoped to one file. Args: { path? }"),
             ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
         ],
         ToolProfile::ApproachStageA => vec![
             ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
             ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract bridges via kagami at ref ('head' or 'base'). Args: { file, symbol, depth?, ref? }"),
+            ("kagami_blast_radius", "Cross-language callers/callees/WireContract/EnvKey bridges via kagami at ref ('head' or 'base'). Args: { file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? } (symbol optional for .md/.markdown, defaults to <doc>)"),
             ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
         ],
     }
@@ -355,6 +356,83 @@ pub async fn run_stage_with_profile(
     Ok(StageOutput { text, usage, budget_exhausted, turn_state })
 }
 
+fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("invalid {key}: expected boolean")),
+    }
+}
+
+fn parse_blast_query(args: &Value) -> Result<BlastQuery, String> {
+    let file = args
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing file")?;
+    let symbol = match args.get("symbol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err("invalid symbol: expected string".to_string()),
+    };
+    let depth = match args.get("depth") {
+        None | Some(Value::Null) => 2,
+        Some(v) => v
+            .as_u64()
+            .ok_or("invalid depth: expected non-negative integer")? as usize,
+    };
+    let direction = match args.get("direction") {
+        None | Some(Value::Null) => Direction::Both,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "both" => Direction::Both,
+            "callers" => Direction::Callers,
+            "callees" => Direction::Callees,
+            other => {
+                return Err(format!(
+                    "invalid direction '{other}': expected 'callers', 'callees', or 'both'"
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(
+                "invalid direction: expected string ('callers', 'callees', or 'both')".to_string(),
+            );
+        }
+    };
+    let include_env = parse_opt_bool(args, "include_env", false)?;
+    let no_tests = parse_opt_bool(args, "no_tests", false)?;
+    let no_docs = parse_opt_bool(args, "no_docs", false)?;
+    let no_cross_lang = parse_opt_bool(args, "no_cross_lang", false)?;
+    let use_base = match args.get("ref") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "head" => false,
+            "base" => true,
+            other => return Err(format!("invalid ref '{other}': expected 'head' or 'base'")),
+        },
+        Some(_) => return Err("invalid ref: expected string ('head' or 'base')".to_string()),
+    };
+    Ok(BlastQuery {
+        file: file.to_string(),
+        symbol,
+        depth,
+        direction,
+        include_env,
+        include_tests: !no_tests,
+        include_docs: !no_docs,
+        cross_lang: !no_cross_lang,
+        use_base,
+    })
+}
+
 fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
     if profile == ToolProfile::ApproachStageA && name == "git_diff" {
         return Err("git_diff is disabled in Approach Challenger Stage A".to_string());
@@ -374,11 +452,8 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
             git::git_grep_at_ref(&ctx.repo, git_ref, pattern, path_glob, max_matches).map(Value::String).map_err(|e| e.to_string())
         }
         "kagami_blast_radius" => {
-            let file = args.get("file").and_then(Value::as_str).ok_or("missing file")?;
-            let symbol = args.get("symbol").and_then(Value::as_str).ok_or("missing symbol")?;
-            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
-            let use_base = matches!(args.get("ref").and_then(Value::as_str), Some("base"));
-            ctx.kagami.blast_radius(file, symbol, depth, use_base)
+            let query = parse_blast_query(args)?;
+            ctx.kagami.blast_radius(&query)
         }
         "git_diff" => {
             let path = args.get("path").and_then(Value::as_str);
@@ -451,5 +526,326 @@ mod tests {
     fn test_resolve_abs_temp_dir_always_absolute() {
         let dir = resolve_abs_temp_dir().unwrap();
         assert!(dir.is_absolute());
+    }
+
+    #[test]
+    fn test_dispatch_kagami_blast_radius_full_options_and_optional_md_symbol() {
+        use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
+        use std::process::Command as StdCommand;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-runner-blast-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+
+        let run_git = |args: &[&str]| -> String {
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Kantei Test"]);
+        run_git(&["config", "user.email", "test@kantei.local"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"blastdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod lib;\nfn main() { let _ = lib::old_entry(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn old_entry() -> i32 { 1 }\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod lib;\nfn main() {\n    let _ = lib::prod_caller();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            r#"pub fn prod_caller() -> i32 {
+    target_fn()
+}
+
+pub fn target_fn() -> i32 {
+    let _ = std::env::var("KANTEI_SHARED_TEST_ENV");
+    callee_fn()
+}
+
+pub fn callee_fn() -> i32 {
+    42
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_caller() {
+        assert_eq!(target_fn(), 42);
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/run.sh"),
+            "#!/usr/bin/env bash\nexport KANTEI_SHARED_TEST_ENV=1\necho ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("README.md"),
+            "# Blast Demo\n\nSee [API](docs/api.md), [Tests](tests/integration.rs), and `target_fn` in `src/lib.rs`.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("docs/api.md"), "# API\n\nDetails.\n").unwrap();
+        std::fs::write(dir.join("tests/integration.rs"), "#[test]\nfn it_works() {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "head"]);
+        let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let scope = KagamiDiffScope::from_paths(&["src/lib.rs".to_string()]);
+        let (kagami, _pf) = KagamiIndex::build(
+            dir.clone(),
+            head_sha.clone(),
+            base_sha.clone(),
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let ctx = RepoReadContext {
+            repo: dir.clone(),
+            base_sha,
+            head_sha,
+            kagami,
+        };
+
+        // 1. Optional symbol on .md defaults to <doc>, and no_tests filters unanchored test file links
+        let md_br = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "README.md", "direction": "callees" }),
+        )
+        .expect("omitting symbol on .md should default to <doc>");
+        assert_eq!(md_br["target"]["name"], "<doc>");
+        assert_eq!(md_br["target"]["file"], "README.md");
+        assert!(
+            md_br["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["file"].as_str() == Some("tests/integration.rs"))
+        );
+        let md_br_no_tests = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "README.md", "direction": "callees", "no_tests": true }),
+        )
+        .unwrap();
+        assert!(
+            md_br_no_tests["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["file"].as_str() != Some("tests/integration.rs")),
+            "no_tests=true must exclude unanchored Markdown links to test files; got {:?}",
+            md_br_no_tests["impacts"]
+        );
+        assert_eq!(
+            md_br_no_tests["total_impacted"].as_u64().unwrap() as usize,
+            md_br_no_tests["impacts"].as_array().unwrap().len()
+        );
+
+        // 2. Omitting symbol on non-Markdown file still fails with missing symbol
+        let err = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing symbol"), "err={err}");
+
+        // 3. direction: callers vs callees
+        let callers = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers" }),
+        )
+        .unwrap();
+        let caller_syms: Vec<&str> = callers["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["symbol"].as_str())
+            .collect();
+        assert!(caller_syms.contains(&"prod_caller"), "callers={caller_syms:?}");
+        assert!(!caller_syms.contains(&"callee_fn"), "callers={caller_syms:?}");
+
+        let callees = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callees" }),
+        )
+        .unwrap();
+        let callee_syms: Vec<&str> = callees["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["symbol"].as_str())
+            .collect();
+        assert!(callee_syms.contains(&"callee_fn"), "callees={callee_syms:?}");
+        assert!(!callee_syms.contains(&"prod_caller"), "callees={callee_syms:?}");
+
+        // 4. no_tests filters test callers; default includes them
+        assert!(caller_syms.contains(&"test_caller"), "callers={caller_syms:?}");
+        let no_tests = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_tests": true }),
+        )
+        .unwrap();
+        let no_test_syms: Vec<&str> = no_tests["impacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["symbol"].as_str())
+            .collect();
+        assert!(!no_test_syms.contains(&"test_caller"), "no_tests={no_test_syms:?}");
+
+        // 5. no_docs & no_cross_lang filter Markdown DocRef impacts
+        assert!(
+            callers["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["file"].as_str() == Some("README.md")),
+            "default should include README.md doc impact"
+        );
+        let no_docs = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_docs": true }),
+        )
+        .unwrap();
+        assert!(
+            no_docs["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["file"].as_str() != Some("README.md"))
+        );
+        let no_xlang = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_cross_lang": true }),
+        )
+        .unwrap();
+        assert!(
+            no_xlang["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["file"].as_str() != Some("README.md"))
+        );
+
+        // 6. include_env enables EnvKey bridges
+        let without_env = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "depth": 3 }),
+        )
+        .unwrap();
+        assert!(
+            without_env["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["edge_kind"].as_str() != Some("env_ref"))
+        );
+        let with_env = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "target_fn", "depth": 3, "include_env": true }),
+        )
+        .unwrap();
+        assert!(
+            with_env["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["edge_kind"].as_str() == Some("env_ref")),
+            "include_env=true should include env_ref bridge; impacts={:?}",
+            with_env["impacts"]
+        );
+
+        // 7. ref: "base" queries base_sha
+        let base_res = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "kagami_blast_radius",
+            &json!({ "file": "src/lib.rs", "symbol": "old_entry", "ref": "base" }),
+        )
+        .unwrap();
+        assert_eq!(base_res["target"]["name"], "old_entry");
+
+        // 8. Validation errors for bad direction / ref / bool flags
+        assert!(
+            dispatch_tool(
+                &ctx,
+                ToolProfile::FullReadOnly,
+                "kagami_blast_radius",
+                &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "sideways" }),
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch_tool(
+                &ctx,
+                ToolProfile::FullReadOnly,
+                "kagami_blast_radius",
+                &json!({ "file": "src/lib.rs", "symbol": "target_fn", "ref": "main" }),
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch_tool(
+                &ctx,
+                ToolProfile::FullReadOnly,
+                "kagami_blast_radius",
+                &json!({ "file": "src/lib.rs", "symbol": "target_fn", "no_tests": "yes" }),
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

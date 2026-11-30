@@ -125,6 +125,9 @@ struct RunArgs {
     /// Explicit path to the claude CLI executable when running on --backend claude (overrides CLAUDE_CODE_EXECUTABLE and PATH)
     #[arg(long)]
     claude_bin: Option<String>,
+    /// Optional SCIP index file(s) (.scip or .scip.json) overlaid onto the shared kagami graph (repeatable)
+    #[arg(long = "scip")]
+    scip_files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
@@ -229,7 +232,7 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin } = *args;
+            let RunArgs { repo, base, head, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files } = *args;
             let backend: Backend = backend.into();
             let (model, thinking_effort, service_tier) = match resolve_run_settings(backend, model, thinking_effort, service_tier) {
                 Ok(v) => v,
@@ -251,7 +254,7 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth,
+                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth, scip_files,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -516,6 +519,24 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--backend", "claude", "--claude-bin", "/usr/bin/claude"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
+        let scip_cli = Cli::try_parse_from([
+            "kantei",
+            "run",
+            "--scip",
+            "a.scip",
+            "--scip",
+            "b.scip.json",
+        ])
+        .unwrap();
+        match scip_cli.command {
+            Commands::Run(args) => {
+                assert_eq!(
+                    args.scip_files,
+                    vec![PathBuf::from("a.scip"), PathBuf::from("b.scip.json")]
+                );
+            }
+            _ => panic!("expected Run command"),
+        }
     }
 
     #[test]
