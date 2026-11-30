@@ -1,7 +1,10 @@
 import { mkdir, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 const check = process.argv.includes('--check');
+const repoRootPosix = resolve('.').replaceAll('\\', '/').replace(/\/+$/, '');
+const repoRootWinEscaped = repoRootPosix.replaceAll('/', '\\\\');
+
 const bundles = [
   {
     entry: 'runtime/main.ts',
@@ -14,6 +17,17 @@ const bundles = [
     external: ['playwright-core'],
   },
 ];
+
+function stripCheckoutRoot(source: string): string {
+  let out = source.replaceAll(`${repoRootPosix}/`, './');
+  if (repoRootWinEscaped !== repoRootPosix) {
+    out = out.replaceAll(`${repoRootWinEscaped}\\\\`, './');
+  }
+  if (out.includes(repoRootPosix)) {
+    throw new Error(`Bundle still contains checkout root path: ${repoRootPosix}`);
+  }
+  return out;
+}
 
 for (const spec of bundles) {
   const result = await Bun.build({
@@ -31,7 +45,8 @@ for (const spec of bundles) {
   if (!artifact) {
     throw new Error(`Bun.build produced no output for ${spec.entry}`);
   }
-  const built = Buffer.from(await artifact.arrayBuffer());
+  const builtText = stripCheckoutRoot(await artifact.text());
+  const built = Buffer.from(builtText, 'utf8');
   if (check) {
     let existing: Buffer;
     try {

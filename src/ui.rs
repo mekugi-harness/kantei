@@ -331,6 +331,7 @@ fn write_temp_probe() -> Result<TempProbeFile> {
 fn invoke_ui_probe(payload: &serde_json::Value) -> Result<String> {
     let probe_file = write_temp_probe()?;
     let mut child = Command::new("bun")
+        .arg("--no-env-file")
         .arg(&probe_file.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -857,6 +858,7 @@ fn http_status_ok(url: &str) -> bool {
     Command::new("bun")
         .env("KANTEI_READY_URL", url)
         .args([
+            "--no-env-file",
             "-e",
             "fetch(process.env.KANTEI_READY_URL ?? '',{signal:AbortSignal.timeout(1500)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))",
         ])

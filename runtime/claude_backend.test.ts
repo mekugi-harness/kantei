@@ -1,8 +1,14 @@
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import { test, expect } from 'bun:test';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk/core';
 import { z } from 'zod';
-import { buildClaudeQueryOptions, normalizeClaudeUsage } from './claude_backend.ts';
+import {
+  buildClaudeQueryOptions,
+  createClaudeTurnBudgetGuard,
+  normalizeClaudeUsage,
+} from './claude_backend.ts';
 import type { ClaudeProviderConfig, StartMessage } from './provider.ts';
 
 test('normalizeClaudeUsage sums uncached, cache_read, and cache_creation into total input_tokens', () => {
@@ -39,12 +45,35 @@ test('normalizeClaudeUsage handles missing/zero fields safely', () => {
   });
 });
 
+test('createClaudeTurnBudgetGuard allows first turn at max_steps=1 and groups parallel tool calls in one turn', () => {
+  const guard = createClaudeTurnBudgetGuard(1, 'Emit final JSON now');
+
+  // Assistant turn 1 requests two Code Mode calls in a single turn
+  guard.recordAssistantMessage('msg_1', [
+    { type: 'tool_use', id: 'tu_1' },
+    { type: 'tool_use', id: 'tu_2' },
+  ]);
+  expect(guard.evaluatePreToolUse('tu_1')).toEqual({ decision: 'allow' });
+  expect(guard.evaluatePreToolUse('tu_2')).toEqual({ decision: 'allow' });
+  expect(guard.isBudgetExhausted()).toBe(false);
+
+  // Assistant turn 2 tries another tool call -> denied with finalPrompt and marks budgetExhausted
+  guard.recordAssistantMessage('msg_2', [{ type: 'tool_use', id: 'tu_3' }]);
+  expect(guard.evaluatePreToolUse('tu_3')).toEqual({
+    decision: 'deny',
+    reason: 'Emit final JSON now',
+  });
+  expect(guard.isBudgetExhausted()).toBe(true);
+});
+
 test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, outputFormat, and env', () => {
   const config: ClaudeProviderConfig = {
     backend: 'claude',
     claude_executable: '/usr/local/bin/claude',
     api_key: 'sk-ant-test',
+    auth_token: 'tok-test',
     base_url: 'https://anthropic-proxy.example.com',
+    provider_env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: 'custom-haiku' },
     model: 'opus',
     service_tier: 'fast',
     thinking_effort: 'xhigh',
@@ -95,8 +124,10 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, outputForma
   });
   expect(opts.env?.ANTHROPIC_BASE_URL).toBe('https://anthropic-proxy.example.com');
   expect(opts.env?.ANTHROPIC_API_KEY).toBe('sk-ant-test');
+  expect(opts.env?.ANTHROPIC_AUTH_TOKEN).toBe('tok-test');
+  expect(opts.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('custom-haiku');
   expect(opts.mcpServers).toEqual({ kantei: dummyServer });
-  expect(opts.maxTurns).toBe(13);
+  expect(opts.maxTurns).toBe(14);
 });
 
 test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for tool-less default-tier stages', () => {
@@ -130,4 +161,173 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   expect(opts.outputFormat).toBeUndefined();
   expect(opts.persistSession).toBe(false);
   expect(opts.maxTurns).toBe(2);
+});
+
+test('bundled runtime launches fake claude CLI from temp dir, delivers structured result, and cleans up on abort', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kantei-claude-test-'));
+  try {
+    const bundlePath = path.join(tmpDir, 'runtime.mjs');
+    const bundleBytes = await readFile(path.resolve('src/dist/runtime.mjs'));
+    // Verify bundle contains no host checkout path
+    expect(bundleBytes.toString('utf8').includes(path.resolve('.'))).toBe(false);
+    await writeFile(bundlePath, bundleBytes);
+
+    // 1. Fake claude CLI that completes initialize + emits structured result & usage
+    const fakeClaudeSuccess = path.join(tmpDir, 'fake-claude-ok');
+    await writeFile(
+      fakeClaudeSuccess,
+      `#!/usr/bin/env bun
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    process.stdout.write(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: msg.request_id, response: {} },
+    }) + '\\n');
+  } else if (msg.type === 'user') {
+    process.stdout.write(JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 5,
+      duration_api_ms: 4,
+      num_turns: 1,
+      result: '',
+      structured_output: { ok: true },
+      stop_reason: 'end_turn',
+      total_cost_usd: 0,
+      usage: { input_tokens: 100, cache_read_input_tokens: 400, cache_creation_input_tokens: 0, output_tokens: 25 },
+      modelUsage: {},
+      permission_denials: [],
+      uuid: '00000000-0000-0000-0000-000000000001',
+      session_id: 'test-session',
+    }) + '\\n');
+    rl.close();
+    process.exit(0);
+  }
+});
+`,
+    );
+    await chmod(fakeClaudeSuccess, 0o755);
+
+    const startPayload: StartMessage = {
+      config: {
+        backend: 'claude',
+        claude_executable: fakeClaudeSuccess,
+        model: 'opus',
+        service_tier: 'default',
+        thinking_effort: 'high',
+        timeout_ms: 15_000,
+        max_steps: 2,
+      },
+      instructions: 'system prompt',
+      user_input: 'hello',
+      tools: [],
+      allow_tool_calls: false,
+      cache_key: 'test-key',
+      max_steps: 2,
+      final_prompt: 'Emit final JSON',
+    };
+
+    const proc = Bun.spawn(['bun', '--no-env-file', bundlePath], {
+      cwd: tmpDir,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    proc.stdin.write(JSON.stringify(startPayload) + '\n');
+    proc.stdin.flush();
+
+    const stdoutText = await new Response(proc.stdout).text();
+    const exitCode = await proc.exited;
+    expect(exitCode).toBe(0);
+
+    const events = stdoutText
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line));
+    const usageEvt = events.find(e => e.type === 'usage');
+    const resultEvt = events.find(e => e.type === 'result');
+    expect(usageEvt?.usage).toEqual({
+      input_tokens: 500,
+      output_tokens: 25,
+      total_tokens: 525,
+      input_tokens_details: { cached_tokens: 400 },
+    });
+    expect(resultEvt?.text).toBe('{"ok":true}');
+    expect(resultEvt?.budget_exhausted).toBe(false);
+
+    // 2. Fake claude CLI that hangs after init; verify SIGTERM tears down child cleanly
+    const pidFile = path.join(tmpDir, 'hang.pid');
+    const fakeClaudeHang = path.join(tmpDir, 'fake-claude-hang');
+    await writeFile(
+      fakeClaudeHang,
+      `#!/usr/bin/env bun
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    process.stdout.write(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: msg.request_id, response: {} },
+    }) + '\\n');
+  }
+});
+setInterval(() => {}, 10_000);
+`,
+    );
+    await chmod(fakeClaudeHang, 0o755);
+
+    const hangPayload: StartMessage = {
+      ...startPayload,
+      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeHang },
+    };
+    const hangProc = Bun.spawn(['bun', '--no-env-file', bundlePath], {
+      cwd: tmpDir,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    hangProc.stdin.write(JSON.stringify(hangPayload) + '\n');
+    hangProc.stdin.flush();
+
+    // Wait for fake claude child to record its PID
+    let childPid = 0;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const raw = (await readFile(pidFile, 'utf8')).trim();
+        if (raw) {
+          childPid = Number(raw);
+          break;
+        }
+      } catch {}
+      await Bun.sleep(50);
+    }
+    expect(childPid).toBeGreaterThan(0);
+
+    // Abort runtime via SIGTERM and verify both runtime and spawned claude child terminate
+    hangProc.kill('SIGTERM');
+    await hangProc.exited;
+    let alive = true;
+    for (let i = 0; i < 30; i++) {
+      try {
+        process.kill(childPid, 0);
+        await Bun.sleep(50);
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    expect(alive).toBe(false);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -238,7 +238,9 @@ pub async fn run_stage_with_profile(
 ) -> Result<StageOutput> {
     let runtime_file = write_temp_runtime()?;
     let mut cmd = Command::new("bun");
-    cmd.arg(&runtime_file.0)
+    cmd.arg("--no-env-file")
+        .arg(&runtime_file.0)
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

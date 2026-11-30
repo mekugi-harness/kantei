@@ -173,11 +173,20 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn absolutize_preserve_symlinks(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()
+        .context("resolve current directory for claude executable path")?
+        .join(path))
+}
+
 pub fn resolve_claude_executable(claude_bin_override: Option<&str>) -> Result<PathBuf> {
     if let Some(explicit) = claude_bin_override.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit);
         if is_executable_file(&p) {
-            return Ok(p);
+            return absolutize_preserve_symlinks(&p);
         }
         bail!(
             "--claude-bin path '{}' does not exist or is not executable",
@@ -190,7 +199,7 @@ pub fn resolve_claude_executable(claude_bin_override: Option<&str>) -> Result<Pa
     {
         let p = PathBuf::from(env_bin.trim());
         if is_executable_file(&p) {
-            return Ok(p);
+            return absolutize_preserve_symlinks(&p);
         }
         bail!(
             "CLAUDE_CODE_EXECUTABLE path '{}' does not exist or is not executable",
@@ -203,7 +212,7 @@ pub fn resolve_claude_executable(claude_bin_override: Option<&str>) -> Result<Pa
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(bin_name);
             if is_executable_file(&candidate) {
-                return Ok(candidate);
+                return absolutize_preserve_symlinks(&candidate);
             }
         }
     }
@@ -430,4 +439,20 @@ fn claude_settings_path() -> Option<PathBuf> {
         return Some(PathBuf::from(dir).join("settings.json"));
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("settings.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_absolutize_preserve_symlinks_resolves_relative_paths() {
+        let rel = Path::new("./bin/claude");
+        let abs = absolutize_preserve_symlinks(rel).unwrap();
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with("bin/claude"));
+
+        let already = Path::new("/usr/local/bin/claude");
+        assert_eq!(absolutize_preserve_symlinks(already).unwrap(), already);
+    }
 }

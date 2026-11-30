@@ -9,9 +9,16 @@ A standalone, read-only-by-default code review harness for git diffs and pull re
 Requires `git`, `bun` (>= 1.2.0), and credentials for either OpenAI (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
 
 ```bash
+# Check both backends (passes when at least one is ready)
 kantei doctor
-kantei run --format markdown                     # default: --backend openai (gpt-6.1-terra, xhigh, fast)
-kantei run --backend claude --format markdown    # Claude Agent SDK (opus, high, default)
+
+# OpenAI backend (default: gpt-6.1-terra, xhigh, fast)
+kantei doctor --backend openai
+kantei run --format markdown
+
+# Claude Agent SDK backend (opus, high, default)
+kantei doctor --backend claude
+kantei run --backend claude --format markdown
 ```
 
 ## Why This Exists

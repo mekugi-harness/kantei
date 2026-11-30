@@ -56,6 +56,67 @@ export function normalizeClaudeUsage(usage: AnthropicUsageLike | undefined | nul
   };
 }
 
+export interface ClaudeTurnBudgetGuard {
+  recordAssistantMessage: (messageId: string | undefined, content: unknown) => void;
+  evaluatePreToolUse: (toolUseId: string | undefined) => {
+    decision: 'allow' | 'deny';
+    reason?: string;
+  };
+  isBudgetExhausted: () => boolean;
+  assistantTurnCount: () => number;
+}
+
+/**
+ * Enforces the model-turn evidence budget per assistant turn rather than per individual
+ * tool call. Multiple Code Mode calls in the same assistant turn share one turn key, and
+ * up to maxSteps assistant turns may execute tools before any further tool turn is denied
+ * with finalPrompt so the model can emit its final JSON in the reserved extraction turn.
+ */
+export function createClaudeTurnBudgetGuard(
+  maxSteps: number,
+  finalPrompt: string,
+): ClaudeTurnBudgetGuard {
+  const limit = Math.max(1, maxSteps);
+  const seenAssistantIds = new Set<string>();
+  const toolUseToTurnId = new Map<string, string>();
+  const allowedTurnIds = new Set<string>();
+  let fallbackCounter = 0;
+  let budgetExhausted = false;
+
+  return {
+    recordAssistantMessage(messageId, content) {
+      if (messageId) seenAssistantIds.add(messageId);
+      if (!messageId || !Array.isArray(content)) return;
+      for (const block of content) {
+        if (
+          block &&
+          typeof block === 'object' &&
+          (block as { type?: unknown }).type === 'tool_use' &&
+          typeof (block as { id?: unknown }).id === 'string'
+        ) {
+          toolUseToTurnId.set((block as { id: string }).id, messageId);
+        }
+      }
+    },
+    evaluatePreToolUse(toolUseId) {
+      const turnId =
+        (toolUseId ? toolUseToTurnId.get(toolUseId) : undefined) ??
+        `fallback-turn-${++fallbackCounter}`;
+      if (allowedTurnIds.has(turnId)) {
+        return { decision: 'allow' };
+      }
+      if (allowedTurnIds.size >= limit) {
+        budgetExhausted = true;
+        return { decision: 'deny', reason: finalPrompt };
+      }
+      allowedTurnIds.add(turnId);
+      return { decision: 'allow' };
+    },
+    isBudgetExhausted: () => budgetExhausted,
+    assistantTurnCount: () => seenAssistantIds.size,
+  };
+}
+
 export function buildClaudeQueryOptions(
   start: StartMessage,
   config: ClaudeProviderConfig,
@@ -101,9 +162,9 @@ export function buildClaudeQueryOptions(
           },
         }
       : {}),
-    // Reserve 1 extra turn when tools are enabled so a PreToolUse budget-exhaustion denial
-    // can cleanly elicit the final tool-less JSON output within the active ephemeral session.
-    maxTurns: allowTools ? maxSteps + 1 : maxSteps,
+    // Allow up to maxSteps evidence turns plus a final answer turn (and 1 extra turn if a
+    // tool call on turn maxSteps+1 is denied by PreToolUse to elicit final JSON cleanly).
+    maxTurns: allowTools ? maxSteps + 2 : maxSteps,
     abortController,
   };
 }
@@ -127,11 +188,9 @@ export async function runClaudeBackend(
 ): Promise<BackendRunResult> {
   const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
   const maxSteps = Math.max(1, start.max_steps);
+  const budgetGuard = createClaudeTurnBudgetGuard(maxSteps, start.final_prompt);
   let calls = 0;
-  let execInvocations = 0;
-  let budgetExhausted = false;
   let lastAssistantText = '';
-  const seenAssistantIds = new Set<string>();
 
   const queryAbort = new AbortController();
   const forwardAbort = () => queryAbort.abort(ctx.signal.reason);
@@ -147,7 +206,7 @@ export async function runClaudeBackend(
     { code: z.string() },
     async ({ code }) => {
       try {
-        const step = Math.max(1, seenAssistantIds.size || execInvocations);
+        const step = Math.max(1, budgetGuard.assistantTurnCount());
         const text = await executeJavaScript(
           code,
           start.tools.map(t => t.name),
@@ -178,18 +237,21 @@ export async function runClaudeBackend(
     : undefined;
 
   const preToolUseHook: HookCallback | undefined = allowTools
-    ? async () => {
-        if (execInvocations >= maxSteps - 1) {
-          budgetExhausted = true;
+    ? async input => {
+        const toolUseId =
+          input && typeof input === 'object' && 'tool_use_id' in input
+            ? String((input as { tool_use_id?: unknown }).tool_use_id ?? '')
+            : undefined;
+        const verdict = budgetGuard.evaluatePreToolUse(toolUseId || undefined);
+        if (verdict.decision === 'deny') {
           return {
             hookSpecificOutput: {
               hookEventName: 'PreToolUse' as const,
               permissionDecision: 'deny' as const,
-              permissionDecisionReason: start.final_prompt,
+              permissionDecisionReason: verdict.reason ?? start.final_prompt,
             },
           };
         }
-        execInvocations++;
         return {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse' as const,
@@ -209,7 +271,7 @@ export async function runClaudeBackend(
   try {
     for await (const msg of q) {
       if (msg.type === 'assistant') {
-        if (msg.message?.id) seenAssistantIds.add(msg.message.id);
+        budgetGuard.recordAssistantMessage(msg.message?.id, msg.message?.content);
         const text = extractTextFromAssistantBlocks(msg.message?.content);
         if (text) lastAssistantText = text;
       } else if (msg.type === 'result') {
@@ -226,7 +288,7 @@ export async function runClaudeBackend(
     throw new Error('Claude Agent SDK exited without a result message');
   }
 
-  const steps = resultMessage.num_turns || seenAssistantIds.size || 1;
+  const steps = resultMessage.num_turns || budgetGuard.assistantTurnCount() || 1;
   ctx.emit({
     type: 'usage',
     step: steps,
@@ -245,12 +307,11 @@ export async function runClaudeBackend(
       text,
       tool_calls: calls,
       steps,
-      budget_exhausted: budgetExhausted,
+      budget_exhausted: budgetGuard.isBudgetExhausted(),
     };
   }
 
   if (resultMessage.subtype === 'error_max_turns') {
-    budgetExhausted = true;
     if (lastAssistantText) {
       return {
         text: lastAssistantText,
