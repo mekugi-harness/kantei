@@ -6,7 +6,8 @@ use crate::config;
 use crate::decision_log;
 use crate::git;
 use crate::kagami::{
-    DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope, KagamiIndex,
+    ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope,
+    KagamiIndex,
 };
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
@@ -472,6 +473,76 @@ fn sort_stage_diagnostics(diags: &mut [StageDiagnostic]) {
     });
 }
 
+const XBOUND_BOUNDARY_SUMMARY_MAX_BYTES: usize = 4 * 1024;
+
+fn build_xbound_prefix(
+    base_sha: &str,
+    head_sha: &str,
+    file_manifest: &str,
+    shard_map_summary: &str,
+    kagami_boundaries: Option<&ChangedBoundarySummary>,
+    xbound_diff_preview: &str,
+) -> String {
+    let boundary_section = kagami_boundaries
+        .and_then(|b| b.format_xbound_summary(XBOUND_BOUNDARY_SUMMARY_MAX_BYTES))
+        .map(|s| format!("\n\n{s}"))
+        .unwrap_or_default();
+    format!(
+        "Target diff: {base_sha}..{head_sha}\n\nFull changed file manifest (note: [generated] files have 0 diff bytes so you can spot asymmetric updates):\n{file_manifest}\n\nShard Map:\n{shard_map_summary}{boundary_section}\n\nInterface & Priority Diff Preview:\n{xbound_diff_preview}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_reachability_trace(
+    repo: &std::path::Path,
+    base_sha: &str,
+    head_sha: &str,
+    channel: &str,
+    cand_file: &str,
+    raw_evidence: &str,
+    verify_repro: VerifyReproMode,
+    kagami: &KagamiIndex,
+) -> (String, bool, String, Option<String>) {
+    if !is_reachability_trace_allowed(channel, verify_repro) {
+        return (
+            "reachability_trace".to_string(),
+            false,
+            raw_evidence.to_string(),
+            Some(format!(
+                "channel {channel} requires an executable repro_test under current --verify-repro mode"
+            )),
+        );
+    }
+    if !git::file_exists_at_ref(repo, head_sha, cand_file)
+        && !git::file_exists_at_ref(repo, base_sha, cand_file)
+    {
+        return (
+            "reachability_trace".to_string(),
+            false,
+            raw_evidence.to_string(),
+            Some(format!("cited file {cand_file} does not exist at base or head")),
+        );
+    }
+    let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
+    if !corr.valid {
+        return (
+            "reachability_trace".to_string(),
+            false,
+            raw_evidence.to_string(),
+            Some(
+                corr.rejection_reason
+                    .unwrap_or_else(|| "reachability_trace failed CodeGraph corroboration".to_string()),
+            ),
+        );
+    }
+    let evidence = if corr.summary.is_empty() {
+        raw_evidence.to_string()
+    } else {
+        format!("{}\n{}", raw_evidence.trim_end(), corr.summary)
+    };
+    ("reachability_trace".to_string(), false, evidence, None)
+}
+
 fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
     files
         .iter()
@@ -768,7 +839,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let prep_kagami_cfg = kantei_cfg.kagami.clone();
     let prep_scip_files = opts.scip_files.clone();
 
-    let (kagami, kagami_preflight, gate_eval, diffs, shard_plan, generated_set) =
+    let (kagami, kagami_preflight, head_to_base, gate_eval, diffs, shard_plan, generated_set) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let diffs = git::diff_by_file(&prep_repo, &prep_base, &prep_head)?;
             let shard_plan = shard::build_shards(
@@ -780,7 +851,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prep_max_shard_bytes,
             );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-            let kagami_scope = KagamiDiffScope::from_changed_files(&prep_files, &generated_set);
+            let kagami_scope =
+                KagamiDiffScope::from_changed_files(&prep_files, &generated_set).with_diffs(&diffs);
             let kagami_opts = KagamiAnalysisOptions::from_config_and_cli(
                 &prep_repo,
                 &prep_kagami_cfg,
@@ -804,7 +876,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prep_approach_mode,
                 &prep_files,
             )?;
-            Ok((kagami, kagami_preflight, gate_eval, diffs, shard_plan, generated_set))
+            Ok((
+                kagami,
+                kagami_preflight,
+                kagami_scope.head_to_base,
+                gate_eval,
+                diffs,
+                shard_plan,
+                generated_set,
+            ))
         })
         .await??;
 
@@ -812,6 +892,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let kagami_dead = kagami_preflight.dead;
     let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics;
     let kagami_similar = kagami_preflight.similar;
+    let kagami_boundaries = kagami_preflight.boundaries;
 
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
@@ -857,7 +938,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    let xbound_needed = shards_total >= 2 || shard_plan.has_schema_or_protocol_changes;
+    let xbound_needed = shards_total >= 2
+        || shard_plan.has_schema_or_protocol_changes
+        || kagami_boundaries
+            .as_ref()
+            .is_some_and(|b| b.symbols_with_bridges > 0);
     let shard_map_summary = shard_plan
         .shards
         .iter()
@@ -865,8 +950,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .collect::<Vec<_>>()
         .join("\n");
     let xbound_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 32 * 1024);
-    let xbound_prefix = format!(
-        "Target diff: {base_sha}..{head_sha}\n\nFull changed file manifest (note: [generated] files have 0 diff bytes so you can spot asymmetric updates):\n{file_manifest}\n\nShard Map:\n{shard_map_summary}\n\nInterface & Priority Diff Preview:\n{xbound_diff_preview}"
+    let xbound_prefix = build_xbound_prefix(
+        &base_sha,
+        &head_sha,
+        &file_manifest,
+        &shard_map_summary,
+        kagami_boundaries.as_ref(),
+        &xbound_diff_preview,
     );
 
     let advisory_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, true, 80 * 1024);
@@ -1450,6 +1540,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let prod_added = metrics.prod_lines_added;
         let approach_mode = opts.approach_mode;
         let gate_eval_owned = gate_eval;
+        let kbound_owned = kagami_boundaries;
         let kdead_owned = kagami_dead;
         let ksim_owned = kagami_similar;
         async move {
@@ -1462,6 +1553,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     read_ctx,
                     &pr_ctx,
                     &gate_eval_owned,
+                    kbound_owned.as_ref(),
                     kdead_owned.as_ref(),
                     ksim_owned.as_ref(),
                     round_number,
@@ -1606,6 +1698,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let xbound_prefix_arc = Arc::new(xbound_prefix);
     let shard_turn_states_arc = Arc::new(s1a.shard_turn_states);
     let xbound_turn_state_arc = Arc::new(s1b.turn_state);
+    let head_to_base_arc = Arc::new(head_to_base);
 
     let mut stage23_set: JoinSet<Stage23TaskOutput> = JoinSet::new();
     for (cand_idx, cand) in capped_candidates.into_iter().enumerate() {
@@ -1625,6 +1718,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let xb_prefix = Arc::clone(&xbound_prefix_arc);
         let s_turn_states = Arc::clone(&shard_turn_states_arc);
         let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
+        let head_to_base_c = Arc::clone(&head_to_base_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
         let repo_c = opts.repo.clone();
@@ -1739,7 +1833,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 );
                 runner::run_stage(
                     &fcfg,
-                    rctx,
+                    Arc::clone(&rctx),
                     prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                     f_input,
                     true,
@@ -1901,20 +1995,33 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 };
                             }
                         };
+                        let norm_cand_file = shard::normalize_repo_path(&cand.file);
                         let proposal = ReproProposal {
                             finding_id: format!("C-{:03}", cand_idx + 1),
                             target_file: cand.file.clone(),
+                            target_lines: cand.lines,
+                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
                             test_patch: parsed.test_patch.clone(),
                         };
                         let repo_r = repo_c.clone();
                         let bsha = base_sha_c.clone();
                         let hsha = head_sha_c.clone();
                         let sb_img = sandbox_image.clone();
+                        let kagami_r = rctx.kagami.clone();
                         let repro_budget = run_deadline
                             .saturating_duration_since(std::time::Instant::now())
                             .min(Duration::from_secs(90));
                         let outcome = match tokio::task::spawn_blocking(move || {
-                            repro::verify_repro(&repo_r, &bsha, &hsha, &proposal, sandbox, &sb_img, repro_budget)
+                            repro::verify_repro(
+                                &repo_r,
+                                &bsha,
+                                &hsha,
+                                &proposal,
+                                sandbox,
+                                &sb_img,
+                                repro_budget,
+                                Some(&kagami_r),
+                            )
                         })
                         .await
                         {
@@ -1950,28 +2057,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }
                 }
             } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
-                if !is_reachability_trace_allowed(&cand.channel, verify_repro) {
-                    (
-                        "reachability_trace".to_string(),
-                        false,
-                        parsed.evidence,
-                        Some(format!(
-                            "channel {} requires an executable repro_test under current --verify-repro mode",
-                            cand.channel
-                        )),
-                    )
-                } else if !git::file_exists_at_ref(&repo_c, &head_sha_c, &cand.file)
-                    && !git::file_exists_at_ref(&repo_c, &base_sha_c, &cand.file)
-                {
-                    (
-                        "reachability_trace".to_string(),
-                        false,
-                        parsed.evidence,
-                        Some(format!("cited file {} does not exist at base or head", cand.file)),
-                    )
-                } else {
-                    ("reachability_trace".to_string(), false, parsed.evidence, None)
-                }
+                verify_reachability_trace(
+                    &repo_c,
+                    &base_sha_c,
+                    &head_sha_c,
+                    &cand.channel,
+                    &cand.file,
+                    &parsed.evidence,
+                    verify_repro,
+                    &rctx.kagami,
+                )
             } else {
                 (
                     "reachability_trace".to_string(),
@@ -2687,5 +2782,150 @@ mod tests {
         assert!(!scope.head_to_base.contains_key("src/routes/[id]/+page.ts"));
         assert!(scope.all_changed_paths.contains("src/deleted.rs"));
         assert!(scope.all_changed_paths.contains("src/old_name.rs"));
+    }
+
+    #[test]
+    fn test_xbound_prefix_includes_precomputed_boundary_summary() {
+        use crate::kagami::{ChangedSymbolBoundary, CrossBoundaryEdge};
+
+        let summary = ChangedBoundarySummary {
+            total_changed_symbols: 3,
+            symbols_with_external_callers: 1,
+            symbols_with_bridges: 1,
+            symbols: vec![ChangedSymbolBoundary {
+                file: "src/api.rs".to_string(),
+                symbol: "handle_items".to_string(),
+                kind: "function".to_string(),
+                lang: "rust".to_string(),
+                lines: [10, 28],
+                direct_callers: 2,
+                direct_callees: 1,
+                external_caller_files: vec!["src/router.rs".to_string()],
+                external_callee_files: vec!["src/store.rs".to_string()],
+                bridges: vec![CrossBoundaryEdge {
+                    direction: "caller".to_string(),
+                    symbol: "fetchItems".to_string(),
+                    file: "web/src/api.ts".to_string(),
+                    lang: "ts".to_string(),
+                    edge_kind: "wire_rpc".to_string(),
+                    via_bridge: Some("WireContract:/api/items".to_string()),
+                    cross_lang: true,
+                }],
+            }],
+            truncated: false,
+        };
+        let with_map = build_xbound_prefix(
+            "aaa",
+            "bbb",
+            "- src/api.rs (M, +5 -1)",
+            "- Shard s0 (src, 100 bytes): src/api.rs",
+            Some(&summary),
+            "DIFF",
+        );
+        assert!(with_map.contains("Precomputed Cross-Boundary Symbol Map"));
+        assert!(with_map.contains("handle_items"));
+        assert!(with_map.contains("src/router.rs"));
+        assert!(with_map.contains("WireContract:/api/items"));
+
+        let without_map = build_xbound_prefix(
+            "aaa",
+            "bbb",
+            "- src/api.rs (M, +5 -1)",
+            "- Shard s0 (src, 100 bytes): src/api.rs",
+            None,
+            "DIFF",
+        );
+        assert!(!without_map.contains("Precomputed Cross-Boundary Symbol Map"));
+    }
+
+    #[test]
+    fn test_verify_reachability_trace_corroborates_and_rejects_hallucinated_symbols() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TRACE_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = TRACE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-pipeline-trace-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create temp dir");
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Kantei Test"]);
+        git(&["config", "user.email", "test@kantei.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"tracedemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod auth;\nfn main() { auth::check_req(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/auth.rs"),
+            "pub fn check_req() -> bool { true }\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let scope = KagamiDiffScope::from_paths(&["src/auth.rs".to_string()]);
+        let (kagami, _pf) = KagamiIndex::build(
+            dir.clone(),
+            head_sha.clone(),
+            head_sha.clone(),
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+
+        let (_pt, _v, ev, demote_ok) = verify_reachability_trace(
+            &dir,
+            &head_sha,
+            &head_sha,
+            "security",
+            "src/auth.rs",
+            "src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed",
+            VerifyReproMode::Auto,
+            &kagami,
+        );
+        assert!(demote_ok.is_none(), "expected valid trace, got {demote_ok:?}");
+        assert!(ev.contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head"));
+
+        let (_pt, _v, _ev, demote_hallucinated) = verify_reachability_trace(
+            &dir,
+            &head_sha,
+            &head_sha,
+            "security",
+            "src/auth.rs",
+            "src/main.rs:2 (main) -> src/auth.rs:1 (nonexistent_guard) -> auth bypassed",
+            VerifyReproMode::Auto,
+            &kagami,
+        );
+        let reason = demote_hallucinated.expect("hallucinated symbol hop must be rejected");
+        assert!(reason.contains("nonexistent_guard"), "reason={reason}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
