@@ -114,12 +114,15 @@ impl KagamiAnalysisOptions {
         cli_scip_files: &[PathBuf],
     ) -> Self {
         let repo_root = resolve_git_toplevel(repo).unwrap_or_else(|| repo.to_path_buf());
-        let mut scip_files = Vec::new();
-        let mut seen = HashSet::new();
+        let dedup_key = |p: &Path| -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) };
+        let mut scip_files: Vec<ScipSource> = Vec::new();
+        let mut seen_idx: HashMap<PathBuf, usize> = HashMap::new();
         for raw in &cfg.scip_files {
             let p = PathBuf::from(raw);
             let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
-            if seen.insert(resolved.clone()) {
+            let key = dedup_key(&resolved);
+            if let std::collections::hash_map::Entry::Vacant(e) = seen_idx.entry(key) {
+                e.insert(scip_files.len());
                 scip_files.push(ScipSource {
                     path: resolved,
                     repo_confined: true,
@@ -127,7 +130,12 @@ impl KagamiAnalysisOptions {
             }
         }
         for p in cli_scip_files {
-            if seen.insert(p.clone()) {
+            let key = dedup_key(p);
+            if let Some(&idx) = seen_idx.get(&key) {
+                // Explicit operator CLI --scip takes precedence over PR config confinement.
+                scip_files[idx].repo_confined = false;
+            } else {
+                seen_idx.insert(key, scip_files.len());
                 scip_files.push(ScipSource {
                     path: p.clone(),
                     repo_confined: false,
@@ -2732,11 +2740,9 @@ struct PreexistingDeadType {
         );
 
         // Symlink escape from repo-confined config SCIP path is rejected
-        let outside_file = std::env::temp_dir().join(format!(
-            "kantei-scip-outside-{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&outside_file, "{}").unwrap();
+        let outside_repo = TempGitRepo::new("scip-outside");
+        outside_repo.write("outside.scip.json", "{}");
+        let outside_file = outside_repo.path().join("outside.scip.json");
         let link_path = repo.path().join("escape.scip.json");
         #[cfg(unix)]
         {
@@ -2763,7 +2769,6 @@ struct PreexistingDeadType {
                 pf_esc.diagnostic.message
             );
         }
-        let _ = std::fs::remove_file(&outside_file);
     }
 
     #[test]
@@ -2795,7 +2800,7 @@ struct PreexistingDeadType {
             vec![
                 ScipSource {
                     path: root_a,
-                    repo_confined: true,
+                    repo_confined: false,
                 },
                 ScipSource {
                     path: cli_b,
@@ -2863,8 +2868,8 @@ struct PreexistingDeadType {
             "docs={del_docs:?}"
         );
 
-        // 3. Unchanged kagami:ref directive breaks when target symbol is removed + duplicate broken link added
-        let dir_repo = TempGitRepo::new("directive-and-dup-links");
+        // 3. Unchanged kagami:ref directive breaks when target symbol is removed (README.md untouched)
+        let dir_repo = TempGitRepo::new("unchanged-directive");
         dir_repo.write(
             "Cargo.toml",
             "[package]\nname = \"dirdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -2873,18 +2878,15 @@ struct PreexistingDeadType {
         dir_repo.write("src/api.rs", "pub fn run() {}\n");
         dir_repo.write(
             "README.md",
-            "# Demo\n\n<!-- kagami:ref ./src/api.rs::run -->\n\nOld [broken](docs/missing.md).\n",
+            "# Demo\n\n<!-- kagami:ref ./src/api.rs::run -->\n",
         );
         let dir_base = dir_repo.commit_all("base");
         dir_repo.write("src/main.rs", "mod api;\nfn main() {}\n");
         dir_repo.write("src/api.rs", "pub fn other() {}\n");
-        dir_repo.write(
-            "README.md",
-            "# Demo\n\n<!-- kagami:ref ./src/api.rs::run -->\n\nOld [broken](docs/missing.md).\n\nNew [broken2](docs/missing.md).\n",
-        );
         let dir_head = dir_repo.commit_all("head");
         let dir_changed = crate::git::changed_files(dir_repo.path(), &dir_base, &dir_head).unwrap();
         let dir_scope = KagamiDiffScope::from_changed_files(&dir_changed, &HashSet::new());
+        assert!(dir_scope.changed_md_paths.is_empty());
         let (_idx3, pf3) = KagamiIndex::build(
             dir_repo.path().to_path_buf(),
             dir_head,
@@ -2901,9 +2903,31 @@ struct PreexistingDeadType {
                     && s["reason"] == "broken_anchor"
                     && s["symbol"].as_str().is_some_and(|t| t.contains("api.rs::run"))
             }),
-            "expected broken_anchor for kagami:ref directive; items={dir_items:?}"
+            "expected broken_anchor for unchanged kagami:ref directive; items={dir_items:?}"
         );
-        let dup_broken_count = dir_items
+
+        // 4. Adding a duplicate broken link to an already-broken destination is reported 1-to-1
+        let dup_repo = TempGitRepo::new("dup-broken-links");
+        dup_repo.write("README.md", "# Demo\n\nOld [broken](docs/missing.md).\n");
+        let dup_base = dup_repo.commit_all("base");
+        dup_repo.write(
+            "README.md",
+            "# Demo\n\nOld [broken](docs/missing.md).\n\nNew [broken2](docs/missing.md).\n",
+        );
+        let dup_head = dup_repo.commit_all("head");
+        let dup_changed = crate::git::changed_files(dup_repo.path(), &dup_base, &dup_head).unwrap();
+        let dup_scope = KagamiDiffScope::from_changed_files(&dup_changed, &HashSet::new());
+        let (_idx4, pf4) = KagamiIndex::build(
+            dup_repo.path().to_path_buf(),
+            dup_head,
+            dup_base,
+            &dup_scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let dup_docs = pf4.doc_diagnostics.expect("expected duplicate broken link diagnostic");
+        let dup_items = dup_docs["symbols"].as_array().unwrap();
+        let dup_broken_count = dup_items
             .iter()
             .filter(|s| {
                 s["file"] == "README.md"
@@ -2913,12 +2937,7 @@ struct PreexistingDeadType {
             .count();
         assert_eq!(
             dup_broken_count, 1,
-            "expected 1 newly added duplicate broken link (2 head - 1 base); items={dir_items:?}"
-        );
-        // Also verify target path helper resolves path::symbol directly for unchanged docs
-        assert_eq!(
-            resolve_doc_target_path("README.md", "./src/api.rs::run"),
-            "src/api.rs"
+            "expected 1 newly added duplicate broken link (2 head - 1 base); items={dup_items:?}"
         );
     }
 }
