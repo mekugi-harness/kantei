@@ -29,6 +29,7 @@ kantei run [options]
   - On `claude`: defaults to `default`; explicit `fast` enables SDK `fastMode`; `flex` fails fast with exit code `2`.
 - `--base-url <url>`: Override the LLM API base URL (OpenAI/Codex base URL on `openai`, or `ANTHROPIC_BASE_URL` on `claude`).
 - `--claude-bin <path>`: Explicit path to the `claude` CLI executable when running on `--backend claude` (overrides `CLAUDE_CODE_EXECUTABLE` and `PATH`).
+- `--scip <path>`: Repeatable path to a SCIP index file (`.scip` or `.scip.json`) overlaid onto the shared in-memory `kagami` `CodeGraph` (also configurable via `.kantei.toml` `[kagami].scip_files`, alongside `min_confidence`, `cross_lang_similar`, and `min_similarity`).
 - `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
 
 ### Side-Effect Guarantees

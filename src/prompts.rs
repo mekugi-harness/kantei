@@ -7,7 +7,7 @@ When Code Mode is enabled for your stage, use the Code Mode `exec` tool (`exec` 
 Available Code Mode API:
 - `tools.read_file({ path, start_line?, end_line?, ref? })`: read lines `[start_line..end_line]` at `ref` (`'head'` or `'base'`; default window is 120 lines from `start_line`).
 - `tools.rg({ pattern, path_glob?, ref?, max_matches? })`: regex search at `ref` (`'head'` or `'base'`).
-- `tools.kagami_blast_radius({ file, symbol, depth?, ref? })`: cross-language callers, callees, and wire-contract bridges at `ref` (`'head'` or `'base'`).
+- `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })`: cross-language callers, callees, wire-contract, and optional env bridges at `ref` (`'head'` or `'base'`; `symbol` optional for `.md`/`.markdown`, defaults to `<doc>`; `direction`: `'callers' | 'callees' | 'both'`).
 - `tools.git_diff({ path? })`: unified diff between base and head (withheld in Approach Stage A).
 - `tools.list_files({ prefix?, limit? })`: list tracked repository files at head.
 - `text(value)`: append text evidence to the tool output (non-strings are `JSON.stringify`'d).
@@ -66,7 +66,7 @@ HARD PROHIBITIONS (never report in perf_findings or test_quality_findings):
 - Exotic synthetic parser/regex corner cases that no real caller triggers.
 
 DOC & WORDING NOTES (doc_and_wording_findings — non-blocking):
-Report concrete missing or stale changelog, contract doc, CLI help, or comment updates contradicted by the diff.
+Report concrete missing or stale changelog, contract doc, CLI help, or comment updates contradicted by the diff, as well as valid broken Markdown links, broken anchors, stale code references, or orphaned docs surfaced by kagami doc health diagnostics when provided.
 
 HOT-PATH PERFORMANCE NOTES (perf_findings — strictly non-blocking advisory channel):
 Route moderate, concrete hot-path inefficiencies introduced by the diff into perf_findings: redundant allocations/clones inside loops or per-delta/per-event/per-render callbacks, unnecessary full-pass rescans on every delta/event/render, repeated regex compilation/parsing/sorting inside loops, or blocking I/O on a hot path. Every perf_finding MUST include a concrete hot_path explaining WHY the path runs repeatedly and a simple, idiomatic suggested_fix (no unsafe, no custom pools/arenas/complex caches). Return an empty array when no real hot-path inefficiency exists in the diff.

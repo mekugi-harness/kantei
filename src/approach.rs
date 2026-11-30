@@ -359,7 +359,7 @@ const STAGE_A_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage A (Approach Challenge
 Your role is a principal architect zooming out to evaluate problem/solution proportionality and abstraction boundaries.
 
 Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol, depth?, ref? })`, and `text(value)`.
+Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), and `text(value)`.
 `tools.git_diff` is intentionally withheld in Stage A so you evaluate the architectural boundary rather than line-level hunks.
 
 Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
@@ -383,7 +383,7 @@ const STAGE_B_SYSTEM_INSTRUCTIONS: &str = r#"You are Stage B (Approach Steelman 
 Your role is an adversarial defender of the PR author's design.
 
 Code Mode (`exec` or `mcp__kantei__exec`) runs raw JavaScript in a fresh QuickJS async sandbox (no Node, filesystem, network, imports, subprocesses, or `console`; unawaited promises are discarded).
-Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol, depth?, ref? })`, `tools.git_diff({ path? })`, and `text(value)`.
+Available API: `tools.read_file({ path, start_line?, end_line?, ref? })` (default 120-line window), `tools.rg({ pattern, path_glob?, ref?, max_matches? })`, `tools.list_files({ prefix?, limit? })`, `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`), `tools.git_diff({ path? })`, and `text(value)`.
 Code Mode discipline: locate symbols before reading bodies, read only needed line ranges, batch independent calls with `await Promise.all(...)` or `await Promise.allSettled(...)`, and filter/slice/select fields in JS before calling `text(...)` to stay within the 20 KiB per-turn output budget.
 
 Actively hunt for hidden constraints, tests, platform gates, or caller requirements that make the Stage A Challenger's alternative naive, broken, or merely complexity-displacing.
