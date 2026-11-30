@@ -2,7 +2,7 @@ use crate::kagami::{KagamiIndex, TargetSymbolNewness};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode { Auto, Worktree, Container }
@@ -77,6 +77,7 @@ pub fn verify_repro(
     if let Err(e) = apply_patch(&head_guard.path, &proposal.test_patch) {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
+    let repro_start = Instant::now();
     // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
     let patch_targets = extract_patch_test_targets(&proposal.test_patch);
     let Some((cmd_str, narrowed_to_patch)) =
@@ -153,6 +154,17 @@ pub fn verify_repro(
     // test file/function, verify unpatched head passes the same suite so an unrelated pre-existing
     // test failure cannot forge a blocker.
     if used_inapplicable_new_code && !narrowed_to_patch {
+        let remaining = timeout.saturating_sub(repro_start.elapsed());
+        if remaining.is_zero() {
+            return ReproOutcome {
+                verified: false,
+                infra_error: true,
+                evidence: head_res.excerpt,
+                failure_reason: Some(
+                    "repro timeout budget exhausted before clean-head verification".into(),
+                ),
+            };
+        }
         let _ = Command::new("git")
             .arg("-C")
             .arg(&head_guard.path)
@@ -169,7 +181,7 @@ pub fn verify_repro(
             &cmd_str,
             effective_sandbox,
             sandbox_image,
-            timeout,
+            remaining,
             &unpatched_container,
         );
         if unpatched_res.exit_code != 0 {
@@ -250,7 +262,8 @@ fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
 
 #[derive(Debug, Default)]
 struct PatchTestTargets {
-    new_files: Vec<String>,
+    new_test_files: Vec<String>,
+    modified_test_files: Vec<String>,
     rust_fns: Vec<String>,
     go_fns: Vec<String>,
     py_fns: Vec<String>,
@@ -268,6 +281,36 @@ fn is_safe_rel_path(s: &str) -> bool {
         && !s.contains("..")
         && !s.contains('\n')
         && !s.contains('\r')
+}
+
+fn is_runnable_test_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if base.is_empty() {
+        return false;
+    }
+    base.ends_with(".test.ts")
+        || base.ends_with(".test.tsx")
+        || base.ends_with(".test.js")
+        || base.ends_with(".test.jsx")
+        || base.ends_with(".test.mjs")
+        || base.ends_with(".test.cjs")
+        || base.ends_with(".spec.ts")
+        || base.ends_with(".spec.tsx")
+        || base.ends_with(".spec.js")
+        || base.ends_with(".spec.jsx")
+        || base.ends_with(".spec.mjs")
+        || base.ends_with(".spec.cjs")
+        || base.ends_with("_test.py")
+        || (base.starts_with("test_") && base.ends_with(".py"))
+        || base.ends_with("_test.go")
+        || (base.ends_with(".rs")
+            && (lower.starts_with("tests/") || lower.contains("/tests/"))
+            && base != "mod.rs"
+            && base != "common.rs")
 }
 
 fn extract_patch_test_targets(patch: &str) -> PatchTestTargets {
@@ -288,8 +331,12 @@ fn extract_patch_test_targets(patch: &str) -> PatchTestTargets {
                 .trim()
                 .trim_matches('"');
             let rel = p.strip_prefix("b/").unwrap_or(p);
-            if prev_minus_dev_null && rel != "/dev/null" && is_safe_rel_path(rel) {
-                targets.new_files.push(rel.to_string());
+            if rel != "/dev/null" && is_safe_rel_path(rel) && is_runnable_test_file(rel) {
+                if prev_minus_dev_null {
+                    targets.new_test_files.push(rel.to_string());
+                } else {
+                    targets.modified_test_files.push(rel.to_string());
+                }
             }
             prev_minus_dev_null = false;
             saw_rust_test_attr = false;
@@ -378,8 +425,8 @@ fn discover_targeted_test_cmd_for_patch(
                     true,
                 ));
             }
-            if targets.new_files.len() == 1 {
-                let nf = worktree.join(&targets.new_files[0]);
+            if targets.new_test_files.len() == 1 && targets.modified_test_files.is_empty() {
+                let nf = worktree.join(&targets.new_test_files[0]);
                 if let Ok(rel) = nf.strip_prefix(cur)
                     && rel.starts_with("tests")
                     && let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
@@ -411,16 +458,27 @@ fn discover_targeted_test_cmd_for_patch(
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
             let rel_new_tests: Vec<String> = targets
-                .new_files
+                .new_test_files
                 .iter()
                 .filter_map(|f| {
                     let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
                     Some(shell_quote(&rel.to_string_lossy()))
                 })
                 .collect();
-            let narrowed = !rel_new_tests.is_empty();
-            let file_args = if narrowed {
-                format!(" {}", rel_new_tests.join(" "))
+            let rel_mod_tests: Vec<String> = targets
+                .modified_test_files
+                .iter()
+                .filter_map(|f| {
+                    let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
+                    Some(shell_quote(&rel.to_string_lossy()))
+                })
+                .collect();
+            let mut all_tests = rel_new_tests.clone();
+            all_tests.extend(rel_mod_tests.iter().cloned());
+            // Narrowed only when every targeted test file is brand new (no pre-existing tests inside)
+            let narrowed = !rel_new_tests.is_empty() && rel_mod_tests.is_empty();
+            let file_args = if !all_tests.is_empty() {
+                format!(" {}", all_tests.join(" "))
             } else {
                 String::new()
             };
@@ -441,25 +499,34 @@ fn discover_targeted_test_cmd_for_patch(
                 "pytest"
             };
             let rel_new_tests: Vec<String> = targets
-                .new_files
+                .new_test_files
                 .iter()
                 .filter_map(|f| {
                     let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
                     Some(shell_quote(&rel.to_string_lossy()))
                 })
                 .collect();
+            let rel_mod_tests: Vec<String> = targets
+                .modified_test_files
+                .iter()
+                .filter_map(|f| {
+                    let rel = worktree.join(f).strip_prefix(cur).ok()?.to_path_buf();
+                    Some(shell_quote(&rel.to_string_lossy()))
+                })
+                .collect();
+            let mut all_tests = rel_new_tests.clone();
+            all_tests.extend(rel_mod_tests.iter().cloned());
             let mut extra = String::new();
-            let mut narrowed = false;
-            if !rel_new_tests.is_empty() {
+            if !all_tests.is_empty() {
                 extra.push(' ');
-                extra.push_str(&rel_new_tests.join(" "));
-                narrowed = true;
+                extra.push_str(&all_tests.join(" "));
             }
             if !targets.py_fns.is_empty() {
                 let expr = targets.py_fns.join(" or ");
                 extra.push_str(&format!(" -k {}", shell_quote(&expr)));
-                narrowed = true;
             }
+            let narrowed = !targets.py_fns.is_empty()
+                || (!rel_new_tests.is_empty() && rel_mod_tests.is_empty());
             return Some((format!("{cd_prefix}{bin} -q{extra}"), narrowed));
         }
         if cur == worktree { break; }
@@ -511,7 +578,21 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let lower = combined.to_ascii_lowercase();
-            let infra_error = oom_killed || code == 124 || code == 126 || code == 127 || code == 137 || lower.contains("command not found") || lower.contains("no such file or directory");
+            let is_pytest = cmd_str.contains("pytest");
+            let pytest_non_assertion_exit = is_pytest && matches!(code, 2..=5);
+            let no_tests_executed = lower.contains("no tests ran")
+                || lower.contains("collected 0 items")
+                || lower.contains("ran 0 tests")
+                || lower.contains("no test files found");
+            let infra_error = oom_killed
+                || code == 124
+                || code == 126
+                || code == 127
+                || code == 137
+                || pytest_non_assertion_exit
+                || no_tests_executed
+                || lower.contains("command not found")
+                || lower.contains("no such file or directory");
             let compile_error = lower.contains("could not compile")
                 || lower.contains("build failed")
                 || lower.contains("syntaxerror:")
@@ -720,6 +801,69 @@ new file mode 100644
             "passing repro test must NOT verify even when unrelated suite test fails: {:?}",
             passing_outcome
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_discover_targeted_test_cmd_ignores_fixture_files_and_targets_modified_test_suites() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-fixture-target-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("py/tests/fixtures")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        std::fs::write(dir.join("py/pyproject.toml"), "[project]\nname = \"pydemo\"\n").unwrap();
+
+        // JS patch: adds a new fixture AND edits an existing test file
+        let js_patch = concat!(
+            "diff --git a/src/fixtures/repro-input.ts b/src/fixtures/repro-input.ts\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/fixtures/repro-input.ts\n",
+            "@@ -0,0 +1 @@\n",
+            "+export const sample = 1;\n",
+            "diff --git a/src/parser.test.ts b/src/parser.test.ts\n",
+            "--- a/src/parser.test.ts\n",
+            "+++ b/src/parser.test.ts\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+test('repro', () => {});\n",
+        );
+        let js_targets = extract_patch_test_targets(js_patch);
+        assert!(js_targets.new_test_files.is_empty());
+        assert_eq!(js_targets.modified_test_files, vec!["src/parser.test.ts"]);
+        let (js_cmd, js_narrowed) =
+            discover_targeted_test_cmd_for_patch(&dir, "src/parser.ts", &js_targets).unwrap();
+        assert!(js_cmd.contains("src/parser.test.ts"), "js_cmd={js_cmd}");
+        assert!(!js_cmd.contains("repro-input.ts"), "fixture must not be targeted: {js_cmd}");
+        assert!(!js_narrowed, "modified existing test suite must keep clean-head guard enabled");
+
+        // Python patch: adds a fixture inside tests/fixtures/ AND edits tests/test_api.py
+        let py_patch = concat!(
+            "diff --git a/py/tests/fixtures/data.py b/py/tests/fixtures/data.py\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/py/tests/fixtures/data.py\n",
+            "@@ -0,0 +1 @@\n",
+            "+DATA = 1\n",
+            "diff --git a/py/tests/test_api.py b/py/tests/test_api.py\n",
+            "--- a/py/tests/test_api.py\n",
+            "+++ b/py/tests/test_api.py\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+def test_repro_bug():\n",
+            "+    assert False\n",
+        );
+        let py_targets = extract_patch_test_targets(py_patch);
+        assert!(py_targets.new_test_files.is_empty());
+        assert_eq!(py_targets.modified_test_files, vec!["py/tests/test_api.py"]);
+        let (py_cmd, py_narrowed) =
+            discover_targeted_test_cmd_for_patch(&dir, "py/api.py", &py_targets).unwrap();
+        assert!(py_cmd.contains("tests/test_api.py"), "py_cmd={py_cmd}");
+        assert!(!py_cmd.contains("fixtures/data.py"), "fixture must not be targeted: {py_cmd}");
+        assert!(py_cmd.contains("test_repro_bug"), "py_cmd={py_cmd}");
+        assert!(py_narrowed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

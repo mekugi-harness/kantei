@@ -2279,8 +2279,9 @@ impl KagamiIndex {
             if base_keys.contains(&(sym.qualified_name.as_str(), sym.kind, scope)) {
                 existed.push(sym.qualified_name.clone());
             } else {
-                // Guard against cross-file symbol moves: if a matching symbol disappeared from
-                // another file between base and head, do not classify it as brand-new code.
+                // Guard against cross-file symbol moves: only treat a vanished same-name symbol
+                // from another base file as a move when its source tokens corroborate a move
+                // (so an unrelated deletion of `xml::parse` does not block `json::parse`).
                 let head_keys = head_file_sym_keys.get_or_insert_with(|| {
                     head_idx
                         .graph
@@ -2290,12 +2291,30 @@ impl KagamiIndex {
                         .map(|s| (s.file.as_str(), s.name.as_str(), s.kind))
                         .collect()
                 });
+                let head_tokens = git_span_tokens(
+                    &self.inner.repo,
+                    &self.inner.head_sha,
+                    &sym.file,
+                    sym.span.start_line,
+                    sym.span.end_line,
+                );
                 let vanished_from_other_base_file = base_idx.graph.symbols.values().any(|bs| {
                     bs.file != norm_base
                         && !bs.is_test
                         && bs.kind == sym.kind
                         && (bs.qualified_name == sym.qualified_name || bs.name == sym.name)
                         && !head_keys.contains(&(bs.file.as_str(), bs.name.as_str(), bs.kind))
+                        && match (&head_tokens, git_span_tokens(
+                            &self.inner.repo,
+                            &self.inner.base_sha,
+                            &bs.file,
+                            bs.span.start_line,
+                            bs.span.end_line,
+                        )) {
+                            (Some(ht), Some(bt)) => token_jaccard(ht, &bt) >= 0.45,
+                            // Fail closed if we could not read source text for comparison
+                            _ => true,
+                        }
                 });
                 if vanished_from_other_base_file {
                     moved_candidate = true;
@@ -2489,6 +2508,19 @@ impl KagamiIndex {
                         }
                     }
                     let mut matched = !hop_ids.is_empty();
+                    let mut query_candidates: Vec<&str> = vec![sym_query.as_str()];
+                    if let Some(ext) = file_ext {
+                        for u in &ext.rust_uses {
+                            if u.local_name == *sym_query {
+                                query_candidates.push(u.target_path.as_str());
+                                if let Some(tail) = u.target_path.rsplit("::").next()
+                                    && !tail.is_empty()
+                                {
+                                    query_candidates.push(tail);
+                                }
+                            }
+                        }
+                    }
                     if !matched
                         && let Some(edge_indices) = edges_by_file.get(hop.file.as_str())
                     {
@@ -2497,25 +2529,29 @@ impl KagamiIndex {
                             let Some(to_sym) = head_idx.graph.symbols.get(&edge.to) else {
                                 continue;
                             };
-                            if !symbol_matches_query(to_sym, sym_query) {
+                            if !query_candidates
+                                .iter()
+                                .any(|q| symbol_matches_query(to_sym, q))
+                            {
                                 continue;
                             }
                             let line_matches = match cited_range {
                                 None => true,
                                 Some((lo, hi)) => {
-                                    let edge_near = edge.line > 0
-                                        && edge.line >= lo.saturating_sub(2)
-                                        && edge.line <= hi.saturating_add(2);
-                                    let from_encloses = head_idx
-                                        .graph
-                                        .symbols
-                                        .get(&edge.from)
-                                        .is_some_and(|fs| {
-                                            fs.file == hop.file
-                                                && fs.span.start_line <= hi
-                                                && fs.span.end_line >= lo
-                                        });
-                                    edge_near || from_encloses
+                                    if edge.line > 0 {
+                                        edge.line >= lo.saturating_sub(2)
+                                            && edge.line <= hi.saturating_add(2)
+                                    } else {
+                                        head_idx
+                                            .graph
+                                            .symbols
+                                            .get(&edge.from)
+                                            .is_some_and(|fs| {
+                                                fs.file == hop.file
+                                                    && fs.span.start_line <= hi
+                                                    && fs.span.end_line >= lo
+                                            })
+                                    }
                                 }
                             };
                             if line_matches {
@@ -2914,6 +2950,59 @@ fn strip_unmatched_leading_brackets(mut start: usize, end: usize, evidence: &str
     (start, &evidence[start..end])
 }
 
+fn git_span_tokens(
+    repo: &Path,
+    git_ref: &str,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Option<HashSet<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lo = start_line.saturating_sub(1);
+    let hi = end_line.max(start_line);
+    let mut tokens = HashSet::new();
+    for line in text.lines().skip(lo).take(hi.saturating_sub(lo)) {
+        for tok in line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| !t.is_empty())
+        {
+            tokens.insert(tok.to_string());
+        }
+    }
+    if tokens.is_empty() { None } else { Some(tokens) }
+}
+
+fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn is_single_quoted_path_candidate(candidate: &str) -> bool {
+    !candidate.contains('\n')
+        && !candidate.contains(':')
+        && !candidate.contains("->")
+        && !candidate.contains("=>")
+        && !candidate.contains('→')
+        && is_plausible_repo_path(candidate, false)
+}
+
 fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
     let bytes = evidence.as_bytes();
     // Case A: `path with spaces`:line or "path with spaces":line
@@ -2921,7 +3010,7 @@ fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
         let delim = bytes[colon_idx - 1];
         if let Some(open_idx) = evidence[..colon_idx - 1].rfind(delim as char) {
             let candidate = &evidence[open_idx + 1..colon_idx - 1];
-            if !candidate.contains('\n') && is_plausible_repo_path(candidate, false) {
+            if is_single_quoted_path_candidate(candidate) {
                 return (open_idx + 1, candidate);
             }
         }
@@ -2937,7 +3026,7 @@ fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
         })
     {
         let candidate = &evidence[open_idx + 1..colon_idx];
-        if !candidate.contains('\n') && is_plausible_repo_path(candidate, false) {
+        if is_single_quoted_path_candidate(candidate) {
             return (open_idx + 1, candidate);
         }
     }
@@ -4746,13 +4835,30 @@ struct PreexistingDeadType {
         );
         repo.write(
             "src/legacy.rs",
-            "pub fn parse_count(s: &str) -> usize {\n    s.len()\n}\n",
+            concat!(
+                "pub fn parse_count(s: &str) -> usize {\n",
+                "    let trimmed = s.trim();\n",
+                "    trimmed.len()\n",
+                "}\n\n",
+                "pub fn parse(xml_doc: &str) -> bool {\n",
+                "    xml_doc.starts_with(\"<xml\") && xml_doc.ends_with(\"</xml>\")\n",
+                "}\n",
+            ),
+        );
+        repo.write(
+            "src/wire.rs",
+            "pub fn dispatch_wire(x: usize) -> usize {\n    x + 1\n}\n",
         );
         repo.write(
             "src/parser.rs",
             concat!(
+                "use crate::wire::dispatch_wire as send_request;\n\n",
                 "pub fn dispatch() -> usize {\n",
-                "    1\n",
+                "    let a = 1;\n",
+                "    let b = a + 1;\n",
+                "    let c = b + 1;\n",
+                "    let d = c + 1;\n",
+                "    send_request(d)\n",
                 "}\n\n",
                 "// gap 1\n// gap 2\n// gap 3\n\n",
                 "pub fn finish() -> usize {\n",
@@ -4760,23 +4866,37 @@ struct PreexistingDeadType {
                 "}\n",
             ),
         );
+        repo.write(
+            "src/main.rs",
+            "mod legacy;\nmod parser;\nmod wire;\nfn main() { let _ = parser::dispatch(); }\n",
+        );
         repo.write("src/ui views/view.ts", "export function render() {\n  return 1;\n}\n");
         let base_sha = repo.commit_all("base");
 
-        // Move parse_count from src/legacy.rs into existing src/parser.rs
+        // Move parse_count from src/legacy.rs into existing src/parser.rs;
+        // remove unrelated xml `parse` from src/legacy.rs and add unrelated json `parse` to src/parser.rs.
         repo.write("src/legacy.rs", "pub fn remaining_legacy() -> usize { 0 }\n");
         repo.write(
             "src/parser.rs",
             concat!(
+                "use crate::wire::dispatch_wire as send_request;\n\n",
                 "pub fn dispatch() -> usize {\n",
-                "    1\n",
+                "    let a = 1;\n",
+                "    let b = a + 1;\n",
+                "    let c = b + 1;\n",
+                "    let d = c + 1;\n",
+                "    send_request(d)\n",
                 "}\n\n",
                 "// gap 1\n// gap 2\n// gap 3\n\n",
                 "pub fn finish() -> usize {\n",
                 "    2\n",
                 "}\n\n",
                 "pub fn parse_count(s: &str) -> usize {\n",
-                "    s.len()\n",
+                "    let trimmed = s.trim();\n",
+                "    trimmed.len()\n",
+                "}\n\n",
+                "pub fn parse(json_bytes: &[u8]) -> Option<u64> {\n",
+                "    json_bytes.first().map(|byte| (*byte as u64) * 10)\n",
                 "}\n",
             ),
         );
@@ -4801,15 +4921,23 @@ struct PreexistingDeadType {
                 .is_none()
         );
 
-        // Moved function parse_count must NOT be treated as NewInHead
+        // Genuine cross-file moved function parse_count must NOT be treated as NewInHead
         assert_eq!(
-            idx.classify_target_symbol_newness("src/parser.rs", [13, 15], None),
+            idx.classify_target_symbol_newness("src/parser.rs", [19, 22], None),
             TargetSymbolNewness::Unknown
+        );
+
+        // Unrelated deletion (`legacy::parse`) + independent addition (`parser::parse`) MUST stay NewInHead
+        assert_eq!(
+            idx.classify_target_symbol_newness("src/parser.rs", [24, 26], None),
+            TargetSymbolNewness::NewInHead {
+                symbols: vec!["parse".to_string()],
+            }
         );
 
         // Symbol cited at an unrelated line in the same file must be rejected
         let mismatched_line = idx.corroborate_reachability_trace(
-            "src/parser.rs:2 (finish)",
+            "src/parser.rs:4 (finish)",
             "src/parser.rs",
         );
         assert!(
@@ -4817,9 +4945,29 @@ struct PreexistingDeadType {
             "symbol at unrelated line must be rejected; got {mismatched_line:?}"
         );
 
-        // Bracketed `[file:line]` and backticked paths with spaces must be accepted
+        // Rust import alias call (`use crate::wire::dispatch_wire as send_request`) at call site MUST pass
+        let alias_ok = idx.corroborate_reachability_trace(
+            "src/parser.rs:8 (send_request) -> src/wire.rs:1 (dispatch_wire)",
+            "src/parser.rs",
+        );
+        assert!(
+            alias_ok.valid,
+            "aliased call at call-site line must corroborate; got {alias_ok:?}"
+        );
+
+        // Same alias cited far from its actual call site inside the same caller MUST be rejected
+        let alias_wrong_line = idx.corroborate_reachability_trace(
+            "src/parser.rs:3 (send_request)",
+            "src/parser.rs",
+        );
+        assert!(
+            !alias_wrong_line.valid,
+            "alias cited at wrong line in caller must be rejected; got {alias_wrong_line:?}"
+        );
+
+        // Bracketed `[file:line]`, backticked path with spaces, and quoted multi-hop call chain must all pass
         let delimited_ok = idx.corroborate_reachability_trace(
-            "dispatch [src/parser.rs:1] -> `src/ui views/view.ts:1` (render)",
+            "dispatch [src/parser.rs:3] -> `src/ui views/view.ts:1` (render)",
             "src/parser.rs",
         );
         assert!(
@@ -4828,5 +4976,15 @@ struct PreexistingDeadType {
         );
         assert_eq!(delimited_ok.hops_checked, 2);
         assert_eq!(delimited_ok.symbols_corroborated, 2);
+
+        let quoted_chain_ok = idx.corroborate_reachability_trace(
+            "`src/parser.rs:3 -> src/wire.rs:1`",
+            "src/parser.rs",
+        );
+        assert!(
+            quoted_chain_ok.valid,
+            "backticked multi-hop chain must tokenize each hop; got {quoted_chain_ok:?}"
+        );
+        assert_eq!(quoted_chain_ok.hops_checked, 2);
     }
 }
