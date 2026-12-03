@@ -62,6 +62,12 @@ struct RunArgs {
     /// Head git ref for comparison
     #[arg(long, default_value = "HEAD")]
     head: String,
+    /// Review staged index changes via an ephemeral commit snapshot without mutating git state
+    #[arg(long, conflicts_with = "working_tree")]
+    staged: bool,
+    /// Review working-tree changes (including untracked files) via an ephemeral commit snapshot
+    #[arg(long, conflicts_with = "staged")]
+    working_tree: bool,
     /// Path to a JSON or Markdown file describing PR intent and scope for the Falsifier
     #[arg(long)]
     pr_context: Option<PathBuf>,
@@ -232,7 +238,14 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files } = *args;
+            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files } = *args;
+            let ephemeral_head = if staged {
+                Some(git::EphemeralHeadMode::Staged)
+            } else if working_tree {
+                Some(git::EphemeralHeadMode::WorkingTree)
+            } else {
+                None
+            };
             let backend: Backend = backend.into();
             let (model, thinking_effort, service_tier) = match resolve_run_settings(backend, model, thinking_effort, service_tier) {
                 Ok(v) => v,
@@ -250,7 +263,7 @@ async fn main() -> ExitCode {
                 ApproachMode::Auto
             };
             let opts = RunOptions {
-                repo, base_ref: base, head_ref: head, pr_context_path: pr_context, decision_log_path: decision_log,
+                repo, base_ref: base, head_ref: head, ephemeral_head, pr_context_path: pr_context, decision_log_path: decision_log,
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
@@ -507,6 +520,13 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--no-approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--approach", "--no-approach"]).is_err());
+    }
+
+    #[test]
+    fn test_staged_and_working_tree_flags_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["kantei", "run", "--staged"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--working-tree"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--staged", "--working-tree"]).is_err());
     }
 
     #[test]

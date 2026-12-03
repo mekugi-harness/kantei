@@ -56,6 +56,7 @@ pub struct RunOptions {
     pub repo: PathBuf,
     pub base_ref: Option<String>,
     pub head_ref: String,
+    pub ephemeral_head: Option<git::EphemeralHeadMode>,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
     pub verify_repro: VerifyReproMode,
@@ -763,11 +764,30 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         opts.service_tier,
     );
     let run_start = std::time::Instant::now();
-    let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
+    let base_ref = opts.base_ref.clone().unwrap_or_else(|| {
+        if opts.ephemeral_head.is_some() {
+            "HEAD".to_string()
+        } else {
+            git::default_base_ref(&opts.repo)
+        }
+    });
     let base_sha = git::rev_parse(&opts.repo, &base_ref)
         .with_context(|| format!("resolve base ref {base_ref}"))?;
-    let head_sha = git::rev_parse(&opts.repo, &opts.head_ref)
-        .with_context(|| format!("resolve head ref {}", opts.head_ref))?;
+    let (head_ref_label, head_sha) = match opts.ephemeral_head {
+        Some(git::EphemeralHeadMode::Staged) => (
+            "STAGED".to_string(),
+            git::materialize_ephemeral_commit(&opts.repo, git::EphemeralHeadMode::Staged)?,
+        ),
+        Some(git::EphemeralHeadMode::WorkingTree) => (
+            "WORKTREE".to_string(),
+            git::materialize_ephemeral_commit(&opts.repo, git::EphemeralHeadMode::WorkingTree)?,
+        ),
+        None => (
+            opts.head_ref.clone(),
+            git::rev_parse(&opts.repo, &opts.head_ref)
+                .with_context(|| format!("resolve head ref {}", opts.head_ref))?,
+        ),
+    };
     let files = git::changed_files(&opts.repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&opts.repo, &base_sha, &head_sha, &files)?;
     let mut dlog = match &opts.decision_log_path {
@@ -805,7 +825,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             target: TargetInfo {
                 repo: runner::repo_display(&opts.repo),
                 base_ref,
-                head_ref: opts.head_ref,
+                head_ref: head_ref_label,
                 base_sha,
                 head_sha,
             },
@@ -833,7 +853,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             target: TargetInfo {
                 repo: runner::repo_display(&opts.repo),
                 base_ref,
-                head_ref: opts.head_ref,
+                head_ref: head_ref_label,
                 base_sha,
                 head_sha,
             },
@@ -2511,7 +2531,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         target: TargetInfo {
             repo: runner::repo_display(&opts.repo),
             base_ref,
-            head_ref: opts.head_ref,
+            head_ref: head_ref_label,
             base_sha,
             head_sha,
         },
