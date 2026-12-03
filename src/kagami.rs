@@ -2615,7 +2615,9 @@ impl KagamiIndex {
             .graph
             .extracts
             .iter()
-            .flat_map(|e| e.ir_funcs.iter().cloned())
+            .flat_map(|e| e.ir_funcs.iter())
+            .filter(|f| !f.is_test)
+            .cloned()
             .collect();
         // Partition hunk-touched functions ahead of untouched functions so Kagami's large-bucket
         // sampler (>64 identical functions, first 32 focused) always prioritizes changed hunks.
@@ -2630,6 +2632,7 @@ impl KagamiIndex {
             min_similarity: self.inner.options.min_similarity,
             cross_lang: self.inner.options.cross_lang_similar,
             include_docs: false,
+            include_tests: false,
             limit: 0,
             focus_paths: Some(focus_paths),
             ..SimilarOptions::default()
@@ -2673,12 +2676,15 @@ impl KagamiIndex {
             .graph
             .extracts
             .iter()
-            .flat_map(|e| e.ir_funcs.iter().cloned())
+            .flat_map(|e| e.ir_funcs.iter())
+            .filter(|f| !f.is_test)
+            .cloned()
             .collect();
         let opts = SimilarOptions {
             min_similarity: self.inner.options.min_similarity,
             cross_lang: self.inner.options.cross_lang_similar,
             include_docs: false,
+            include_tests: false,
             limit: SIMILAR_LIMIT,
             focus_paths: Some(focus_paths),
             ..SimilarOptions::default()
@@ -6358,5 +6364,52 @@ struct PreexistingDeadType {
         let ambig_trace = "run_a (app.rs:1) fails";
         let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs");
         assert!(!corr_ambig.valid, "ambiguous basename must not silently resolve");
+    }
+
+    #[test]
+    fn test_similar_for_scope_excludes_test_functions() {
+        let repo = TempGitRepo::new("similar-excludes-tests");
+        let body = r#"
+    let mut acc = 0;
+    for i in 0..input.len() {
+        if input[i] > 10 {
+            acc += input[i] * 2;
+        } else {
+            acc += input[i] + 1;
+        }
+    }
+    acc
+"#;
+        repo.write(
+            "src/lib.rs",
+            &format!(
+                "pub fn prod_calc(input: &[i32]) -> i32 {{{body}}}\n\n#[cfg(test)]\nmod tests {{\n    fn test_helper_calc(input: &[i32]) -> i32 {{{body}}}\n}}\n"
+            ),
+        );
+        let head_sha = repo.commit_all("init");
+
+        let mut scope = KagamiDiffScope::default();
+        scope.code_prod_paths.push("src/lib.rs".to_string());
+        scope.all_changed_paths.insert("src/lib.rs".to_string());
+        let (idx, _) = KagamiIndex::build(
+            repo.dir.clone(),
+            head_sha.clone(),
+            head_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+
+        let sim = idx
+            .similar_for_scope(&scope, Duration::from_secs(15))
+            .expect("similar_for_scope should succeed");
+        let count = sim
+            .as_ref()
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert_eq!(
+            count, 0,
+            "#[cfg(test)] helper must be excluded from prod similarity pairs: {sim:?}"
+        );
     }
 }
