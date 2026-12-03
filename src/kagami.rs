@@ -3103,10 +3103,14 @@ impl KagamiIndex {
         let mut resolved_hop_ids: Vec<Vec<String>> = Vec::with_capacity(hops.len());
 
         for hop in &hops {
-            let exists_in_tree = head_idx.known_paths.contains(&hop.file)
-                || extracts_by_file.contains_key(hop.file.as_str())
-                || syms_by_file.contains_key(hop.file.as_str());
-            if !exists_in_tree {
+            let resolved_file_owned = resolve_hop_file_path(
+                &hop.file,
+                &self.inner.focus_paths,
+                &head_idx.known_paths,
+                &extracts_by_file,
+                &syms_by_file,
+            );
+            let Some(resolved_file) = resolved_file_owned.as_deref() else {
                 return ReachabilityCorroboration {
                     valid: false,
                     hops_checked: resolved_hop_ids.len(),
@@ -3118,9 +3122,9 @@ impl KagamiIndex {
                     )),
                     summary: String::new(),
                 };
-            }
+            };
 
-            let file_ext = extracts_by_file.get(hop.file.as_str()).copied();
+            let file_ext = extracts_by_file.get(resolved_file).copied();
             if let Some(ln) = hop.line {
                 if ln == 0 {
                     return ReachabilityCorroboration {
@@ -3130,7 +3134,7 @@ impl KagamiIndex {
                         graph_links_confirmed: 0,
                         rejection_reason: Some(format!(
                             "reachability_trace cites invalid line 0 in '{}' (hop: {})",
-                            hop.file, hop.raw
+                            resolved_file, hop.raw
                         )),
                         summary: String::new(),
                     };
@@ -3145,7 +3149,7 @@ impl KagamiIndex {
                         graph_links_confirmed: 0,
                         rejection_reason: Some(format!(
                             "reachability_trace cites inverted line range {}:{}-{} (hop: {})",
-                            hop.file, ln, end_ln, hop.raw
+                            resolved_file, ln, end_ln, hop.raw
                         )),
                         summary: String::new(),
                     };
@@ -3154,7 +3158,7 @@ impl KagamiIndex {
                     .map(|ext| ext.total_lines)
                     .filter(|&n| n > 0)
                     .or_else(|| {
-                        git_blob_line_count(&self.inner.repo, &self.inner.head_sha, &hop.file)
+                        git_blob_line_count(&self.inner.repo, &self.inner.head_sha, resolved_file)
                     });
                 if let Some(total) = total_lines {
                     let check_ln = hop.end_line.unwrap_or(ln).max(ln);
@@ -3166,7 +3170,7 @@ impl KagamiIndex {
                             graph_links_confirmed: 0,
                             rejection_reason: Some(format!(
                                 "reachability_trace cites out-of-range line {}:{} (file has {} lines; hop: {})",
-                                hop.file, check_ln, total, hop.raw
+                                resolved_file, check_ln, total, hop.raw
                             )),
                             summary: String::new(),
                         };
@@ -3174,10 +3178,10 @@ impl KagamiIndex {
                 }
             }
 
-            let file_syms = syms_by_file.get(hop.file.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let file_syms = syms_by_file.get(resolved_file).map(Vec::as_slice).unwrap_or(&[]);
             let mut hop_ids: Vec<String> = Vec::new();
             if let Some(ref sym_query) = hop.symbol {
-                if file_ext.is_some() && !is_markdown_path(&hop.file) {
+                if file_ext.is_some() && !is_markdown_path(resolved_file) {
                     let cited_range = hop.line.map(|ln| {
                         let hi = hop.end_line.unwrap_or(ln).max(ln);
                         (ln, hi)
@@ -3211,7 +3215,7 @@ impl KagamiIndex {
                         }
                     }
                     if !matched
-                        && let Some(edge_indices) = edges_by_file.get(hop.file.as_str())
+                        && let Some(edge_indices) = edges_by_file.get(resolved_file)
                     {
                         for &eidx in edge_indices {
                             let edge = &head_idx.graph.edges[eidx];
@@ -3236,7 +3240,7 @@ impl KagamiIndex {
                                             .symbols
                                             .get(&edge.from)
                                             .is_some_and(|fs| {
-                                                fs.file == hop.file
+                                                fs.file == resolved_file
                                                     && fs.span.start_line <= hi
                                                     && fs.span.end_line >= lo
                                             })
@@ -3271,11 +3275,11 @@ impl KagamiIndex {
                         let reason = match cited_range {
                             Some((lo, _)) => format!(
                                 "reachability_trace cites symbol '{}' at {}:{} which does not match any definition or reference at that line (hop: {})",
-                                sym_query, hop.file, lo, hop.raw
+                                sym_query, resolved_file, lo, hop.raw
                             ),
                             None => format!(
                                 "reachability_trace cites symbol '{}' not found in '{}' at head (hop: {})",
-                                sym_query, hop.file, hop.raw
+                                sym_query, resolved_file, hop.raw
                             ),
                         };
                         return ReachabilityCorroboration {
@@ -3940,18 +3944,73 @@ fn extract_adjacent_symbol(
         .strip_suffix('(')
         .or_else(|| prefix_trimmed.strip_suffix('['))
     {
-        let before = before_delim.trim_end().trim_end_matches('`');
+        let before_trim = before_delim.trim_end();
+        let was_backticked = before_trim.ends_with('`');
+        let before = before_trim.trim_end_matches('`');
         let tok_start = before
             .bytes()
             .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'(' | b')')))
             .map_or(0, |p| p + 1);
-        let cand = before[tok_start..].trim_end_matches("()");
-        if is_valid_symbol_token(cand) {
+        let raw_tok = &before[tok_start..];
+        if is_unambiguous_form_e_symbol(raw_tok, was_backticked) {
+            let cand = raw_tok.trim_end_matches("()");
             return (Some(cand.to_string()), after_citation);
         }
     }
 
     (None, after_citation)
+}
+
+fn is_unambiguous_form_e_symbol(raw_tok: &str, was_backticked: bool) -> bool {
+    let has_parens = raw_tok.ends_with("()");
+    let cand = raw_tok.trim_end_matches("()");
+    if !is_valid_symbol_token(cand) {
+        return false;
+    }
+    if was_backticked || has_parens {
+        return true;
+    }
+    cand.contains("::")
+        || cand.contains('.')
+        || cand.contains('_')
+        || cand.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+}
+
+fn resolve_hop_file_path(
+    hop_file: &str,
+    focus_paths: &HashSet<String>,
+    known_paths: &HashSet<String>,
+    extracts_by_file: &HashMap<&str, &kagami::model::FileExtract>,
+    syms_by_file: &HashMap<&str, Vec<&kagami::model::Symbol>>,
+) -> Option<String> {
+    if known_paths.contains(hop_file)
+        || extracts_by_file.contains_key(hop_file)
+        || syms_by_file.contains_key(hop_file)
+    {
+        return Some(hop_file.to_string());
+    }
+    if hop_file.contains('/') {
+        return None;
+    }
+    let suffix = format!("/{hop_file}");
+    // Prefer unambiguous match among changed (focus) files first, then fall back to all known paths
+    let mut focus_matches = focus_paths
+        .iter()
+        .filter(|p| (*p == hop_file || p.ends_with(&suffix)) && known_paths.contains(*p));
+    if let Some(first) = focus_matches.next()
+        && focus_matches.next().is_none()
+    {
+        return Some(first.clone());
+    }
+    let mut known_matches = known_paths
+        .iter()
+        .filter(|p| *p == hop_file || p.ends_with(&suffix));
+    if let Some(first) = known_matches.next()
+        && known_matches.next().is_none()
+    {
+        return Some(first.clone());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -6249,5 +6308,55 @@ struct PreexistingDeadType {
             !head_idx.graph.extracts.iter().any(|e| e.file == "generated/huge.rs"),
             "generated/huge.rs should be excluded by exclude_globs"
         );
+    }
+
+    #[test]
+    fn test_form_e_ignores_prose_words_and_resolves_unambiguous_basenames() {
+        let repo = TempGitRepo::new("form-e-and-basename");
+        repo.write(
+            "pkg/net/server_control.go",
+            "package net\n\nfunc handleConnection() {}\n",
+        );
+        repo.write(
+            "pkg/a/app.rs",
+            "pub fn run_a() {}\n",
+        );
+        repo.write(
+            "pkg/b/app.rs",
+            "pub fn run_b() {}\n",
+        );
+        let head_sha = repo.commit_all("init");
+
+        let mut scope = KagamiDiffScope::default();
+        scope.all_changed_paths.insert("pkg/net/server_control.go".to_string());
+        let (idx, _) = KagamiIndex::build(
+            repo.dir.clone(),
+            head_sha.clone(),
+            head_sha,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            Duration::from_secs(15),
+        );
+
+        // Prose words before (file:line) must NOT be extracted as symbol citations
+        let prose_trace = "drops active connection (pkg/net/server_control.go:3) during background (pkg/net/server_control.go:3) replacement (pkg/net/server_control.go:3)";
+        let parsed_hops = extract_trace_hops(prose_trace);
+        assert!(
+            parsed_hops.iter().all(|h| h.symbol.is_none()),
+            "prose words must not be parsed as symbols: {parsed_hops:?}"
+        );
+        let corr = idx.corroborate_reachability_trace(prose_trace, "pkg/net/server_control.go");
+        assert!(corr.valid, "prose words must not fail symbol corroboration: {:?}", corr.rejection_reason);
+
+        // Unambiguous basename resolves to pkg/net/server_control.go and corroborates real camelCase symbol
+        let basename_trace = "handleConnection (server_control.go:3) leaks socket";
+        let corr_base = idx.corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go");
+        assert!(corr_base.valid, "unambiguous basename should resolve: {:?}", corr_base.rejection_reason);
+        assert_eq!(corr_base.symbols_corroborated, 1);
+
+        // Ambiguous basename (pkg/a/app.rs and pkg/b/app.rs) must still be rejected
+        let ambig_trace = "run_a (app.rs:1) fails";
+        let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs");
+        assert!(!corr_ambig.valid, "ambiguous basename must not silently resolve");
     }
 }

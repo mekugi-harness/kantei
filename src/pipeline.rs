@@ -512,6 +512,79 @@ fn build_xbound_prefix(
     )
 }
 
+pub(crate) fn is_foreign_os_file(file: &str, content_sample: Option<&str>, host_os: &str) -> bool {
+    let lower_path = file.to_ascii_lowercase();
+    let filename = lower_path.rsplit('/').next().unwrap_or(&lower_path);
+    let has_seg = |needle: &str| {
+        lower_path.split('/').any(|s| s == needle)
+            || filename.starts_with(&format!("{needle}_"))
+            || filename.starts_with(&format!("{needle}-"))
+            || filename.contains(&format!("_{needle}."))
+            || filename.contains(&format!("-{needle}."))
+            || filename.contains(&format!("_{needle}_"))
+    };
+
+    if host_os != "macos"
+        && (has_seg("macos")
+            || has_seg("darwin")
+            || has_seg("osx")
+            || filename.ends_with(".mm")
+            || filename.ends_with(".m"))
+    {
+        return true;
+    }
+    if host_os != "windows"
+        && (has_seg("windows") || has_seg("win32") || has_seg("win64") || filename.ends_with("_win.rs"))
+    {
+        return true;
+    }
+    if host_os != "linux" && has_seg("linux") {
+        return true;
+    }
+
+    if let Some(sample) = content_sample {
+        let header: String = sample.lines().take(40).collect::<Vec<_>>().join("\n");
+        let h_lower = header.to_ascii_lowercase();
+        if host_os != "macos"
+            && (h_lower.contains("#![cfg(target_os = \"macos\")]")
+                || h_lower.contains("//go:build darwin")
+                || h_lower.contains("// +build darwin")
+                || header.contains("#ifdef __APPLE__")
+                || header.contains("#if defined(__APPLE__)"))
+        {
+            return true;
+        }
+        if host_os != "windows"
+            && (h_lower.contains("#![cfg(target_os = \"windows\")]")
+                || h_lower.contains("//go:build windows")
+                || h_lower.contains("// +build windows")
+                || header.contains("#ifdef _WIN32")
+                || header.contains("#if defined(_WIN32)"))
+        {
+            return true;
+        }
+        if host_os != "linux"
+            && (h_lower.contains("#![cfg(target_os = \"linux\")]")
+                || h_lower.contains("//go:build linux")
+                || h_lower.contains("// +build linux")
+                || header.contains("#ifdef __linux__")
+                || header.contains("#if defined(__linux__)"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_foreign_os_target(repo: &std::path::Path, head_sha: &str, file: &str) -> bool {
+    let host_os = std::env::consts::OS;
+    if is_foreign_os_file(file, None, host_os) {
+        return true;
+    }
+    let sample = git::git_stdout(repo, &["show", &format!("{head_sha}:{file}")]).ok();
+    is_foreign_os_file(file, sample.as_deref(), host_os)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_reachability_trace(
     repo: &std::path::Path,
@@ -523,7 +596,9 @@ fn verify_reachability_trace(
     verify_repro: VerifyReproMode,
     kagami: &KagamiIndex,
 ) -> (String, bool, String, Option<String>) {
-    if !is_reachability_trace_allowed(channel, verify_repro) {
+    let allowed = is_reachability_trace_allowed(channel, verify_repro)
+        || (verify_repro == VerifyReproMode::Auto && is_foreign_os_target(repo, head_sha, cand_file));
+    if !allowed {
         return (
             "reachability_trace".to_string(),
             false,
@@ -1825,7 +1900,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         };
                     }
                 };
-                let _l_permit = match l_sem.acquire_owned().await {
+                let _l_permit = match l_sem.clone().acquire_owned().await {
                     Ok(p) => p,
                     Err(e) => {
                         return Stage23TaskOutput {
@@ -1864,10 +1939,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     };
                 }
                 let fcfg = StageConfig {
-                    auth,
-                    model: f_model,
+                    auth: auth.clone(),
+                    model: f_model.clone(),
                     service_tier,
-                    thinking_effort: f_effort,
+                    thinking_effort: f_effort.clone(),
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
                     initial_turn_state: inherited_turn_state,
@@ -2069,7 +2144,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         let repro_budget = run_deadline
                             .saturating_duration_since(std::time::Instant::now())
                             .min(Duration::from_secs(90));
-                        let outcome = match tokio::task::spawn_blocking(move || {
+                        let mut outcome = match tokio::task::spawn_blocking(move || {
                             repro::verify_repro(
                                 &repo_r,
                                 &bsha,
@@ -2091,6 +2166,84 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 failure_reason: Some(format!("repro join error: {e}")),
                             },
                         };
+                        // Allow one bounded repair turn when git apply fails on a malformed patch
+                        if !outcome.verified
+                            && !outcome.infra_error
+                            && let Some(ref patch_err) = outcome.failure_reason
+                            && patch_err.starts_with("apply repro patch on head:")
+                        {
+                            let repair_rem_ms = run_deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .as_millis() as u64;
+                            if repair_rem_ms >= 15_000
+                                && let Ok(_repair_permit) = l_sem.clone().acquire_owned().await
+                            {
+                                let repair_cfg = StageConfig {
+                                    auth: auth.clone(),
+                                    model: f_model.clone(),
+                                    service_tier,
+                                    thinking_effort: f_effort.clone(),
+                                    max_steps: 4,
+                                    timeout_ms: repair_rem_ms.min(60_000),
+                                    initial_turn_state: out.turn_state.clone(),
+                                };
+                                let repair_input = format!(
+                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{patch_err}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
+                                    cand.file, cand.lines[0], parsed.test_patch
+                                );
+                                if let Ok(rep_out) = runner::run_stage(
+                                    &repair_cfg,
+                                    Arc::clone(&rctx),
+                                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                                    repair_input,
+                                    true,
+                                    None,
+                                    None,
+                                    format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
+                                )
+                                .await
+                                {
+                                    add_usage(&mut task_usage, &rep_out.usage);
+                                    if let Ok(rep_parsed) = serde_json::from_str::<FalsifierResponse>(
+                                        extract_json_object(&rep_out.text),
+                                    ) && rep_parsed.decision == "survived"
+                                        && !rep_parsed.test_patch.trim().is_empty()
+                                    {
+                                        let rep_proposal = ReproProposal {
+                                            finding_id: format!("C-{:03}", cand_idx + 1),
+                                            target_file: cand.file.clone(),
+                                            target_lines: cand.lines,
+                                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                            test_patch: rep_parsed.test_patch,
+                                        };
+                                        let repo_r2 = repo_c.clone();
+                                        let bsha2 = base_sha_c.clone();
+                                        let hsha2 = head_sha_c.clone();
+                                        let sb_img2 = sandbox_image.clone();
+                                        let kagami_r2 = rctx.kagami.clone();
+                                        let repro_budget2 = run_deadline
+                                            .saturating_duration_since(std::time::Instant::now())
+                                            .min(Duration::from_secs(90));
+                                        if let Ok(o2) = tokio::task::spawn_blocking(move || {
+                                            repro::verify_repro(
+                                                &repo_r2,
+                                                &bsha2,
+                                                &hsha2,
+                                                &rep_proposal,
+                                                sandbox,
+                                                &sb_img2,
+                                                repro_budget2,
+                                                Some(&kagami_r2),
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            outcome = o2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if outcome.verified {
                             ("repro_test".to_string(), true, outcome.evidence, None)
                         } else {
@@ -3035,5 +3188,24 @@ mod tests {
         let (clamped_hi, run_hi) = compute_stage_deadlines(start, Duration::from_secs(200), 1.5);
         assert_eq!(clamped_hi.duration_since(start).as_secs(), 180);
         assert_eq!(run_hi.duration_since(clamped_hi).as_secs(), 20);
+    }
+
+    #[test]
+    fn test_is_foreign_os_file_detects_platform_specific_targets() {
+        assert!(is_foreign_os_file("codex-rs/exec-track/macos_interpose.c", None, "linux"));
+        assert!(is_foreign_os_file("pkg/sys/pty_darwin.go", None, "linux"));
+        assert!(is_foreign_os_file("pkg/sys/win32_handle.rs", None, "linux"));
+        assert!(!is_foreign_os_file("codex-rs/exec-track/macos_interpose.c", None, "macos"));
+        assert!(!is_foreign_os_file("src/core/parser.rs", None, "linux"));
+        assert!(is_foreign_os_file(
+            "src/platform.rs",
+            Some("#![cfg(target_os = \"macos\")]\npub fn init() {}\n"),
+            "linux"
+        ));
+        assert!(!is_foreign_os_file(
+            "src/platform.rs",
+            Some("#![cfg(target_os = \"linux\")]\npub fn init() {}\n"),
+            "linux"
+        ));
     }
 }
