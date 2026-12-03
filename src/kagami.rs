@@ -23,8 +23,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_KAGAMI_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_KAGAMI_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_KAGAMI_PASS_MIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PARSE_TIMEOUT_MICROS: u64 = 2_000_000;
+
+fn post_index_pass_budget(total_timeout: Duration, elapsed: Duration) -> Duration {
+    let remaining = total_timeout.saturating_sub(elapsed);
+    let floor = total_timeout.min(DEFAULT_KAGAMI_PASS_MIN_TIMEOUT);
+    remaining.max(floor)
+}
 const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const SIMILAR_LIMIT: usize = 15;
 const DEAD_ROW_LIMIT: usize = 25;
@@ -105,6 +112,7 @@ pub struct KagamiAnalysisOptions {
     pub cross_lang_similar: bool,
     pub min_similarity: f64,
     pub scip_files: Vec<ScipSource>,
+    pub exclude_globs: Vec<String>,
 }
 
 impl Default for KagamiAnalysisOptions {
@@ -115,6 +123,7 @@ impl Default for KagamiAnalysisOptions {
             cross_lang_similar: cfg.cross_lang_similar,
             min_similarity: cfg.min_similarity,
             scip_files: Vec::new(),
+            exclude_globs: Vec::new(),
         }
     }
 }
@@ -173,6 +182,7 @@ impl KagamiAnalysisOptions {
             cross_lang_similar: cfg.cross_lang_similar,
             min_similarity: cfg.min_similarity,
             scip_files,
+            exclude_globs: cfg.exclude_globs.clone(),
         }
     }
 }
@@ -1156,6 +1166,7 @@ fn read_git_blobs_batch(
     Ok(loaded)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_indexed_ref(
     repo: &Path,
     analysis_root: &Path,
@@ -1163,6 +1174,7 @@ fn build_indexed_ref(
     focus_paths: &HashSet<String>,
     scip_files: &[ScipSource],
     min_confidence: Confidence,
+    exclude_globs: &[String],
     timeout: Duration,
 ) -> Result<Arc<IndexedRef>, String> {
     let t0 = Instant::now();
@@ -1224,6 +1236,15 @@ fn build_indexed_ref(
         let extra_ignores = kagami_cfg
             .build_ignore_globset()
             .context("compile .kagami.toml ignore globs")?;
+        let kantei_excludes = if exclude_globs.is_empty() {
+            None
+        } else {
+            let mut builder = GitignoreBuilder::new("");
+            for glob in exclude_globs {
+                let _ = builder.add_line(None, glob);
+            }
+            builder.build().ok()
+        };
         let test_paths = kagami_cfg
             .build_test_paths_globset()
             .context("compile .kagami.toml test_paths globs")?;
@@ -1257,6 +1278,9 @@ fn build_indexed_ref(
                 if extra_ignores.is_match(&blob.path)
                     || dot_ignore.is_ignored(&blob.path)
                     || is_minified_asset(&blob.path)
+                    || kantei_excludes
+                        .as_ref()
+                        .is_some_and(|ex| ex.matched_path_or_any_parents(&blob.path, false).is_ignore())
                 {
                     continue;
                 }
@@ -1641,6 +1665,7 @@ impl KagamiIndex {
             &focus_set,
             &options.scip_files,
             options.min_confidence,
+            &options.exclude_globs,
             timeout,
         );
         let index = Self {
@@ -1728,7 +1753,7 @@ impl KagamiIndex {
         // Run head-only passes first so lazy base builds never starve boundaries or similar.
         // Boundaries run before similar because they are fast and gate cross-boundary review.
         let t_bound = Instant::now();
-        let bound_budget = timeout.saturating_sub(t0.elapsed());
+        let bound_budget = post_index_pass_budget(timeout, t0.elapsed());
         let boundaries = if scope.code_prod_paths.is_empty()
             || scope.changed_lines_by_file.is_empty()
         {
@@ -1744,7 +1769,7 @@ impl KagamiIndex {
         };
         let bound_ms = t_bound.elapsed().as_millis();
 
-        let sim_budget = timeout.saturating_sub(t0.elapsed());
+        let sim_budget = post_index_pass_budget(timeout, t0.elapsed());
         let t_sim = Instant::now();
         let similar = if scope.code_prod_paths.is_empty() {
             None
@@ -1774,7 +1799,7 @@ impl KagamiIndex {
         let dead_ms = t_dead.elapsed().as_millis();
 
         let t_unchanged = Instant::now();
-        let unchanged_budget = timeout.saturating_sub(t0.elapsed());
+        let unchanged_budget = post_index_pass_budget(timeout, t0.elapsed());
         let mut unchanged_suppressed: Option<usize> = None;
         let unchanged_dead = if !scope.has_prod_code_deletions {
             None
@@ -1885,6 +1910,7 @@ impl KagamiIndex {
                     &self.inner.focus_paths,
                     &[],
                     self.inner.options.min_confidence,
+                    &self.inner.options.exclude_globs,
                     self.inner.timeout,
                 )
             })
@@ -5024,6 +5050,7 @@ struct PreexistingDeadType {
             min_confidence: Confidence::Exact,
             cross_lang_similar: true,
             min_similarity: 0.92,
+            ..Default::default()
         };
         let toplevel = resolve_git_toplevel(&subdir).unwrap();
         let cli_a_alias = toplevel.join("target").join(".").join("a.scip");
@@ -6166,6 +6193,61 @@ struct PreexistingDeadType {
                 .iter()
                 .any(|c| c["file"] == "src/lib.rs" && c["symbol"] == "exported_entry"),
             "must cite demoted entrypoint src/lib.rs::exported_entry; got {ep_callers:?}"
+        );
+    }
+
+    #[test]
+    fn test_post_index_pass_budget_prevents_starvation_and_respects_tiny_timeouts() {
+        // Even when indexing consumes nearly the entire 45s budget, post-index passes keep 15s floor
+        assert_eq!(
+            post_index_pass_budget(Duration::from_secs(45), Duration::from_secs(44)),
+            Duration::from_secs(15)
+        );
+        // When plenty of budget remains, pass receives the full remaining duration
+        assert_eq!(
+            post_index_pass_budget(Duration::from_secs(45), Duration::from_secs(10)),
+            Duration::from_secs(35)
+        );
+        // Zero/tiny test timeouts stay capped by total_timeout
+        assert_eq!(
+            post_index_pass_budget(Duration::ZERO, Duration::ZERO),
+            Duration::ZERO
+        );
+        assert_eq!(
+            post_index_pass_budget(Duration::from_millis(50), Duration::from_millis(40)),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn test_kagami_exclude_globs_skips_matching_files() {
+        let repo = TempGitRepo::new("exclude-globs");
+        repo.write("src/main.rs", "pub fn main() { let _ = 1; }\n");
+        repo.write("generated/huge.rs", "pub fn generated_fn() -> i32 { 42 }\n");
+        let head_sha = repo.commit_all("init");
+
+        let scope = KagamiDiffScope::default();
+        let opts = KagamiAnalysisOptions {
+            exclude_globs: vec!["generated/**".to_string()],
+            ..Default::default()
+        };
+        let (idx, preflight) = KagamiIndex::build(
+            repo.dir.clone(),
+            head_sha.clone(),
+            head_sha,
+            &scope,
+            opts,
+            Duration::from_secs(15),
+        );
+        assert_eq!(preflight.diagnostic.status, "ok");
+        let head_idx = idx.inner.head.as_ref().expect("head indexed");
+        assert!(
+            head_idx.graph.extracts.iter().any(|e| e.file == "src/main.rs"),
+            "src/main.rs should be indexed"
+        );
+        assert!(
+            !head_idx.graph.extracts.iter().any(|e| e.file == "generated/huge.rs"),
+            "generated/huge.rs should be excluded by exclude_globs"
         );
     }
 }

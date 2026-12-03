@@ -33,6 +33,8 @@ pub struct KagamiConfig {
     pub min_confidence: Confidence,
     pub cross_lang_similar: bool,
     pub min_similarity: f64,
+    pub timeout_secs: Option<u64>,
+    pub exclude_globs: Vec<String>,
 }
 
 impl Default for KagamiConfig {
@@ -42,6 +44,8 @@ impl Default for KagamiConfig {
             min_confidence: Confidence::Resolved,
             cross_lang_similar: false,
             min_similarity: DEFAULT_KAGAMI_MIN_SIMILARITY,
+            timeout_secs: None,
+            exclude_globs: Vec::new(),
         }
     }
 }
@@ -131,6 +135,10 @@ struct RawKagamiConfig {
     cross_lang_similar: bool,
     #[serde(default)]
     min_similarity: Option<f64>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    exclude_globs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -255,11 +263,22 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
                 }
                 scip_files.push(trimmed.to_string());
             }
+            if raw_kagami.timeout_secs == Some(0) {
+                bail!("[kagami].timeout_secs in .kantei.toml must be > 0");
+            }
+            let exclude_globs = raw_kagami
+                .exclude_globs
+                .into_iter()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .collect();
             KagamiConfig {
                 scip_files,
                 min_confidence,
                 cross_lang_similar: raw_kagami.cross_lang_similar,
                 min_similarity,
+                timeout_secs: raw_kagami.timeout_secs,
+                exclude_globs,
             }
         }
         None => KagamiConfig::default(),
@@ -374,6 +393,8 @@ scip_files = ["target/index.scip", "web/index.scip.json"]
 min_confidence = "exact"
 cross_lang_similar = true
 min_similarity = 0.9
+timeout_secs = 60
+exclude_globs = ["vendor/**", "*.generated.rs"]
 "#;
         let cfg = parse_kantei_config(raw).unwrap();
         let ui = cfg.validate_ui().unwrap().unwrap();
@@ -394,12 +415,16 @@ min_similarity = 0.9
         assert_eq!(cfg.kagami.min_confidence, Confidence::Exact);
         assert!(cfg.kagami.cross_lang_similar);
         assert_eq!(cfg.kagami.min_similarity, 0.9);
+        assert_eq!(cfg.kagami.timeout_secs, Some(60));
+        assert_eq!(cfg.kagami.exclude_globs, vec!["vendor/**", "*.generated.rs"]);
 
         let default_cfg = parse_kantei_config("").unwrap();
         assert!(default_cfg.kagami.scip_files.is_empty());
         assert_eq!(default_cfg.kagami.min_confidence, Confidence::Resolved);
         assert!(!default_cfg.kagami.cross_lang_similar);
         assert_eq!(default_cfg.kagami.min_similarity, DEFAULT_KAGAMI_MIN_SIMILARITY);
+        assert_eq!(default_cfg.kagami.timeout_secs, None);
+        assert!(default_cfg.kagami.exclude_globs.is_empty());
     }
 
     #[test]
@@ -418,6 +443,7 @@ min_similarity = 0.9
         assert!(parse_kantei_config("[kagami]\nmin_similarity = 1.1\n").is_err());
         assert!(parse_kantei_config("[kagami]\nscip_files = [\"/etc/passwd\"]\n").is_err());
         assert!(parse_kantei_config("[kagami]\nscip_files = [\"../outside.scip\"]\n").is_err());
+        assert!(parse_kantei_config("[kagami]\ntimeout_secs = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\nmax_critic_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\nmax_falsifier_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\ntimeout_secs = 10\n").is_err());

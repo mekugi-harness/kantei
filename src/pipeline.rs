@@ -908,9 +908,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 &prep_kagami_cfg,
                 &prep_scip_files,
             );
-            let kagami_timeout = DEFAULT_KAGAMI_TIMEOUT.min(
-                run_deadline.saturating_duration_since(std::time::Instant::now()),
-            );
+            let kagami_timeout = prep_kagami_cfg
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_KAGAMI_TIMEOUT)
+                .min(run_deadline.saturating_duration_since(std::time::Instant::now()));
             let (kagami, kagami_preflight) = KagamiIndex::build(
                 prep_repo.clone(),
                 prep_head.clone(),
