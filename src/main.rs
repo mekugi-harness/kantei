@@ -353,6 +353,17 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
     }
     out.push('\n');
+    if r.diff_metrics.circuit_breaker_triggered {
+        out.push_str("### Circuit Breaker Triggered\n\n");
+        if r.diff_metrics.circuit_breaker_files.is_empty() {
+            out.push_str("- Triggered by prior decision-log spiral heuristic.\n\n");
+        } else {
+            for reason in &r.diff_metrics.circuit_breaker_files {
+                out.push_str(&format!("- {reason}\n"));
+            }
+            out.push('\n');
+        }
+    }
     if !r.static_gates.checks.is_empty() {
         out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
         for c in &r.static_gates.checks {
@@ -527,6 +538,52 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--staged"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--working-tree"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--staged", "--working-tree"]).is_err());
+    }
+
+    #[test]
+    fn test_render_markdown_includes_circuit_breaker_reasons() {
+        use crate::types::*;
+        let mut report = ReviewReport {
+            schema_version: pipeline::SCHEMA_VERSION.to_string(),
+            target: TargetInfo {
+                repo: "repo".to_string(),
+                base_ref: "main".to_string(),
+                head_ref: "HEAD".to_string(),
+                base_sha: "11111111".to_string(),
+                head_sha: "22222222".to_string(),
+            },
+            routing: RoutingInfo::default(),
+            verdict: Verdict::CircuitBreaker,
+            static_gates: StaticGateReport {
+                status: "not_configured".to_string(),
+                checks: Vec::new(),
+            },
+            diff_metrics: DiffMetrics {
+                circuit_breaker_triggered: true,
+                circuit_breaker_files: vec![
+                    "<overall: prod_lines_added grew 24.1% (336 -> 417) without repro>".to_string(),
+                ],
+                ..Default::default()
+            },
+            blocking_findings: Vec::new(),
+            doc_and_wording_findings: Vec::new(),
+            perf_findings: Vec::new(),
+            test_quality_findings: Vec::new(),
+            bloat_candidates: Vec::new(),
+            rejected_findings: Vec::new(),
+            approach_findings: Vec::new(),
+            approach_meta: ApproachMeta::default(),
+            ui_findings: Vec::new(),
+            ui_meta: UiMeta::default(),
+            coverage: CoverageSummary::default(),
+            usage: UsageSummary::default(),
+        };
+        let md = render_markdown(&report);
+        assert!(md.contains("### Circuit Breaker Triggered"), "md={md}");
+        assert!(md.contains("prod_lines_added grew 24.1%"), "md={md}");
+        report.diff_metrics.circuit_breaker_triggered = false;
+        let md_off = render_markdown(&report);
+        assert!(!md_off.contains("### Circuit Breaker Triggered"));
     }
 
     #[test]

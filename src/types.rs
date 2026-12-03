@@ -254,7 +254,7 @@ impl Default for UiMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingInfo {
     #[serde(default)]
     pub backend: String,
@@ -370,6 +370,10 @@ pub struct DecisionLog {
     pub schema_version: String,
     pub rounds: usize,
     pub baseline_prod_loc_added: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_blocking_count: Option<usize>,
     pub entries: Vec<DecisionEntry>,
 }
 
@@ -379,6 +383,8 @@ impl Default for DecisionLog {
             schema_version: "kantei.decision-log.v1".to_string(),
             rounds: 0,
             baseline_prod_loc_added: None,
+            last_verdict: None,
+            last_blocking_count: None,
             entries: Vec::new(),
         }
     }

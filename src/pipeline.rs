@@ -2511,12 +2511,23 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     sort_stage_diagnostics(&mut stage_diagnostics);
     new_log_entries.extend(approach_dropped_entries);
 
+    let verdict = resolve_verdict(had_stage_error, blocking_findings.len());
     if let Some(p) = &opts.decision_log_path {
-        decision_log::append_round_entries(&mut dlog, metrics.prod_lines_added, new_log_entries);
+        let verdict_str = match verdict {
+            Verdict::Clean => "clean",
+            Verdict::Blocking => "blocking",
+            Verdict::CircuitBreaker => "circuit_breaker",
+            Verdict::Incomplete => "incomplete",
+        };
+        decision_log::append_round_outcome(
+            &mut dlog,
+            metrics.prod_lines_added,
+            new_log_entries,
+            verdict_str,
+            blocking_findings.len(),
+        );
         decision_log::save(p, &dlog)?;
     }
-
-    let verdict = resolve_verdict(had_stage_error, blocking_findings.len());
     let coverage = CoverageSummary {
         shards_total,
         shards_completed: s1a.shards_completed,
