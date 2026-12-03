@@ -110,15 +110,15 @@ struct RunArgs {
     /// Provider service tier (defaults to fast on openai, default on claude; flex is unsupported on claude)
     #[arg(long, value_enum)]
     service_tier: Option<ServiceTierArg>,
-    /// Maximum model turns allowed for the Critic stage
-    #[arg(long, default_value_t = 12)]
-    max_critic_steps: usize,
-    /// Maximum model turns allowed per Falsifier evaluation
-    #[arg(long, default_value_t = 8)]
-    max_falsifier_steps: usize,
-    /// Target wall-clock budget in seconds for the review run (minimum 30; soft budget)
-    #[arg(long, default_value_t = 180)]
-    timeout_secs: u64,
+    /// Maximum model turns allowed for the Critic stage (overrides .kantei.toml [budgets]; default: 24)
+    #[arg(long)]
+    max_critic_steps: Option<usize>,
+    /// Maximum model turns allowed per Falsifier evaluation (overrides .kantei.toml [budgets]; default: 14)
+    #[arg(long)]
+    max_falsifier_steps: Option<usize>,
+    /// Target wall-clock budget in seconds for the review run (minimum 30; overrides .kantei.toml [budgets]; default: 420)
+    #[arg(long)]
+    timeout_secs: Option<u64>,
     /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
     #[arg(long)]
     base_url: Option<String>,

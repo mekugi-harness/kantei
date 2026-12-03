@@ -1,5 +1,9 @@
 use crate::approach_gate::{FileGateSummary, GateEvaluation};
 use crate::auth::{ResolvedAuth, ServiceTier};
+use crate::config::{
+    BudgetsConfig, DEFAULT_APPROACH_STAGE_A_STEPS, DEFAULT_APPROACH_STAGE_B_STEPS,
+    DEFAULT_APPROACH_STAGE_TIMEOUT_SECS, DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS,
+};
 use crate::git;
 use crate::kagami::ChangedBoundarySummary;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
@@ -18,10 +22,46 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_CONTEXT_PACKET_BYTES: usize = 18 * 1024;
 const MAX_PR_CONTEXT_BYTES: usize = 4 * 1024;
-const STAGE_A_MAX_STEPS: usize = 6;
-const STAGE_B_MAX_STEPS: usize = 8;
-const STAGE_TIMEOUT_MS: u64 = 60_000;
-const TOTAL_APPROACH_CAP_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApproachBudget {
+    pub stage_a_max_steps: usize,
+    pub stage_b_max_steps: usize,
+    pub stage_timeout_secs: u64,
+    pub total_cap_secs: u64,
+}
+
+pub fn resolve_approach_budget(
+    cfg: &BudgetsConfig,
+    effective_critic_steps: usize,
+    effective_falsifier_steps: usize,
+    effective_timeout_secs: u64,
+) -> ApproachBudget {
+    let stage_a_max_steps = cfg
+        .approach_stage_a_steps
+        .unwrap_or_else(|| DEFAULT_APPROACH_STAGE_A_STEPS.max(effective_critic_steps / 2).min(24))
+        .max(1);
+    let stage_b_max_steps = cfg
+        .approach_stage_b_steps
+        .unwrap_or_else(|| DEFAULT_APPROACH_STAGE_B_STEPS.max(effective_falsifier_steps).min(28))
+        .max(1);
+    let total_cap_secs = cfg
+        .approach_total_timeout_secs
+        .unwrap_or_else(|| DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS.max((effective_timeout_secs * 2) / 3))
+        .min(effective_timeout_secs.max(30))
+        .max(15);
+    let stage_timeout_secs = cfg
+        .approach_stage_timeout_secs
+        .unwrap_or_else(|| DEFAULT_APPROACH_STAGE_TIMEOUT_SECS.max(effective_timeout_secs / 3))
+        .min(total_cap_secs)
+        .max(15);
+    ApproachBudget {
+        stage_a_max_steps,
+        stage_b_max_steps,
+        stage_timeout_secs,
+        total_cap_secs,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApproachPrIntent {
@@ -859,11 +899,12 @@ pub async fn run_approach_pipeline(
     round_number: usize,
     prod_lines_added: usize,
     overall_deadline: Instant,
+    budget: ApproachBudget,
     llm_sem: Arc<tokio::sync::Semaphore>,
 ) -> ApproachOutcome {
     let mut total_usage = UsageSummary::default();
     let approach_deadline =
-        overall_deadline.min(Instant::now() + Duration::from_secs(TOTAL_APPROACH_CAP_SECS));
+        overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
 
     let run_res = run_approach_inner(
         auth,
@@ -879,14 +920,16 @@ pub async fn run_approach_pipeline(
         round_number,
         prod_lines_added,
         approach_deadline,
+        budget,
         llm_sem,
         &mut total_usage,
     )
     .await;
 
     match run_res {
-        Ok((findings, candidates_proposed, candidates_dropped, dropped_log_entries, had_err)) => {
+        Ok((findings, candidates_proposed, candidates_dropped, dropped_log_entries, errors)) => {
             let candidates_upheld = findings.len();
+            let had_err = !errors.is_empty();
             ApproachOutcome {
                 findings,
                 meta: ApproachMeta {
@@ -899,11 +942,7 @@ pub async fn run_approach_pipeline(
                     candidates_proposed,
                     candidates_upheld,
                     candidates_dropped,
-                    error: if had_err {
-                        Some("partial stage error or budget exhaustion in Approach Challenger".to_string())
-                    } else {
-                        None
-                    },
+                    error: if had_err { Some(errors.join("; ")) } else { None },
                 },
                 dropped_log_entries,
                 usage: total_usage,
@@ -942,9 +981,10 @@ async fn run_approach_inner(
     round_number: usize,
     prod_lines_added: usize,
     approach_deadline: Instant,
+    budget: ApproachBudget,
     llm_sem: Arc<tokio::sync::Semaphore>,
     total_usage: &mut UsageSummary,
-) -> Result<(Vec<ApproachFinding>, usize, usize, Vec<DecisionEntry>, bool)> {
+) -> Result<(Vec<ApproachFinding>, usize, usize, Vec<DecisionEntry>, Vec<String>)> {
     let mut packet = build_context_packet(
         &read_ctx.repo,
         &read_ctx.base_sha,
@@ -960,15 +1000,18 @@ async fn run_approach_inner(
         .saturating_duration_since(Instant::now())
         .as_millis() as u64;
     if stage_a_rem < 5_000 {
-        bail!("insufficient time budget remaining for Approach Challenger Stage A");
+        bail!(
+            "Approach Stage A skipped: insufficient time remaining ({stage_a_rem}ms)"
+        );
     }
+    let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
     let stage_a_cfg = StageConfig {
         auth: auth.clone(),
         model: model.to_string(),
         service_tier,
         thinking_effort: thinking_effort.to_string(),
-        max_steps: STAGE_A_MAX_STEPS,
-        timeout_ms: stage_a_rem.min(STAGE_TIMEOUT_MS),
+        max_steps: budget.stage_a_max_steps,
+        timeout_ms: stage_a_rem.min(stage_timeout_ms),
         initial_turn_state: None,
     };
     let schema_a_str = serde_json::to_string(&stage_a_schema())?;
@@ -993,7 +1036,13 @@ async fn run_approach_inner(
         .context("Approach Challenger Stage A failed")?
     };
     add_usage(total_usage, &stage_a_out.usage);
-    let mut had_err = stage_a_out.budget_exhausted;
+    let mut errors: Vec<String> = Vec::new();
+    if stage_a_out.budget_exhausted {
+        errors.push(format!(
+            "Stage A exhausted step budget ({} steps)",
+            budget.stage_a_max_steps
+        ));
+    }
 
     let mut stage_a_parsed: StageAResponse =
         serde_json::from_str(extract_json_object(&stage_a_out.text))
@@ -1001,7 +1050,7 @@ async fn run_approach_inner(
     stage_a_parsed.candidates.truncate(2);
     let candidates_proposed = stage_a_parsed.candidates.len();
     if candidates_proposed == 0 {
-        return Ok((Vec::new(), 0, 0, Vec::new(), had_err));
+        return Ok((Vec::new(), 0, 0, Vec::new(), errors));
     }
 
     // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
@@ -1012,7 +1061,9 @@ async fn run_approach_inner(
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         if rem_ms < 5_000 {
-            had_err = true;
+            errors.push(format!(
+                "Stage B candidate #{idx} skipped: insufficient time remaining ({rem_ms}ms)"
+            ));
             break;
         }
         let cfg_b = StageConfig {
@@ -1020,8 +1071,8 @@ async fn run_approach_inner(
             model: model.to_string(),
             service_tier,
             thinking_effort: thinking_effort.to_string(),
-            max_steps: STAGE_B_MAX_STEPS,
-            timeout_ms: rem_ms.min(STAGE_TIMEOUT_MS),
+            max_steps: budget.stage_b_max_steps,
+            timeout_ms: rem_ms.min(stage_timeout_ms),
             initial_turn_state: None,
         };
         let rctx = Arc::clone(&read_ctx);
@@ -1033,7 +1084,7 @@ async fn run_approach_inner(
         handles.push(tokio::spawn(async move {
             let _permit = match sem_b.acquire_owned().await {
                 Ok(p) => p,
-                Err(e) => return (cand, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
+                Err(e) => return (idx, cand, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
             };
             let input_b = format!(
                 "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
@@ -1050,7 +1101,7 @@ async fn run_approach_inner(
                 format!("kantei-approach-b-{head_sha}-{idx}"),
             )
             .await;
-            (cand, out)
+            (idx, cand, out)
         }));
     }
 
@@ -1060,30 +1111,33 @@ async fn run_approach_inner(
     let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
 
     for handle in handles {
-        let (cand, res) = match handle.await {
-            Ok(pair) => pair,
-            Err(_) => {
-                had_err = true;
+        let (idx, cand, res) = match handle.await {
+            Ok(triple) => triple,
+            Err(e) => {
+                errors.push(format!("Stage B task panicked/cancelled: {e}"));
                 candidates_dropped += 1;
                 continue;
             }
         };
         let out = match res {
             Ok(o) => o,
-            Err(_) => {
-                had_err = true;
+            Err(e) => {
+                errors.push(format!("Stage B candidate #{idx} failed: {e:#}"));
                 candidates_dropped += 1;
                 continue;
             }
         };
         add_usage(total_usage, &out.usage);
         if out.budget_exhausted {
-            had_err = true;
+            errors.push(format!(
+                "Stage B candidate #{idx} exhausted step budget ({} steps)",
+                budget.stage_b_max_steps
+            ));
         }
         let parsed: StageBResponse = match serde_json::from_str(extract_json_object(&out.text)) {
             Ok(p) => p,
-            Err(_) => {
-                had_err = true;
+            Err(e) => {
+                errors.push(format!("Stage B candidate #{idx} JSON parse error: {e}"));
                 candidates_dropped += 1;
                 continue;
             }
@@ -1118,7 +1172,7 @@ async fn run_approach_inner(
         candidates_proposed,
         candidates_dropped,
         dropped_log_entries,
-        had_err,
+        errors,
     ))
 }
 
@@ -1408,5 +1462,35 @@ mod tests {
         assert_eq!(sim.total_pairs, 1);
         assert_eq!(sim.items[0].symbol_a, "parse_a");
         assert_eq!(sim.items[0].score, 0.912);
+    }
+
+    #[test]
+    fn test_resolve_approach_budget_scales_with_cli_and_honors_config_overrides() {
+        let default_b = resolve_approach_budget(&BudgetsConfig::default(), 24, 14, 420);
+        assert_eq!(default_b.stage_a_max_steps, 12);
+        assert_eq!(default_b.stage_b_max_steps, 14);
+        assert_eq!(default_b.stage_timeout_secs, 140);
+        assert_eq!(default_b.total_cap_secs, 280);
+
+        // Large CLI budgets scale up approach caps instead of staying stuck at 6/8 steps and 60/120s
+        let scaled = resolve_approach_budget(&BudgetsConfig::default(), 64, 24, 1500);
+        assert_eq!(scaled.stage_a_max_steps, 24);
+        assert_eq!(scaled.stage_b_max_steps, 24);
+        assert_eq!(scaled.stage_timeout_secs, 500);
+        assert_eq!(scaled.total_cap_secs, 1000);
+
+        // Explicit config overrides take precedence
+        let cfg = BudgetsConfig {
+            approach_stage_a_steps: Some(9),
+            approach_stage_b_steps: Some(11),
+            approach_stage_timeout_secs: Some(95),
+            approach_total_timeout_secs: Some(190),
+            ..Default::default()
+        };
+        let overridden = resolve_approach_budget(&cfg, 64, 24, 1500);
+        assert_eq!(overridden.stage_a_max_steps, 9);
+        assert_eq!(overridden.stage_b_max_steps, 11);
+        assert_eq!(overridden.stage_timeout_secs, 95);
+        assert_eq!(overridden.total_cap_secs, 190);
     }
 }

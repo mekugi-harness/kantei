@@ -69,11 +69,24 @@ pub struct RunOptions {
     pub auditor_model: Option<String>,
     pub service_tier: ServiceTier,
     pub thinking_effort: Option<String>,
-    pub max_critic_steps: usize,
-    pub max_falsifier_steps: usize,
-    pub timeout_secs: u64,
+    pub max_critic_steps: Option<usize>,
+    pub max_falsifier_steps: Option<usize>,
+    pub timeout_secs: Option<u64>,
     pub auth: ResolvedAuth,
     pub scip_files: Vec<PathBuf>,
+}
+
+pub(crate) fn compute_stage_deadlines(
+    run_start: std::time::Instant,
+    total_budget: Duration,
+    critic_fraction: f64,
+) -> (std::time::Instant, std::time::Instant) {
+    let run_deadline = run_start + total_budget;
+    let frac = critic_fraction.clamp(0.2, 0.9);
+    let critic_secs = ((total_budget.as_secs_f64() * frac).round() as u64).max(15);
+    let critic_budget = Duration::from_secs(critic_secs).min(total_budget);
+    let critic_deadline = run_start + critic_budget;
+    (critic_deadline, run_deadline)
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,7 +687,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         opts.thinking_effort.as_deref(),
         opts.service_tier,
     );
-    let run_deadline = std::time::Instant::now() + Duration::from_secs(opts.timeout_secs.max(30));
+    let run_start = std::time::Instant::now();
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| git::default_base_ref(&opts.repo));
     let base_sha = git::rev_parse(&opts.repo, &base_ref)
         .with_context(|| format!("resolve base ref {base_ref}"))?;
@@ -770,6 +783,36 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Load unified .kantei.toml configuration once
     let kantei_cfg = config::load_kantei_config(&opts.repo, &head_sha)?;
+    let effective_max_critic_steps = opts
+        .max_critic_steps
+        .or(kantei_cfg.budgets.max_critic_steps)
+        .unwrap_or(config::DEFAULT_MAX_CRITIC_STEPS)
+        .max(1);
+    let effective_max_falsifier_steps = opts
+        .max_falsifier_steps
+        .or(kantei_cfg.budgets.max_falsifier_steps)
+        .unwrap_or(config::DEFAULT_MAX_FALSIFIER_STEPS)
+        .max(1);
+    let effective_timeout_secs = opts
+        .timeout_secs
+        .or(kantei_cfg.budgets.timeout_secs)
+        .unwrap_or(config::DEFAULT_TIMEOUT_SECS)
+        .max(30);
+    let critic_fraction = kantei_cfg
+        .budgets
+        .critic_budget_fraction
+        .unwrap_or(config::DEFAULT_CRITIC_BUDGET_FRACTION);
+    let (critic_deadline, run_deadline) = compute_stage_deadlines(
+        run_start,
+        Duration::from_secs(effective_timeout_secs),
+        critic_fraction,
+    );
+    let approach_budget = approach::resolve_approach_budget(
+        &kantei_cfg.budgets,
+        effective_max_critic_steps,
+        effective_max_falsifier_steps,
+        effective_timeout_secs,
+    );
 
     // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens
     let (ui_findings, ui_meta) = if !ui::has_prod_ui_changes(&files) {
@@ -1023,7 +1066,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let model = opts.model.clone();
         let service_tier = opts.service_tier;
         let effort = routing.critic_effort.clone();
-        let max_steps = opts.max_critic_steps;
+        let max_steps = effective_max_critic_steps;
         let head_sha = head_sha.clone();
         let schema_str = blocking_schema_str.clone();
         let prefixes = shard_prefixes.clone();
@@ -1038,17 +1081,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let ckey = format!("kantei-{head_sha}-s{shard_id}");
                 let sschema = schema_str.clone();
                 set.spawn(async move {
-                    let rem_ms = run_deadline
+                    let rem_ms = critic_deadline
                         .saturating_duration_since(std::time::Instant::now())
                         .as_millis() as u64;
                     if rem_ms < 5_000 {
-                        return (shard_id, Err(anyhow::anyhow!("review deadline exhausted before shard s{shard_id}")));
+                        return (shard_id, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
                     }
                     let _permit = match sem.acquire_owned().await {
                         Ok(p) => p,
                         Err(e) => return (shard_id, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
                     };
-                    let rem_ms = run_deadline
+                    let rem_ms = critic_deadline
                         .saturating_duration_since(std::time::Instant::now())
                         .as_millis()
                         .max(5_000) as u64;
@@ -1174,7 +1217,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let model = opts.model.clone();
         let service_tier = opts.service_tier;
         let effort = routing.critic_effort.clone();
-        let max_steps = opts.max_critic_steps;
+        let max_steps = effective_max_critic_steps;
         let ckey = format!("kantei-{head_sha}-xbound");
         let schema_str = blocking_schema_str.clone();
         let prefix = xbound_prefix.clone();
@@ -1191,7 +1234,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             if !xbound_needed {
                 return out;
             }
-            let rem_ms = run_deadline
+            let rem_ms = critic_deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             if rem_ms < 5_000 {
@@ -1199,7 +1242,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 out.diagnostics.push(StageDiagnostic::new(
                     "xbound_critic",
                     "error",
-                    "review deadline exhausted",
+                    "critic stage deadline exhausted",
                 ));
                 return out;
             }
@@ -1215,7 +1258,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     return out;
                 }
             };
-            let rem_ms = run_deadline
+            let rem_ms = critic_deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis()
                 .max(5_000) as u64;
@@ -1571,6 +1614,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     round_number,
                     prod_added,
                     run_deadline,
+                    approach_budget,
                     llm_sem,
                 )
                 .await;
@@ -1722,7 +1766,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let f_model = falsifier_model.clone();
         let service_tier = opts.service_tier;
         let f_effort = routing.falsifier_effort.clone();
-        let max_f_steps = opts.max_falsifier_steps;
+        let max_f_steps = effective_max_falsifier_steps;
         let pr_ctx = pr_context_text.clone();
         let dlog_str = decision_log_json.clone();
         let fschema = falsifier_schema_str.clone();
@@ -2972,5 +3016,22 @@ mod tests {
         assert!(reason.contains("nonexistent_guard"), "reason={reason}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compute_stage_deadlines_reserves_falsifier_slice() {
+        let start = std::time::Instant::now();
+        let (critic_dl, run_dl) = compute_stage_deadlines(start, Duration::from_secs(420), 0.65);
+        let critic_secs = critic_dl.duration_since(start).as_secs();
+        let total_secs = run_dl.duration_since(start).as_secs();
+        let reserved_secs = run_dl.duration_since(critic_dl).as_secs();
+        assert_eq!(total_secs, 420);
+        assert_eq!(critic_secs, 273);
+        assert_eq!(reserved_secs, 147, "falsifiers must retain 35% of wall-clock budget");
+
+        // Fraction is clamped to [0.2, 0.9]
+        let (clamped_hi, run_hi) = compute_stage_deadlines(start, Duration::from_secs(200), 1.5);
+        assert_eq!(clamped_hi.duration_since(start).as_secs(), 180);
+        assert_eq!(run_hi.duration_since(clamped_hi).as_secs(), 20);
     }
 }
