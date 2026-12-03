@@ -12,6 +12,7 @@ mod prompts;
 mod repro;
 mod runner;
 mod shard;
+mod stage_cache;
 mod static_gates;
 mod types;
 mod ui;
@@ -134,6 +135,9 @@ struct RunArgs {
     /// Optional SCIP index file(s) (.scip or .scip.json) overlaid onto the shared kagami graph (repeatable)
     #[arg(long = "scip")]
     scip_files: Vec<PathBuf>,
+    /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
+    #[arg(long)]
+    no_cache: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
@@ -238,7 +242,7 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files } = *args;
+            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
             let ephemeral_head = if staged {
                 Some(git::EphemeralHeadMode::Staged)
             } else if working_tree {
@@ -267,7 +271,7 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth, scip_files,
+                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth, scip_files, no_cache,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {

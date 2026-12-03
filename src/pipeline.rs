@@ -13,6 +13,7 @@ use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
 use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::shard::{self, ShardCandidate};
+use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::static_gates;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
@@ -75,6 +76,7 @@ pub struct RunOptions {
     pub timeout_secs: Option<u64>,
     pub auth: ResolvedAuth,
     pub scip_files: Vec<PathBuf>,
+    pub no_cache: bool,
 }
 
 pub(crate) fn compute_stage_deadlines(
@@ -1153,40 +1155,77 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
 
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
+    let stage_cache = Arc::new(StageCache::new(!opts.no_cache));
 
     // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
     // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B)
     let stage1a_fut = {
         let llm_sem = Arc::clone(&llm_sem);
+        let stage_cache = Arc::clone(&stage_cache);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
         let model = opts.model.clone();
         let service_tier = opts.service_tier;
         let effort = routing.critic_effort.clone();
+        let backend_str = routing.backend.clone();
+        let tier_str = routing.service_tier.clone();
         let max_steps = effective_max_critic_steps;
+        let base_sha = base_sha.clone();
         let head_sha = head_sha.clone();
+        let pr_ctx = pr_context_text.clone();
         let schema_str = blocking_schema_str.clone();
         let prefixes = shard_prefixes.clone();
         async move {
             let mut set = JoinSet::new();
             for (shard_id, prefix) in prefixes.into_iter().enumerate() {
                 let sem = Arc::clone(&llm_sem);
+                let scache = Arc::clone(&stage_cache);
                 let rctx = Arc::clone(&read_ctx);
                 let auth = auth.clone();
                 let model = model.clone();
                 let effort = effort.clone();
+                let backend_str = backend_str.clone();
+                let tier_str = tier_str.clone();
+                let base_sha = base_sha.clone();
+                let head_sha = head_sha.clone();
+                let pr_ctx = pr_ctx.clone();
                 let ckey = format!("kantei-{head_sha}-s{shard_id}");
                 let sschema = schema_str.clone();
                 set.spawn(async move {
+                    let stage_name = format!("shard_critic_{shard_id}");
+                    let cache_key = compute_cache_key(&StageCacheKeyInput {
+                        base_sha: &base_sha,
+                        head_sha: &head_sha,
+                        stage_name: &stage_name,
+                        payload: &prefix,
+                        backend: &backend_str,
+                        model: &model,
+                        effort: &effort,
+                        service_tier: &tier_str,
+                        pr_context: &pr_ctx,
+                    });
+                    if let Some(cached_text) = scache.get(&cache_key) {
+                        return (
+                            shard_id,
+                            cache_key,
+                            true,
+                            Ok(runner::StageOutput {
+                                text: cached_text,
+                                usage: UsageSummary::default(),
+                                budget_exhausted: false,
+                                turn_state: None,
+                            }),
+                        );
+                    }
                     let rem_ms = critic_deadline
                         .saturating_duration_since(std::time::Instant::now())
                         .as_millis() as u64;
                     if rem_ms < 5_000 {
-                        return (shard_id, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
+                        return (shard_id, cache_key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
                     }
                     let _permit = match sem.acquire_owned().await {
                         Ok(p) => p,
-                        Err(e) => return (shard_id, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
+                        Err(e) => return (shard_id, cache_key, false, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
                     };
                     let rem_ms = critic_deadline
                         .saturating_duration_since(std::time::Instant::now())
@@ -1216,7 +1255,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         ckey,
                     )
                     .await;
-                    (shard_id, res)
+                    (shard_id, cache_key, false, res)
                 });
             }
 
@@ -1238,7 +1277,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             format!("shard task join error: {e}"),
                         ));
                     }
-                    Ok((shard_id, Err(e))) => {
+                    Ok((shard_id, _, _, Err(e))) => {
                         out.had_stage_error = true;
                         out.diagnostics.push(StageDiagnostic::new(
                             format!("shard_critic_{shard_id}"),
@@ -1246,7 +1285,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             format!("{e:#}"),
                         ));
                     }
-                    Ok((shard_id, Ok(stage_out))) => {
+                    Ok((shard_id, cache_key, from_cache, Ok(stage_out))) => {
                         add_usage(&mut out.usage, &stage_out.usage);
                         if let Some(ts) = stage_out.turn_state {
                             out.shard_turn_states.insert(shard_id, ts);
@@ -1262,13 +1301,28 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                         &stage_out.usage,
                                     ));
                                 } else {
+                                    if !from_cache {
+                                        stage_cache.put(
+                                            &cache_key,
+                                            &format!("shard_critic_{shard_id}"),
+                                            &stage_out.text,
+                                        );
+                                    }
                                     out.shards_completed += 1;
-                                    out.diagnostics.push(StageDiagnostic::with_usage(
-                                        format!("shard_critic_{shard_id}"),
-                                        "ok",
-                                        "",
-                                        &stage_out.usage,
-                                    ));
+                                    if from_cache {
+                                        out.diagnostics.push(StageDiagnostic::new(
+                                            format!("shard_critic_{shard_id}"),
+                                            "ok",
+                                            "reused from stage cache",
+                                        ));
+                                    } else {
+                                        out.diagnostics.push(StageDiagnostic::with_usage(
+                                            format!("shard_critic_{shard_id}"),
+                                            "ok",
+                                            "",
+                                            &stage_out.usage,
+                                        ));
+                                    }
                                 }
                                 for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                     out.candidates.push(ShardCandidate {
@@ -1309,12 +1363,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let stage1b_fut = {
         let llm_sem = Arc::clone(&llm_sem);
+        let stage_cache = Arc::clone(&stage_cache);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = opts.auth.clone();
         let model = opts.model.clone();
         let service_tier = opts.service_tier;
         let effort = routing.critic_effort.clone();
+        let backend_str = routing.backend.clone();
+        let tier_str = routing.service_tier.clone();
         let max_steps = effective_max_critic_steps;
+        let base_sha = base_sha.clone();
+        let head_sha = head_sha.clone();
+        let pr_ctx = pr_context_text.clone();
         let ckey = format!("kantei-{head_sha}-xbound");
         let schema_str = blocking_schema_str.clone();
         let prefix = xbound_prefix.clone();
@@ -1331,59 +1391,85 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             if !xbound_needed {
                 return out;
             }
-            let rem_ms = critic_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            if rem_ms < 5_000 {
-                out.had_stage_error = true;
-                out.diagnostics.push(StageDiagnostic::new(
-                    "xbound_critic",
-                    "error",
-                    "critic stage deadline exhausted",
-                ));
-                return out;
-            }
-            let _permit = match llm_sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => {
+            let cache_key = compute_cache_key(&StageCacheKeyInput {
+                base_sha: &base_sha,
+                head_sha: &head_sha,
+                stage_name: "xbound_critic",
+                payload: &prefix,
+                backend: &backend_str,
+                model: &model,
+                effort: &effort,
+                service_tier: &tier_str,
+                pr_context: &pr_ctx,
+            });
+            let (from_cache, stage_res) = if let Some(cached_text) = stage_cache.get(&cache_key) {
+                (
+                    true,
+                    Ok(runner::StageOutput {
+                        text: cached_text,
+                        usage: UsageSummary::default(),
+                        budget_exhausted: false,
+                        turn_state: None,
+                    }),
+                )
+            } else {
+                let rem_ms = critic_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64;
+                if rem_ms < 5_000 {
                     out.had_stage_error = true;
                     out.diagnostics.push(StageDiagnostic::new(
                         "xbound_critic",
                         "error",
-                        format!("llm semaphore closed: {e}"),
+                        "critic stage deadline exhausted",
                     ));
                     return out;
                 }
+                let _permit = match llm_sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        out.had_stage_error = true;
+                        out.diagnostics.push(StageDiagnostic::new(
+                            "xbound_critic",
+                            "error",
+                            format!("llm semaphore closed: {e}"),
+                        ));
+                        return out;
+                    }
+                };
+                let rem_ms = critic_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .max(5_000) as u64;
+                let cfg = StageConfig {
+                    auth,
+                    model,
+                    service_tier,
+                    thinking_effort: effort,
+                    max_steps,
+                    timeout_ms: rem_ms,
+                    initial_turn_state: None,
+                };
+                let input = format!(
+                    "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
+                    prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS
+                );
+                (
+                    false,
+                    runner::run_stage(
+                        &cfg,
+                        read_ctx,
+                        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                        input,
+                        true,
+                        None,
+                        None,
+                        ckey,
+                    )
+                    .await,
+                )
             };
-            let rem_ms = critic_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .max(5_000) as u64;
-            let cfg = StageConfig {
-                auth,
-                model,
-                service_tier,
-                thinking_effort: effort,
-                max_steps,
-                timeout_ms: rem_ms,
-                initial_turn_state: None,
-            };
-            let input = format!(
-                "{prefix}\n\n=== STAGE ROLE ===\n{}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_str}",
-                prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS
-            );
-            match runner::run_stage(
-                &cfg,
-                read_ctx,
-                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                input,
-                true,
-                None,
-                None,
-                ckey,
-            )
-            .await
-            {
+            match stage_res {
                 Ok(stage_out) => {
                     add_usage(&mut out.usage, &stage_out.usage);
                     out.turn_state = stage_out.turn_state;
@@ -1398,12 +1484,23 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     &stage_out.usage,
                                 ));
                             } else {
-                                out.diagnostics.push(StageDiagnostic::with_usage(
-                                    "xbound_critic",
-                                    "ok",
-                                    "",
-                                    &stage_out.usage,
-                                ));
+                                if !from_cache {
+                                    stage_cache.put(&cache_key, "xbound_critic", &stage_out.text);
+                                }
+                                if from_cache {
+                                    out.diagnostics.push(StageDiagnostic::new(
+                                        "xbound_critic",
+                                        "ok",
+                                        "reused from stage cache",
+                                    ));
+                                } else {
+                                    out.diagnostics.push(StageDiagnostic::with_usage(
+                                        "xbound_critic",
+                                        "ok",
+                                        "",
+                                        &stage_out.usage,
+                                    ));
+                                }
                             }
                             for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                 let norm_f = shard::normalize_repo_path(&c.file);
