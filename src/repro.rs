@@ -413,12 +413,18 @@ fn discover_targeted_test_cmd_for_patch(
     let mut cur = full.parent()?;
     while cur.starts_with(worktree) {
         if cur.join("Cargo.toml").exists() {
+            let rel_mod = cur.strip_prefix(worktree).ok()?;
+            let cd_prefix = if rel_mod.as_os_str().is_empty() {
+                String::new()
+            } else {
+                format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy()))
+            };
             let pkg_flag = parse_cargo_pkg_name(&cur.join("Cargo.toml"))
                 .map(|pkg| format!(" -p {pkg}"))
                 .unwrap_or_default();
             if targets.rust_fns.len() == 1 {
                 return Some((
-                    format!("cargo test{pkg_flag} {} -- --nocapture", targets.rust_fns[0]),
+                    format!("{cd_prefix}cargo test{pkg_flag} {} -- --nocapture", targets.rust_fns[0]),
                     true,
                 ));
             }
@@ -430,12 +436,12 @@ fn discover_targeted_test_cmd_for_patch(
                     && is_safe_ident(stem)
                 {
                     return Some((
-                        format!("cargo test{pkg_flag} --test {stem} -- --nocapture"),
+                        format!("{cd_prefix}cargo test{pkg_flag} --test {stem} -- --nocapture"),
                         true,
                     ));
                 }
             }
-            return Some((format!("cargo test{pkg_flag} -- --nocapture"), false));
+            return Some((format!("{cd_prefix}cargo test{pkg_flag} -- --nocapture"), false));
         }
         if cur.join("go.mod").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
@@ -549,6 +555,23 @@ fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 struct CmdRunResult { exit_code: i32, excerpt: String, infra_or_compile_error: bool, infra_error: bool }
 
+fn has_nonzero_cargo_running(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("running ") else {
+            return false;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(num_str) = parts.next() else {
+            return false;
+        };
+        let Some(unit) = parts.next() else {
+            return false;
+        };
+        num_str.parse::<usize>().is_ok_and(|n| n > 0) && (unit == "test" || unit == "tests")
+    })
+}
+
 fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
     let secs = timeout.as_secs().max(5).to_string();
     let mut oom_killed = false;
@@ -587,6 +610,24 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             // while rejecting interrupts, usage errors (3-4), and zero-tests-collected (5).
             let pytest_non_assertion_exit =
                 is_pytest && (matches!(code, 3..=5) || (code == 2 && !compile_error));
+            let is_cargo_test = cmd_str.contains("cargo test");
+            let cargo_cli_or_manifest_error = lower.contains("could not find `cargo.toml`")
+                || lower.contains("failed to parse manifest")
+                || lower.contains("did not match any packages")
+                || lower.contains("no test target named")
+                || lower.contains("no integration test target named")
+                || lower.contains("no bin target named")
+                || lower.contains("no library targets found")
+                || lower.contains("error: manifest path");
+            let cargo_has_test_failure_evidence = lower.contains("test result: failed")
+                || (has_nonzero_cargo_running(&lower)
+                    && (lower.contains("... failed")
+                        || lower.contains("failures:")
+                        || lower.contains("panicked at")
+                        || lower.contains("process didn't exit successfully")
+                        || lower.contains("error: test failed")));
+            let cargo_non_test_failure =
+                is_cargo_test && code != 0 && !compile_error && !cargo_has_test_failure_evidence;
             let no_tests_executed = lower.contains("no tests ran")
                 || lower.contains("collected 0 items")
                 || lower.contains("ran 0 tests")
@@ -597,6 +638,8 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
                 || code == 127
                 || code == 137
                 || pytest_non_assertion_exit
+                || cargo_cli_or_manifest_error
+                || cargo_non_test_failure
                 || no_tests_executed
                 || lower.contains("command not found")
                 || lower.contains("no such file or directory");
@@ -906,6 +949,124 @@ new file mode 100644
         );
         assert!(py_empty.infra_or_compile_error);
         assert!(py_empty.infra_error, "pytest exit 5 must be rejected as infra_error");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_discover_targeted_test_cmd_nested_cargo_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-nested-cargo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("codex-rs/core/src")).unwrap();
+        std::fs::write(
+            dir.join("codex-rs/Cargo.toml"),
+            "[workspace]\nmembers = [\"core\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("codex-rs/core/Cargo.toml"),
+            "[package]\nname = \"codex-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        let patch = concat!(
+            "diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs\n",
+            "--- a/codex-rs/core/src/lib.rs\n",
+            "+++ b/codex-rs/core/src/lib.rs\n",
+            "@@ -1,1 +1,5 @@\n",
+            "+#[test]\n",
+            "+fn repro_oversized_line() {\n",
+            "+    assert_eq!(1, 2);\n",
+            "+}\n",
+        );
+        let targets = extract_patch_test_targets(patch);
+        assert_eq!(targets.rust_fns, vec!["repro_oversized_line"]);
+        let (cmd, narrowed) = discover_targeted_test_cmd_for_patch(
+            &dir,
+            "codex-rs/core/src/lib.rs",
+            &targets,
+        )
+        .expect("should discover nested cargo command");
+        assert!(narrowed);
+        assert_eq!(
+            cmd,
+            "cd 'codex-rs/core' && cargo test -p codex-core repro_oversized_line -- --nocapture"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cargo_runner_errors_classified_as_infra_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-cargo-classify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing Cargo.toml exit 101 must be infra_error (never verified=true)
+        let missing = run_test_command(
+            &dir,
+            "sh -c 'echo \"error: could not find Cargo.toml in /work or any parent directory\" >&2; exit 101' # cargo test -p codex-core foo",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-cargo-missing",
+        );
+        assert!(missing.infra_error, "missing Cargo.toml must set infra_error");
+        assert!(missing.infra_or_compile_error);
+
+        // Unknown package exit 101 must be infra_error
+        let bad_pkg = run_test_command(
+            &dir,
+            "sh -c 'echo \"error: package ID specification nope did not match any packages\" >&2; exit 101' # cargo test -p nope foo",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-cargo-bad-pkg",
+        );
+        assert!(bad_pkg.infra_error, "unknown package must set infra_error");
+        assert!(bad_pkg.infra_or_compile_error);
+
+        // Generic exit 101 without test failure evidence must be infra_error
+        let no_evidence = run_test_command(
+            &dir,
+            "sh -c 'echo \"error: failed to resolve workspace\" >&2; exit 101' # cargo test -p demo foo",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-cargo-no-evidence",
+        );
+        assert!(no_evidence.infra_error, "exit 101 without test output must set infra_error");
+
+        // Compile error exit 101 stays compile_error (NOT infra_error) for base inapplicable_new_code
+        let compile_err = run_test_command(
+            &dir,
+            "sh -c 'echo \"error: could not compile demo (lib test) due to 1 previous error\" >&2; exit 101' # cargo test -p demo foo",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-cargo-compile",
+        );
+        assert!(compile_err.infra_or_compile_error);
+        assert!(!compile_err.infra_error, "cargo compile error must not be infra_error");
+
+        // Genuine failing cargo test exit 101 is NOT infra_error and NOT compile_error
+        let real_fail = run_test_command(
+            &dir,
+            "sh -c 'printf \"running 1 test\\ntest repro_bug ... FAILED\\ntest result: FAILED. 0 passed; 1 failed\\n\"; exit 101' # cargo test -p demo repro_bug",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-cargo-real-fail",
+        );
+        assert!(!real_fail.infra_error, "real failing cargo test must not be infra_error");
+        assert!(!real_fail.infra_or_compile_error, "real failing cargo test must not be compile_error");
+        assert_eq!(real_fail.exit_code, 101);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
