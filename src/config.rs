@@ -9,6 +9,7 @@ pub const DEFAULT_KAGAMI_MIN_SIMILARITY: f64 = 0.85;
 pub const DEFAULT_MAX_CRITIC_STEPS: usize = 24;
 pub const DEFAULT_MAX_FALSIFIER_STEPS: usize = 14;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 420;
+pub const DEFAULT_STATIC_GATES_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_CRITIC_BUDGET_FRACTION: f64 = 0.65;
 pub const DEFAULT_APPROACH_STAGE_A_STEPS: usize = 10;
 pub const DEFAULT_APPROACH_STAGE_B_STEPS: usize = 12;
@@ -20,6 +21,7 @@ pub struct BudgetsConfig {
     pub max_critic_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
+    pub static_gates_timeout_secs: Option<u64>,
     pub critic_budget_fraction: Option<f64>,
     pub approach_stage_a_steps: Option<usize>,
     pub approach_stage_b_steps: Option<usize>,
@@ -113,6 +115,8 @@ struct RawBudgetsConfig {
     max_falsifier_steps: Option<usize>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    static_gates_timeout_secs: Option<u64>,
     #[serde(default)]
     critic_budget_fraction: Option<f64>,
     #[serde(default)]
@@ -308,6 +312,9 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
     {
         bail!("[budgets].timeout_secs in .kantei.toml must be >= 30 (got {t})");
     }
+    if b.static_gates_timeout_secs == Some(0) {
+        bail!("[budgets].static_gates_timeout_secs in .kantei.toml must be > 0");
+    }
     if let Some(frac) = b.critic_budget_fraction
         && (!frac.is_finite() || !(0.2..=0.9).contains(&frac))
     {
@@ -331,6 +338,7 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
         max_critic_steps: b.max_critic_steps,
         max_falsifier_steps: b.max_falsifier_steps,
         timeout_secs: b.timeout_secs,
+        static_gates_timeout_secs: b.static_gates_timeout_secs,
         critic_budget_fraction: b.critic_budget_fraction,
         approach_stage_a_steps: b.approach_stage_a_steps,
         approach_stage_b_steps: b.approach_stage_b_steps,
@@ -447,6 +455,7 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert!(parse_kantei_config("[budgets]\nmax_critic_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\nmax_falsifier_steps = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\ntimeout_secs = 10\n").is_err());
+        assert!(parse_kantei_config("[budgets]\nstatic_gates_timeout_secs = 0\n").is_err());
         assert!(parse_kantei_config("[budgets]\ncritic_budget_fraction = 0.95\n").is_err());
         assert!(parse_kantei_config("[budgets]\ncritic_budget_fraction = 0.1\n").is_err());
         assert!(parse_kantei_config("[budgets]\napproach_stage_a_steps = 0\n").is_err());
@@ -459,6 +468,7 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
 max_critic_steps = 36
 max_falsifier_steps = 18
 timeout_secs = 600
+static_gates_timeout_secs = 180
 critic_budget_fraction = 0.7
 approach_stage_a_steps = 12
 approach_stage_b_steps = 16
@@ -469,6 +479,7 @@ approach_total_timeout_secs = 300
         assert_eq!(cfg.budgets.max_critic_steps, Some(36));
         assert_eq!(cfg.budgets.max_falsifier_steps, Some(18));
         assert_eq!(cfg.budgets.timeout_secs, Some(600));
+        assert_eq!(cfg.budgets.static_gates_timeout_secs, Some(180));
         assert_eq!(cfg.budgets.critic_budget_fraction, Some(0.7));
         assert_eq!(cfg.budgets.approach_stage_a_steps, Some(12));
         assert_eq!(cfg.budgets.approach_stage_b_steps, Some(16));

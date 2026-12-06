@@ -26,9 +26,8 @@ This ADR defines a two-tier sandbox architecture, deterministic polyglot targete
 
 ### 2.1 Tier 1 — Fast Isolated Git Worktree (Trusted Local Repos)
 
-- **Location (never tmpfs/RAM):** Detached worktrees are created on the repository's own disk-backed filesystem under:
-  `<repo>/.worktrees/kantei-<run-id>-<base|head>`
-  The harness ensures `.worktrees/` is excluded via `.git/info/exclude` (without editing tracked `.gitignore`).
+- **Location (never tmpfs/RAM):** Detached worktrees use locked reusable slots on disk-backed storage:
+  `<repo>/.worktrees/kantei-<kind>-slot-<n>` when `.worktrees/` is already gitignored, or `$XDG_CACHE_HOME/kantei/worktrees/<repo-hash>/kantei-<kind>-slot-<n>` otherwise (falling back to ephemeral `<repo>/.worktrees/kantei-<kind>-tmp-<pid>-<nanos>` only when all slots are busy or no cache directory is available). Repro slots (`repro-head`, `repro-base`) run `git reset --hard` + `git clean -fdx` between runs so no stale ignored files contaminate differential proof checks while keeping the checkout path stable for external caches; static-gate and UI slots run `git clean -fd` to retain gitignored dependency/build caches.
 - **Disk-headroom preflight:** Before creating a worktree, check available disk space on the target filesystem; if below a configurable floor (default `2 GiB` — critical on `netcup` where `/` runs near 98%), fail cleanly with `verdict: "incomplete"` (exit code `3`) rather than filling the disk.
 - **Warm cache reuse:** Reuse local dependency/build caches without polluting the user's primary checkout:
   - Rust: shared repo-local `CARGO_TARGET_DIR=<repo>/.worktrees/.cache/target` (locked per-package or isolated per worktree if concurrent) + read-only `CARGO_HOME`.
@@ -86,8 +85,8 @@ A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
 - **Guaranteed teardown:** `SIGINT`, `SIGTERM`, and normal exit handlers MUST:
   1. Kill any remaining child process groups.
   2. Remove all run-owned containers (`docker rm --force`) and verify absence.
-  3. Remove all run-owned worktrees (`git worktree remove --force` + directory unlink + `git worktree prune`).
-  Leftover worktrees or containers from a crashed run are swept on the next startup only if their owner PID is dead and their name matches `kantei-*`.
+  3. Remove all ephemeral run-owned worktrees (`git worktree remove --force` + directory unlink + `git worktree prune`), and reset/clean retained reusable slots (`git reset --hard HEAD` + `git clean -fdx` for repro slots or `git clean -fd` for static-gate/UI slots) before releasing their OS file lock.
+  Leftover ephemeral worktrees or containers from a crashed run are swept on the next startup only if their owner PID is dead and their name matches `kantei-*`.
 
 ### 4.3 Fallback Rules: When `reachability_trace` Is Accepted
 

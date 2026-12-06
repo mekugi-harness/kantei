@@ -16,6 +16,7 @@ mod stage_cache;
 mod static_gates;
 mod types;
 mod ui;
+mod worktree_pool;
 
 use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
@@ -123,7 +124,7 @@ struct RunArgs {
     /// Maximum model turns allowed per Falsifier evaluation (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
-    /// Target wall-clock budget in seconds for the review run (minimum 30; overrides .kantei.toml [budgets]; default: 420)
+    /// Target wall-clock budget in seconds for the post-preflight review pipeline (minimum 30; overrides .kantei.toml [budgets].timeout_secs and sets the default static-gate budget when [budgets].static_gates_timeout_secs is unset; default: 420)
     #[arg(long)]
     timeout_secs: Option<u64>,
     /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
@@ -179,7 +180,7 @@ enum ReproArg {
 enum SandboxArg {
     /// Use container mode in CI (CI=true/1) and isolated git worktrees locally
     Auto,
-    /// Run reproduction tests in an isolated temporary git worktree under ./.worktrees
+    /// Run reproduction tests and static gates in reusable locked git worktrees (under ./.worktrees when gitignored, else the kantei cache dir)
     Worktree,
     /// Run reproduction tests inside a network-isolated Docker container
     Container,

@@ -31,6 +31,45 @@ pub struct ReproOutcome {
     pub failure_reason: Option<String>,
 }
 
+enum ReproWorktree {
+    Pooled(crate::worktree_pool::WorktreeLease),
+    Ephemeral(WorktreeGuard),
+}
+
+impl ReproWorktree {
+    fn path(&self) -> &Path {
+        match self {
+            ReproWorktree::Pooled(lease) => lease.path(),
+            ReproWorktree::Ephemeral(guard) => &guard.path,
+        }
+    }
+}
+
+fn acquire_repro_worktree(
+    repo: &Path,
+    wt_root: &Path,
+    effective_sandbox: SandboxMode,
+    run_id: u128,
+    finding_id: &str,
+    side: &str,
+    sha: &str,
+) -> Result<ReproWorktree> {
+    if effective_sandbox == SandboxMode::Container {
+        std::fs::create_dir_all(wt_root).context("create .worktrees dir")?;
+        let path = wt_root.join(format!("kantei-{run_id}-{}-{side}", sanitize_id(finding_id)));
+        create_detached_worktree(repo, &path, sha).map(ReproWorktree::Ephemeral)
+    } else {
+        let kind = format!("repro-{side}");
+        crate::worktree_pool::acquire_slot(
+            repo,
+            &kind,
+            sha,
+            crate::worktree_pool::CleanMode::RemoveIgnored,
+        )
+        .map(ReproWorktree::Pooled)
+    }
+}
+
 struct WorktreeGuard { repo: PathBuf, path: PathBuf }
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
@@ -66,27 +105,31 @@ pub fn verify_repro(
     let effective_sandbox = resolve_effective_sandbox(sandbox, is_ci);
     let run_id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let wt_root = repo.join(".worktrees");
-    if let Err(e) = std::fs::create_dir_all(&wt_root) {
-        return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create .worktrees dir: {e}")) };
-    }
-    let head_wt_path = wt_root.join(format!("kantei-{run_id}-{}-head", sanitize_id(&proposal.finding_id)));
-    let head_guard = match create_detached_worktree(repo, &head_wt_path, head_sha) {
+    let head_guard = match acquire_repro_worktree(
+        repo,
+        &wt_root,
+        effective_sandbox,
+        run_id,
+        &proposal.finding_id,
+        "head",
+        head_sha,
+    ) {
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
     };
-    if let Err(e) = apply_patch(&head_guard.path, &proposal.test_patch) {
+    if let Err(e) = apply_patch(head_guard.path(), &proposal.test_patch) {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
     let repro_start = Instant::now();
     // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
     let patch_targets = extract_patch_test_targets(&proposal.test_patch);
     let Some((cmd_str, narrowed_to_patch)) =
-        discover_targeted_test_cmd_for_patch(&head_guard.path, &proposal.target_file, &patch_targets)
+        discover_targeted_test_cmd_for_patch(head_guard.path(), &proposal.target_file, &patch_targets)
     else {
         return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
     let head_container = container_name(run_id, &proposal.finding_id, "head");
-    let head_res = run_test_command(&head_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &head_container);
+    let head_res = run_test_command(head_guard.path(), &cmd_str, effective_sandbox, sandbox_image, timeout, &head_container);
     if head_res.infra_or_compile_error {
         return ReproOutcome { verified: false, infra_error: head_res.infra_error, evidence: head_res.excerpt, failure_reason: Some("repro failed to compile or hit infra/timeout/OOM error on head".into()) };
     }
@@ -94,13 +137,20 @@ pub fn verify_repro(
         return ReproOutcome { verified: false, infra_error: false, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
     }
     // Differential check on base: fail closed if base worktree cannot be created (F-003)
-    let base_wt_path = wt_root.join(format!("kantei-{run_id}-{}-base", sanitize_id(&proposal.finding_id)));
-    let base_guard = match create_detached_worktree(repo, &base_wt_path, base_sha) {
+    let base_guard = match acquire_repro_worktree(
+        repo,
+        &wt_root,
+        effective_sandbox,
+        run_id,
+        &proposal.finding_id,
+        "base",
+        base_sha,
+    ) {
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
     let mut used_inapplicable_new_code = false;
-    let base_status = if let Err(apply_err) = apply_patch(&base_guard.path, &proposal.test_patch) {
+    let base_status = if let Err(apply_err) = apply_patch(base_guard.path(), &proposal.test_patch) {
         if let Some(status) = classify_base_inapplicability(
             repo,
             base_sha,
@@ -120,7 +170,7 @@ pub fn verify_repro(
         }
     } else {
         let base_container = container_name(run_id, &proposal.finding_id, "base");
-        let base_res = run_test_command(&base_guard.path, &cmd_str, effective_sandbox, sandbox_image, timeout, &base_container);
+        let base_res = run_test_command(base_guard.path(), &cmd_str, effective_sandbox, sandbox_image, timeout, &base_container);
         if base_res.exit_code == 0 {
             "passed on base".to_string()
         } else if base_res.infra_or_compile_error && !base_res.infra_error {
@@ -167,17 +217,17 @@ pub fn verify_repro(
         }
         let _ = Command::new("git")
             .arg("-C")
-            .arg(&head_guard.path)
+            .arg(head_guard.path())
             .args(["checkout", "--", "."])
             .output();
         let _ = Command::new("git")
             .arg("-C")
-            .arg(&head_guard.path)
+            .arg(head_guard.path())
             .args(["clean", "-fd"])
             .output();
         let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
         let unpatched_res = run_test_command(
-            &head_guard.path,
+            head_guard.path(),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
@@ -678,6 +728,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).expect("create temp repo");
+        std::fs::write(dir.join(".gitignore"), ".worktrees/\n").expect("write .gitignore");
 
         let git = |args: &[&str]| -> String {
             let out = Command::new("git")

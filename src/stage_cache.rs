@@ -113,11 +113,19 @@ pub fn compute_cache_key(input: &StageCacheKeyInput<'_>) -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
-fn default_cache_dir() -> Option<PathBuf> {
+pub fn hash_str(input: &str) -> String {
+    let mut h1 = Fnv1a64::new(0xcbf2_9ce4_8422_2325);
+    let mut h2 = Fnv1a64::new(0x8422_2325_cbf2_9ce4);
+    h1.update_field(input.as_bytes());
+    h2.update_field_rev(input.as_bytes());
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+pub(crate) fn kantei_cache_root() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            return Some(Path::new(trimmed).join("kantei").join("stages"));
+            return Some(Path::new(trimmed).join("kantei"));
         }
     }
     let home = std::env::var("HOME").ok()?;
@@ -125,7 +133,11 @@ fn default_cache_dir() -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(Path::new(trimmed).join(".cache").join("kantei").join("stages"))
+    Some(Path::new(trimmed).join(".cache").join("kantei"))
+}
+
+fn default_cache_dir() -> Option<PathBuf> {
+    Some(kantei_cache_root()?.join("stages"))
 }
 
 struct Fnv1a64(u64);

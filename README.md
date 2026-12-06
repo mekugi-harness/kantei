@@ -79,6 +79,10 @@ min_confidence = "resolved"
 cross_lang_similar = false
 min_similarity = 0.85
 
+[budgets]
+timeout_secs = 420
+static_gates_timeout_secs = 300 # defaults to min(300, timeout_secs), or --timeout-secs when explicitly passed
+
 [[static_gates.checks]]
 name = "unit-tests"
 command = "cargo test"
@@ -96,7 +100,7 @@ routes = ["/"]
 ## Limits & Side Effects
 
 - **Read-only by default:** `kantei run` does not modify the repository working tree.
-- **Isolated repro & static-gate execution:** When executable proof verification or static gates run, `kantei` creates and cleans up an isolated git worktree under `./.worktrees/` locally or a `--network none` Docker container in CI (`--sandbox auto|worktree|container`).
+- **Isolated repro, UI & static-gate execution:** Local runs reuse locked git worktree slots (under `./.worktrees/` when gitignored, else `$XDG_CACHE_HOME/kantei/worktrees/`): repro slots wipe untracked and ignored files (`git clean -fdx`) between runs while keeping stable paths for external caches, whereas static-gate and UI slots preserve gitignored build/dependency caches (`git clean -fd`). In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`), repro verification and static gates run in ephemeral `--network none` Docker containers (UI audits always launch locally on the host). Passing static-gate results are cached per `head_sha` and `PATH` for 30 minutes (`--no-cache` bypasses), and Stage 0 runs on its own preflight budget without draining the post-preflight LLM review budget.
 - **Not a style linter or auto-merger:** Formatting, lint rules, and merge decisions stay outside the LLM review stages.
 
 ## Development Workflow

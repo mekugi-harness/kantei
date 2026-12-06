@@ -720,24 +720,20 @@ pub fn preflight_browser(repo: &Path) -> BrowserPreflight {
 }
 
 struct UiWorktreeGuard {
-    repo: PathBuf,
-    path: PathBuf,
+    lease: crate::worktree_pool::WorktreeLease,
     symlinked_node_modules: bool,
+}
+
+impl UiWorktreeGuard {
+    fn path(&self) -> &Path {
+        self.lease.path()
+    }
 }
 
 impl Drop for UiWorktreeGuard {
     fn drop(&mut self) {
         if self.symlinked_node_modules {
-            let _ = std::fs::remove_file(self.path.join("node_modules"));
-        }
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .output();
-        if self.path.exists() {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = std::fs::remove_file(self.lease.path().join("node_modules"));
         }
     }
 }
@@ -763,35 +759,25 @@ impl Drop for ProcessGroupGuard {
 
 fn create_ui_worktree(repo: &Path, head_sha: &str) -> Result<UiWorktreeGuard> {
     let repo_abs = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    let wt_root = repo_abs.join(".worktrees");
-    std::fs::create_dir_all(&wt_root)
-        .with_context(|| format!("create {}", wt_root.display()))?;
-    let run_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let wt_path = wt_root.join(format!("kantei-ui-{}-{run_id}", std::process::id()));
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo_abs)
-        .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach"])
-        .arg(&wt_path)
-        .arg(head_sha)
-        .output()
-        .context("spawn git worktree add for UI probe")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let lease = crate::worktree_pool::acquire_slot(
+        &repo_abs,
+        "ui",
+        head_sha,
+        crate::worktree_pool::CleanMode::KeepIgnored,
+    )
+    .context("acquire reusable worktree for UI probe")?;
 
     let mut symlinked_node_modules = false;
     #[cfg(unix)]
     {
         let src_nm = repo_abs.join("node_modules");
-        let dst_nm = wt_path.join("node_modules");
-        if src_nm.exists() && !dst_nm.exists()
+        let dst_nm = lease.path().join("node_modules");
+        // Clear any dangling symlink left from a prior crashed run before symlinking.
+        if !dst_nm.exists() && dst_nm.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&dst_nm);
+        }
+        if src_nm.exists()
+            && !dst_nm.exists()
             && std::os::unix::fs::symlink(&src_nm, &dst_nm).is_ok()
         {
             symlinked_node_modules = true;
@@ -799,8 +785,7 @@ fn create_ui_worktree(repo: &Path, head_sha: &str) -> Result<UiWorktreeGuard> {
     }
 
     Ok(UiWorktreeGuard {
-        repo: repo_abs,
-        path: wt_path,
+        lease,
         symlinked_node_modules,
     })
 }
@@ -909,7 +894,7 @@ pub fn run_ui_audit(
     }
     let stage_deadline = Instant::now() + audit_timeout;
     let wt_guard = create_ui_worktree(repo, head_sha)?;
-    let mut server_guard = spawn_preview_server(&wt_guard.path, &cfg.command)?;
+    let mut server_guard = spawn_preview_server(wt_guard.path(), &cfg.command)?;
     let ready_budget = Duration::from_secs(cfg.ready_timeout_secs)
         .min(stage_deadline.saturating_duration_since(Instant::now()));
     wait_for_ready(

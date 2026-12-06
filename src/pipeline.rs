@@ -80,16 +80,28 @@ pub struct RunOptions {
 }
 
 pub(crate) fn compute_stage_deadlines(
-    run_start: std::time::Instant,
+    review_start: std::time::Instant,
     total_budget: Duration,
     critic_fraction: f64,
 ) -> (std::time::Instant, std::time::Instant) {
-    let run_deadline = run_start + total_budget;
+    let run_deadline = review_start + total_budget;
     let frac = critic_fraction.clamp(0.2, 0.9);
     let critic_secs = ((total_budget.as_secs_f64() * frac).round() as u64).max(15);
     let critic_budget = Duration::from_secs(critic_secs).min(total_budget);
-    let critic_deadline = run_start + critic_budget;
+    let critic_deadline = review_start + critic_budget;
     (critic_deadline, run_deadline)
+}
+
+pub(crate) fn compute_static_gates_budget(
+    configured_timeout_secs: Option<u64>,
+    cli_timeout_secs: Option<u64>,
+    effective_timeout_secs: u64,
+) -> Duration {
+    let secs = configured_timeout_secs
+        .or(cli_timeout_secs)
+        .unwrap_or_else(|| config::DEFAULT_STATIC_GATES_TIMEOUT_SECS.min(effective_timeout_secs))
+        .max(1);
+    Duration::from_secs(secs)
 }
 
 #[derive(Debug, Deserialize)]
@@ -765,7 +777,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         opts.thinking_effort.as_deref(),
         opts.service_tier,
     );
-    let run_start = std::time::Instant::now();
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| {
         if opts.ephemeral_head.is_some() {
             "HEAD".to_string()
@@ -899,19 +910,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .budgets
         .critic_budget_fraction
         .unwrap_or(config::DEFAULT_CRITIC_BUDGET_FRACTION);
-    let (critic_deadline, run_deadline) = compute_stage_deadlines(
-        run_start,
-        Duration::from_secs(effective_timeout_secs),
-        critic_fraction,
-    );
     let approach_budget = approach::resolve_approach_budget(
         &kantei_cfg.budgets,
         effective_max_critic_steps,
         effective_max_falsifier_steps,
         effective_timeout_secs,
     );
+    let stage_cache = Arc::new(StageCache::new(!opts.no_cache));
 
-    // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens
+    // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
+    // Stage 0 runs on its own bounded preflight budgets so slow gates cannot starve kagami or LLM stages.
     let (ui_findings, ui_meta) = if !ui::has_prod_ui_changes(&files) {
         (Vec::new(), UiRequirement::SkippedNoUiChanges.skipped_meta())
     } else if opts.skip_browser {
@@ -932,9 +940,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let chromium_path = preflight.chromium_path.clone();
                 let repo_c2 = opts.repo.clone();
                 let hsha = head_sha.clone();
-                let ui_budget = run_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(Duration::from_secs(90));
+                let ui_budget = Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
                 tokio::task::spawn_blocking(move || {
                     ui::run_ui_audit(&repo_c2, &hsha, &cfg, &pw_path, chromium_path.as_deref(), ui_budget)
                 })
@@ -951,6 +957,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let sg_skip = opts.no_static_gates;
     let sg_sandbox = opts.sandbox;
     let sg_sandbox_image = opts.sandbox_image.clone();
+    let sg_cache = Arc::clone(&stage_cache);
+    let sg_deadline = std::time::Instant::now()
+        + compute_static_gates_budget(
+            kantei_cfg.budgets.static_gates_timeout_secs,
+            opts.timeout_secs,
+            effective_timeout_secs,
+        );
     let static_gates_outcome = tokio::task::spawn_blocking(move || {
         static_gates::run_static_gates(
             &sg_repo,
@@ -960,10 +973,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             sg_skip,
             sg_sandbox,
             &sg_sandbox_image,
-            run_deadline,
+            sg_deadline,
+            &sg_cache,
         )
     })
     .await?;
+
+    // Start the review stage deadlines AFTER Stage 0 so preflight checks never consume
+    // kagami, critic, or falsifier budget.
+    let review_start = std::time::Instant::now();
+    let (critic_deadline, run_deadline) = compute_stage_deadlines(
+        review_start,
+        Duration::from_secs(effective_timeout_secs),
+        critic_fraction,
+    );
 
     let mut had_stage_error = static_gates_outcome.infra_error;
     let mut stage_diagnostics: Vec<StageDiagnostic> = Vec::new();
@@ -1155,7 +1178,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
 
     let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
-    let stage_cache = Arc::new(StageCache::new(!opts.no_cache));
 
     // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
     // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B)
@@ -3316,6 +3338,14 @@ mod tests {
         let (clamped_hi, run_hi) = compute_stage_deadlines(start, Duration::from_secs(200), 1.5);
         assert_eq!(clamped_hi.duration_since(start).as_secs(), 180);
         assert_eq!(run_hi.duration_since(clamped_hi).as_secs(), 20);
+    }
+
+    #[test]
+    fn test_compute_static_gates_budget_precedence() {
+        assert_eq!(compute_static_gates_budget(None, None, 420), Duration::from_secs(300));
+        assert_eq!(compute_static_gates_budget(None, None, 120), Duration::from_secs(120));
+        assert_eq!(compute_static_gates_budget(None, Some(900), 900), Duration::from_secs(900));
+        assert_eq!(compute_static_gates_budget(Some(180), Some(900), 900), Duration::from_secs(180));
     }
 
     #[test]

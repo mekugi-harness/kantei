@@ -1,13 +1,31 @@
 use crate::config::{StaticGateCheckConfig, StaticGatesConfig};
 use crate::git::{self, ChangedFile};
 use crate::repro::{self, SandboxMode};
+use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::types::{BlockingFinding, FindingProof, StaticCheckResult, StaticGateReport};
+use crate::worktree_pool::{self, CleanMode, WorktreeLease};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+
+const STATIC_GATE_CACHE_TTL_SECS: u64 = 1800;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedStaticGate {
+    cached_at_unix_secs: u64,
+    result: StaticCheckResult,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct StaticGatesOutcome {
@@ -16,55 +34,38 @@ pub struct StaticGatesOutcome {
     pub infra_error: bool,
 }
 
-struct WorktreeGuard {
-    repo: PathBuf,
-    path: PathBuf,
-    is_git_worktree: bool,
+enum GateCheckout {
+    Pooled(WorktreeLease),
+    SelfContained(SelfContainedGuard),
 }
 
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        if self.is_git_worktree {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path)
-                .output();
+impl GateCheckout {
+    fn path(&self) -> &Path {
+        match self {
+            GateCheckout::Pooled(lease) => lease.path(),
+            GateCheckout::SelfContained(guard) => &guard.path,
         }
+    }
+}
+
+struct SelfContainedGuard {
+    path: PathBuf,
+}
+
+impl Drop for SelfContainedGuard {
+    fn drop(&mut self) {
         if self.path.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 }
 
-fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach"])
-        .arg(path)
-        .arg(sha)
-        .output()
-        .context("spawn git worktree add")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(WorktreeGuard {
-        repo: repo.to_path_buf(),
-        path: path.to_path_buf(),
-        is_git_worktree: true,
-    })
-}
-
 /// Creates a self-contained detached git checkout for container execution so git commands
 /// work inside Docker without mounting or exposing the host repository's .git directory.
-fn create_self_contained_checkout(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
+fn create_self_contained_checkout(repo: &Path, path: &Path, sha: &str) -> Result<SelfContainedGuard> {
     std::fs::create_dir_all(path).context("create container checkout dir")?;
-    let guard = WorktreeGuard {
-        repo: repo.to_path_buf(),
+    let guard = SelfContainedGuard {
         path: path.to_path_buf(),
-        is_git_worktree: false,
     };
     let run_git = |args: &[&str]| -> Result<()> {
         let mut cmd = Command::new("git");
@@ -137,6 +138,34 @@ pub fn matching_changed_files<'a>(
         .collect()
 }
 
+fn static_gate_cache_key(
+    head_sha: &str,
+    check: &StaticGateCheckConfig,
+    effective_sandbox: SandboxMode,
+    sandbox_image: &str,
+) -> String {
+    let sandbox_label = match effective_sandbox {
+        SandboxMode::Container => format!("container:{sandbox_image}"),
+        SandboxMode::Worktree | SandboxMode::Auto => {
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            format!("worktree:{path_env}")
+        }
+    };
+    let payload = format!("cmd={}\nsandbox={sandbox_label}", check.command);
+    let stage_name = format!("static_gate:{}", check.name);
+    compute_cache_key(&StageCacheKeyInput {
+        base_sha: "",
+        head_sha,
+        stage_name: &stage_name,
+        payload: &payload,
+        backend: "",
+        model: "",
+        effort: "",
+        service_tier: "",
+        pr_context: "",
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_static_gates(
     repo: &Path,
@@ -147,6 +176,7 @@ pub fn run_static_gates(
     sandbox: SandboxMode,
     sandbox_image: &str,
     deadline: Instant,
+    cache: &StageCache,
 ) -> StaticGatesOutcome {
     if skip {
         return StaticGatesOutcome {
@@ -193,35 +223,72 @@ pub fn run_static_gates(
         };
     }
 
-    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    let wt_root = repo_canon.join(".worktrees");
-    if let Err(e) = std::fs::create_dir_all(&wt_root) {
-        return StaticGatesOutcome {
-            report: StaticGateReport {
-                status: "failed".to_string(),
-                checks: vec![StaticCheckResult {
-                    name: "static_gates_setup".to_string(),
-                    command: "create .worktrees".to_string(),
-                    passed: false,
-                    exit_code: 1,
-                    output_excerpt: format!("create .worktrees dir failed: {e}"),
-                }],
-            },
-            blocking_findings: Vec::new(),
-            infra_error: true,
-        };
-    }
     let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
     let effective_sandbox = repro::resolve_effective_sandbox(sandbox, is_ci);
+
+    let now_secs = now_unix_secs();
+    let mut cached_results: Vec<Option<StaticCheckResult>> = Vec::with_capacity(matched.len());
+    let mut cache_keys: Vec<String> = Vec::with_capacity(matched.len());
+    let mut uncached_count = 0usize;
+    for (check, _) in &matched {
+        let key = static_gate_cache_key(head_sha, check, effective_sandbox, sandbox_image);
+        let hit = cache
+            .get(&key)
+            .and_then(|raw| serde_json::from_str::<CachedStaticGate>(&raw).ok())
+            .filter(|entry| {
+                now_secs.saturating_sub(entry.cached_at_unix_secs) <= STATIC_GATE_CACHE_TTL_SECS
+                    && entry.result.passed
+                    && entry.result.name == check.name
+                    && entry.result.command == check.command
+            })
+            .map(|entry| entry.result);
+        if hit.is_none() {
+            uncached_count += 1;
+        }
+        cache_keys.push(key);
+        cached_results.push(hit);
+    }
+
+    if uncached_count == 0 {
+        return StaticGatesOutcome {
+            report: StaticGateReport {
+                status: "passed".to_string(),
+                checks: cached_results.into_iter().flatten().collect(),
+            },
+            blocking_findings: Vec::new(),
+            infra_error: false,
+        };
+    }
+
+    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let run_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let wt_path = wt_root.join(format!("kantei-gates-{run_id}"));
-    let guard = match if effective_sandbox == SandboxMode::Container {
+    let checkout = match if effective_sandbox == SandboxMode::Container {
+        let wt_root = repo_canon.join(".worktrees");
+        if let Err(e) = std::fs::create_dir_all(&wt_root) {
+            return StaticGatesOutcome {
+                report: StaticGateReport {
+                    status: "failed".to_string(),
+                    checks: vec![StaticCheckResult {
+                        name: "static_gates_setup".to_string(),
+                        command: "create .worktrees".to_string(),
+                        passed: false,
+                        exit_code: 1,
+                        output_excerpt: format!("create .worktrees dir failed: {e}"),
+                    }],
+                },
+                blocking_findings: Vec::new(),
+                infra_error: true,
+            };
+        }
+        let wt_path = wt_root.join(format!("kantei-gates-{run_id}"));
         create_self_contained_checkout(&repo_canon, &wt_path, head_sha)
+            .map(GateCheckout::SelfContained)
     } else {
-        create_detached_worktree(&repo_canon, &wt_path, head_sha)
+        worktree_pool::acquire_slot(&repo_canon, "gates", head_sha, CleanMode::KeepIgnored)
+            .map(GateCheckout::Pooled)
     } {
         Ok(g) => g,
         Err(e) => {
@@ -247,7 +314,15 @@ pub fn run_static_gates(
     let mut any_failed = false;
     let mut infra_error = false;
 
-    for (idx, (check, matched_files)) in matched.into_iter().enumerate() {
+    for (idx, ((check, matched_files), cached_opt)) in matched
+        .into_iter()
+        .zip(cached_results)
+        .enumerate()
+    {
+        if let Some(cached) = cached_opt {
+            results.push(cached);
+            continue;
+        }
         let rem_secs = deadline
             .saturating_duration_since(Instant::now())
             .as_secs();
@@ -259,7 +334,7 @@ pub fn run_static_gates(
                 command: check.command.clone(),
                 passed: false,
                 exit_code: 124,
-                output_excerpt: "static gate skipped: overall review deadline exhausted".to_string(),
+                output_excerpt: "static gate skipped: static gates deadline exhausted".to_string(),
             });
             continue;
         }
@@ -291,13 +366,13 @@ pub fn run_static_gates(
                     "",
                 ]);
                 #[cfg(unix)]
-                if let Ok(meta) = std::fs::metadata(&guard.path) {
+                if let Ok(meta) = std::fs::metadata(checkout.path()) {
                     dcmd.args(["--user", &format!("{}:{}", meta.uid(), meta.gid())]);
                 }
                 let res = dcmd
                     .args([
                         "-v",
-                        &format!("{}:/work:rw", guard.path.display()),
+                        &format!("{}:/work:rw", checkout.path().display()),
                         "-w",
                         "/work",
                         sandbox_image,
@@ -319,7 +394,7 @@ pub fn run_static_gates(
             }
             SandboxMode::Auto | SandboxMode::Worktree => Command::new("timeout")
                 .args(["--kill-after=5", &secs_str, "sh", "-c", &check.command])
-                .current_dir(&guard.path)
+                .current_dir(checkout.path())
                 .output(),
         };
 
@@ -389,16 +464,30 @@ pub fn run_static_gates(
             }
         }
 
-        results.push(StaticCheckResult {
+        let result = StaticCheckResult {
             name: check.name.clone(),
             command: check.command.clone(),
             passed,
             exit_code,
             output_excerpt: excerpt,
-        });
+        };
+        if passed {
+            let wrapped = CachedStaticGate {
+                cached_at_unix_secs: now_unix_secs(),
+                result: result.clone(),
+            };
+            if let Ok(serialized) = serde_json::to_string(&wrapped) {
+                cache.put(
+                    &cache_keys[idx],
+                    &format!("static_gate:{}", check.name),
+                    &serialized,
+                );
+            }
+        }
+        results.push(result);
     }
 
-    drop(guard);
+    drop(checkout);
 
     StaticGatesOutcome {
         report: StaticGateReport {
@@ -425,6 +514,7 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("kantei-sg-test-{}-{uniq}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".gitignore"), ".worktrees/\n").unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
         let run = |args: &[&str]| {
             let out = Command::new("git")
@@ -462,6 +552,7 @@ mod tests {
         }];
         let empty_cfg = StaticGatesConfig::default();
         let deadline = Instant::now() + Duration::from_secs(30);
+        let no_cache = StageCache::new(false);
 
         let skipped = run_static_gates(
             Path::new("."),
@@ -472,6 +563,7 @@ mod tests {
             SandboxMode::Worktree,
             "ubuntu:24.04",
             deadline,
+            &no_cache,
         );
         assert_eq!(skipped.report.status, "skipped");
         assert!(skipped.blocking_findings.is_empty());
@@ -485,6 +577,7 @@ mod tests {
             SandboxMode::Worktree,
             "ubuntu:24.04",
             deadline,
+            &no_cache,
         );
         assert_eq!(not_cfg.report.status, "not_configured");
         assert!(not_cfg.blocking_findings.is_empty());
@@ -533,6 +626,7 @@ mod tests {
                 },
             ],
         };
+        let no_cache = StageCache::new(false);
         let outcome = run_static_gates(
             &repo,
             &head_sha,
@@ -542,6 +636,7 @@ mod tests {
             SandboxMode::Worktree,
             "ubuntu:24.04",
             Instant::now() + Duration::from_secs(30),
+            &no_cache,
         );
         assert_eq!(outcome.report.status, "failed");
         assert!(!outcome.infra_error);
@@ -555,11 +650,130 @@ mod tests {
         assert_eq!(bf.proof.proof_type, "static_gate");
         assert!(bf.proof.verified);
         assert!(bf.proof.evidence.contains("boom"));
-        // Worktree must be cleaned up on exit
-        let wt_entries: Vec<_> = std::fs::read_dir(repo.join(".worktrees"))
-            .unwrap()
-            .collect();
-        assert!(wt_entries.is_empty());
+        // Reusable worktree slot is retained under .worktrees for cache locality.
+        assert!(repo.join(".worktrees").join("kantei-gates-slot-0").is_dir());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_static_gates_cache_reuses_passing_checks_and_reruns_failed() {
+        let (repo, head_sha) = make_temp_git_repo();
+        let cache_dir = repo.join(".test-stage-cache");
+        let cache = StageCache::with_dir(cache_dir);
+        let pass_marker = repo.join(".pass-runs");
+        let fail_flag = repo.join(".allow-second");
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".to_string(),
+            old_path: None,
+            status: "M".to_string(),
+            is_test: false,
+            added: 1,
+            deleted: 0,
+        }];
+        let cfg = StaticGatesConfig {
+            checks: vec![
+                StaticGateCheckConfig {
+                    name: "always-pass".to_string(),
+                    command: format!("echo run >> '{}'", pass_marker.display()),
+                    paths: vec!["src/**".to_string()],
+                    timeout_secs: 10,
+                    blocking: true,
+                },
+                StaticGateCheckConfig {
+                    name: "flaky-until-flag".to_string(),
+                    command: format!("test -f '{}'", fail_flag.display()),
+                    paths: vec!["src/**".to_string()],
+                    timeout_secs: 10,
+                    blocking: true,
+                },
+            ],
+        };
+
+        // First run: first check passes (cached), second fails (NOT cached).
+        let first = run_static_gates(
+            &repo,
+            &head_sha,
+            &changed,
+            &cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+        );
+        assert_eq!(first.report.status, "failed");
+        assert!(first.report.checks[0].passed);
+        assert!(!first.report.checks[1].passed);
+        assert_eq!(std::fs::read_to_string(&pass_marker).unwrap().lines().count(), 1);
+
+        // Second run on the same head_sha: first check hits cache (not re-executed),
+        // second check re-runs and now passes.
+        std::fs::write(&fail_flag, "ok").unwrap();
+        let second = run_static_gates(
+            &repo,
+            &head_sha,
+            &changed,
+            &cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+        );
+        assert_eq!(second.report.status, "passed");
+        assert!(second.report.checks[0].passed);
+        assert!(second.report.checks[1].passed);
+        assert_eq!(
+            std::fs::read_to_string(&pass_marker).unwrap().lines().count(),
+            1,
+            "already-passing check must be served from StageCache on retry"
+        );
+
+        // Third run: all checks hit cache and return immediately without re-running.
+        std::fs::remove_file(&fail_flag).unwrap();
+        let third = run_static_gates(
+            &repo,
+            &head_sha,
+            &changed,
+            &cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+        );
+        assert_eq!(third.report.status, "passed");
+        assert_eq!(third.report.checks.len(), 2);
+
+        // Expired cached entries must miss and re-execute the gate.
+        let key = static_gate_cache_key(&head_sha, &cfg.checks[0], SandboxMode::Worktree, "ubuntu:24.04");
+        let stale = CachedStaticGate {
+            cached_at_unix_secs: now_unix_secs().saturating_sub(STATIC_GATE_CACHE_TTL_SECS + 10),
+            result: third.report.checks[0].clone(),
+        };
+        cache.put(
+            &key,
+            "static_gate:always-pass",
+            &serde_json::to_string(&stale).unwrap(),
+        );
+        let fourth = run_static_gates(
+            &repo,
+            &head_sha,
+            &changed,
+            &cfg,
+            false,
+            SandboxMode::Worktree,
+            "ubuntu:24.04",
+            Instant::now() + Duration::from_secs(30),
+            &cache,
+        );
+        assert_eq!(fourth.report.status, "passed");
+        assert_eq!(
+            std::fs::read_to_string(&pass_marker).unwrap().lines().count(),
+            2,
+            "expired static-gate cache entry must be re-executed"
+        );
+
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -583,6 +797,7 @@ mod tests {
                 blocking: true,
             }],
         };
+        let no_cache = StageCache::new(false);
         let outcome = run_static_gates(
             &repo,
             &head_sha,
@@ -592,6 +807,7 @@ mod tests {
             SandboxMode::Worktree,
             "ubuntu:24.04",
             Instant::now() + Duration::from_secs(30),
+            &no_cache,
         );
         assert_eq!(outcome.report.status, "failed");
         assert!(outcome.infra_error);
