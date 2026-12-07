@@ -19,8 +19,8 @@ kantei run [options]
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
 - `--model <model>`: Reviewer model for Critic and default for other stages (default: `gpt-6.1-terra` on `openai`, `opus` on `claude`).
-- `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to `--model`).
-- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to `--model`).
+- `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to the primary model).
+- `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to the primary model).
 - `--thinking-effort <effort>`: Reasoning effort level, validated per backend.
   - On `openai`: defaults to `xhigh` on Terra / `gpt-5.2+` / `gpt-6*` (`medium` otherwise); allowed: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
   - On `claude`: defaults to `high`; allowed: `low`, `medium`, `high`, `xhigh`, `max`.
@@ -28,9 +28,33 @@ kantei run [options]
   - On `openai`: defaults to `fast` (mapped to OpenAI `priority`), supports `fast`, `default`, and `flex`.
   - On `claude`: defaults to `default`; explicit `fast` enables SDK `fastMode`; `flex` fails fast with exit code `2`.
 - `--base-url <url>`: Override the LLM API base URL (OpenAI/Codex base URL on `openai`, or `ANTHROPIC_BASE_URL` on `claude`).
-- `--claude-bin <path>`: Explicit path to the `claude` CLI executable when running on `--backend claude` (overrides `CLAUDE_CODE_EXECUTABLE` and `PATH`).
+- `--claude-bin <path>`: Explicit path to the `claude` CLI executable when using the Claude backend (overrides `CLAUDE_CODE_EXECUTABLE` and `PATH`).
 - `--scip <path>`: Repeatable path to a SCIP index file (`.scip` or `.scip.json`) overlaid onto the shared in-memory `kagami` `CodeGraph` (also configurable via `.kantei.toml` `[kagami].scip_files`, alongside `min_confidence`, `cross_lang_similar`, and `min_similarity`).
 - `--max-rounds <1|2>`: Maximum review/fix iterations when paired with an external fixer (default: `1`).
+
+### Repository Inference Defaults
+
+`kantei run` reads the optional `[inference]` section in `.kantei.toml` from
+the reviewed head, staged index, or working-tree snapshot. If the reviewed
+commit is the checked-out `HEAD` and has no config file, Kantei can use an
+uncommitted `.kantei.toml` from the repository root.
+
+| Key | CLI override |
+| --- | --- |
+| `backend` | `--backend` |
+| `model` | `--model` |
+| `falsifier_model` | `--falsifier-model` |
+| `auditor_model` | `--auditor-model` |
+| `thinking_effort` | `--thinking-effort` |
+| `service_tier` | `--service-tier` |
+
+CLI overrides take precedence over the corresponding config keys. Omitted
+settings use the built-in defaults for the effective backend and models.
+Config values apply to the configured backend (OpenAI if omitted). If
+`--backend` switches providers, Kantei ignores the repository's model,
+effort, and tier settings. Invalid effective settings fail before inference.
+Repository config cannot set the API base URL or the Claude executable.
+`kantei doctor` remains a host check and checks both backends by default.
 
 ### Side-Effect Guarantees
 - `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).

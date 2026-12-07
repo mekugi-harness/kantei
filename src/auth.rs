@@ -1,5 +1,6 @@
 use crate::backend::Backend;
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,10 +21,14 @@ const CLAUDE_SETTINGS_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     "API_TIMEOUT_MS",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ServiceTier {
+    /// Priority low-latency tier (mapped to OpenAI priority)
     Fast,
+    /// Standard provider tier
     Default,
+    /// Lower-cost flex tier
     Flex,
 }
 

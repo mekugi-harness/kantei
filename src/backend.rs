@@ -1,5 +1,7 @@
 use crate::auth::ServiceTier;
 use anyhow::{Result, bail};
+use clap::ValueEnum;
+use serde::Deserialize;
 
 pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6.1-terra";
 pub const OPENAI_DEFAULT_THINKING_EFFORT: &str = "xhigh";
@@ -11,9 +13,12 @@ pub const CLAUDE_DEFAULT_MODEL: &str = "opus";
 pub const CLAUDE_DEFAULT_THINKING_EFFORT: &str = "high";
 pub const CLAUDE_ALLOWED_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Backend {
+    /// OpenAI Agents SDK (defaults to gpt-6.1-terra, xhigh effort, fast tier)
     Openai,
+    /// Anthropic Claude Agent SDK (defaults to opus, high effort, default tier)
     Claude,
 }
 
@@ -92,6 +97,26 @@ impl Backend {
         }
         Ok(tier)
     }
+}
+
+pub fn resolve_run_settings(
+    backend: Backend,
+    model: Option<String>,
+    thinking_effort: Option<String>,
+    service_tier: Option<ServiceTier>,
+) -> anyhow::Result<(String, Option<String>, ServiceTier)> {
+    let resolved_model = model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| backend.default_model().to_string());
+    let resolved_effort = match thinking_effort {
+        Some(eff) => Some(backend.validate_thinking_effort(&eff)?),
+        None => None,
+    };
+    let resolved_tier = backend.validate_service_tier(
+        service_tier.unwrap_or_else(|| backend.default_service_tier()),
+    )?;
+    Ok((resolved_model, resolved_effort, resolved_tier))
 }
 
 #[cfg(test)]

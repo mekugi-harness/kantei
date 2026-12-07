@@ -1,3 +1,5 @@
+use crate::auth::ServiceTier;
+use crate::backend::Backend;
 use crate::git;
 use crate::ui::{self, UiConfig};
 use anyhow::{Context, Result, bail};
@@ -72,9 +74,20 @@ pub struct StaticGatesConfig {
     pub checks: Vec<StaticGateCheckConfig>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct InferenceConfig {
+    pub backend: Option<Backend>,
+    pub model: Option<String>,
+    pub falsifier_model: Option<String>,
+    pub auditor_model: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
     raw_ui: Option<toml::Value>,
+    pub inference: InferenceConfig,
     pub diff: DiffConfig,
     pub static_gates: StaticGatesConfig,
     pub kagami: KagamiConfig,
@@ -97,6 +110,8 @@ impl KanteiConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct RawKanteiToml {
     ui: Option<toml::Value>,
+    #[serde(default)]
+    inference: InferenceConfig,
     #[serde(default)]
     diff: Option<RawDiffConfig>,
     #[serde(default)]
@@ -290,6 +305,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
 
     Ok(KanteiConfig {
         raw_ui: parsed.ui,
+        inference: parsed.inference,
         diff,
         static_gates,
         kagami,
@@ -375,6 +391,14 @@ mod tests {
     #[test]
     fn test_parse_unified_kantei_config() {
         let raw = r#"
+[inference]
+backend = "claude"
+model = "opus"
+falsifier_model = "sonnet"
+auditor_model = "haiku"
+thinking_effort = "high"
+service_tier = "default"
+
 [ui]
 command = "npm run dev"
 ready_url = "http://127.0.0.1:5173"
@@ -405,6 +429,14 @@ timeout_secs = 60
 exclude_globs = ["vendor/**", "*.generated.rs"]
 "#;
         let cfg = parse_kantei_config(raw).unwrap();
+        assert_eq!(cfg.inference, InferenceConfig {
+            backend: Some(Backend::Claude),
+            model: Some("opus".to_string()),
+            falsifier_model: Some("sonnet".to_string()),
+            auditor_model: Some("haiku".to_string()),
+            thinking_effort: Some("high".to_string()),
+            service_tier: Some(ServiceTier::Default),
+        });
         let ui = cfg.validate_ui().unwrap().unwrap();
         assert_eq!(ui.command, "npm run dev");
         assert_eq!(ui.routes, vec!["/", "/settings"]);

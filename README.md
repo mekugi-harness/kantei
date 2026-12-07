@@ -42,13 +42,8 @@ Requires `git`, `bun` (>= 1.2.0), and credentials for either OpenAI (`codex logi
 # Check host prerequisites and backend readiness (passes when at least one backend is ready)
 kantei doctor
 
-# Run against the default base..HEAD range on OpenAI (default: gpt-6.1-terra, xhigh, fast)
-kantei doctor --backend openai
+# Run against the default base..HEAD range with the configured backend
 kantei run --format markdown
-
-# Run on the Claude Agent SDK backend (default: opus, high, default)
-kantei doctor --backend claude
-kantei run --backend claude --format markdown
 
 # Target an explicit range, persist round-to-round decisions, or overlay SCIP indices
 kantei run --base origin/main --head HEAD --decision-log .kantei-decisions.json --format json
@@ -66,7 +61,27 @@ kantei run --scip index.scip --format markdown
 
 ## Configuration (`.kantei.toml`)
 
-Place an optional `.kantei.toml` at the repository root to tune diff sharding, repository static gates, `kagami` analysis, or browser UI/UX checks:
+Place an optional `.kantei.toml` at the repository root to set inference
+defaults, tune diff sharding, or configure static gates, `kagami`, and UI checks.
+
+For example, add this section to use Claude for plain `kantei run` commands:
+
+```toml
+[inference]
+backend = "claude"
+model = "opus"
+thinking_effort = "high"
+service_tier = "default"
+```
+
+All fields are optional. Without an override, the Falsifier and Auditor use
+the primary model. Set `falsifier_model` or `auditor_model` to change them.
+CLI flags override config values. If `--backend` switches providers, Kantei
+uses the new backend's defaults for any model settings not passed on the CLI.
+Without a configured backend, Kantei defaults to OpenAI.
+
+See the [CLI contract](docs/CONTRACT-cli-and-output.md#repository-inference-defaults)
+for config lookup rules. Other optional sections include the following.
 
 ```toml
 [diff]

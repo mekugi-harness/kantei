@@ -1,8 +1,8 @@
 use crate::approach;
 use crate::approach_gate::{self, ApproachMode};
-use crate::auth::{ResolvedAuth, ServiceTier};
-use crate::backend::Backend;
-use crate::config;
+use crate::auth::{self, ServiceTier};
+use crate::backend::{Backend, resolve_run_settings};
+use crate::config::{self, InferenceConfig};
 use crate::decision_log;
 use crate::git;
 use crate::kagami::{
@@ -66,15 +66,12 @@ pub struct RunOptions {
     pub no_static_gates: bool,
     pub skip_browser: bool,
     pub approach_mode: ApproachMode,
-    pub model: String,
-    pub falsifier_model: Option<String>,
-    pub auditor_model: Option<String>,
-    pub service_tier: ServiceTier,
-    pub thinking_effort: Option<String>,
+    pub inference: InferenceConfig,
+    pub base_url: Option<String>,
+    pub claude_bin: Option<String>,
     pub max_critic_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
-    pub auth: ResolvedAuth,
     pub scip_files: Vec<PathBuf>,
     pub no_cache: bool,
 }
@@ -767,16 +764,6 @@ struct Stage23TaskOutput {
 }
 
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
-    let falsifier_model = opts.falsifier_model.clone().unwrap_or_else(|| opts.model.clone());
-    let auditor_model = opts.auditor_model.clone().unwrap_or_else(|| opts.model.clone());
-    let routing = build_routing_info(
-        opts.auth.backend(),
-        &opts.model,
-        &falsifier_model,
-        &auditor_model,
-        opts.thinking_effort.as_deref(),
-        opts.service_tier,
-    );
     let base_ref = opts.base_ref.clone().unwrap_or_else(|| {
         if opts.ephemeral_head.is_some() {
             "HEAD".to_string()
@@ -801,6 +788,44 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .with_context(|| format!("resolve head ref {}", opts.head_ref))?,
         ),
     };
+    let mut kantei_cfg = config::load_kantei_config(&opts.repo, &head_sha)
+        .map_err(|err| PreflightError(format!("kantei config error: {err:#}")))?;
+    let configured_backend = kantei_cfg.inference.backend.unwrap_or(Backend::Openai);
+    let backend = opts.inference.backend.unwrap_or(configured_backend);
+    // Settings for one provider cannot serve as defaults for another.
+    let configured = if backend == configured_backend {
+        std::mem::take(&mut kantei_cfg.inference)
+    } else {
+        InferenceConfig::default()
+    };
+    let (model, thinking_effort, service_tier) = resolve_run_settings(
+        backend,
+        opts.inference.model.or(configured.model),
+        opts.inference.thinking_effort.or(configured.thinking_effort),
+        opts.inference.service_tier.or(configured.service_tier),
+    )
+    .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
+    let falsifier_model = opts
+        .inference
+        .falsifier_model
+        .or(configured.falsifier_model)
+        .unwrap_or_else(|| model.clone());
+    let auditor_model = opts
+        .inference
+        .auditor_model
+        .or(configured.auditor_model)
+        .unwrap_or_else(|| model.clone());
+    let auth = auth::resolve_auth(backend, opts.base_url.as_deref(), opts.claude_bin.as_deref())
+        .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
+    let routing = build_routing_info(
+        auth.backend(),
+        &model,
+        &falsifier_model,
+        &auditor_model,
+        thinking_effort.as_deref(),
+        service_tier,
+    );
+
     let files = git::changed_files(&opts.repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&opts.repo, &base_sha, &head_sha, &files)?;
     let mut dlog = match &opts.decision_log_path {
@@ -889,8 +914,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         });
     }
 
-    // Load unified .kantei.toml configuration once
-    let kantei_cfg = config::load_kantei_config(&opts.repo, &head_sha)?;
     let effective_max_critic_steps = opts
         .max_critic_steps
         .or(kantei_cfg.budgets.max_critic_steps)
@@ -1169,7 +1192,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &sim_json,
         &advisory_schema_str,
         &auditor_schema_str,
-        &opts.model,
+        &model,
         &routing.critic_effort,
         &auditor_model,
         &routing.auditor_effort,
@@ -1185,9 +1208,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let llm_sem = Arc::clone(&llm_sem);
         let stage_cache = Arc::clone(&stage_cache);
         let read_ctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
-        let model = opts.model.clone();
-        let service_tier = opts.service_tier;
+        let auth = auth.clone();
+        let model = model.clone();
         let effort = routing.critic_effort.clone();
         let backend_str = routing.backend.clone();
         let tier_str = routing.service_tier.clone();
@@ -1387,9 +1409,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let llm_sem = Arc::clone(&llm_sem);
         let stage_cache = Arc::clone(&stage_cache);
         let read_ctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
-        let model = opts.model.clone();
-        let service_tier = opts.service_tier;
+        let auth = auth.clone();
+        let model = model.clone();
         let effort = routing.critic_effort.clone();
         let backend_str = routing.backend.clone();
         let tier_str = routing.service_tier.clone();
@@ -1573,9 +1594,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let make_advisory_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
-        let model = opts.model.clone();
-        let service_tier = opts.service_tier;
+        let auth = auth.clone();
+        let model = model.clone();
         let repo = opts.repo.clone();
         let base_sha_c = base_sha.clone();
         let head_sha_c = head_sha.clone();
@@ -1693,9 +1713,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let make_auditor_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
+        let auth = auth.clone();
         let model = auditor_model.clone();
-        let service_tier = opts.service_tier;
         let effort = auditor_plan.thinking_effort;
         let ckey = auditor_plan.cache_key;
         let input = auditor_plan.user_input;
@@ -1802,9 +1821,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let approach_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let read_ctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
-        let model = opts.model.clone();
-        let service_tier = opts.service_tier;
+        let auth = auth.clone();
+        let model = model.clone();
         let effort = routing.critic_effort.clone();
         let pr_ctx = pr_context_text.clone();
         let round_number = dlog.rounds + 1;
@@ -1978,9 +1996,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let l_sem = Arc::clone(&llm_sem);
         let r_sem = Arc::clone(&repro_sem);
         let rctx = Arc::clone(&read_ctx);
-        let auth = opts.auth.clone();
+        let auth = auth.clone();
         let f_model = falsifier_model.clone();
-        let service_tier = opts.service_tier;
         let f_effort = routing.falsifier_effort.clone();
         let max_f_steps = effective_max_falsifier_steps;
         let pr_ctx = pr_context_text.clone();

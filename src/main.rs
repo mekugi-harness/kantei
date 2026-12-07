@@ -21,6 +21,7 @@ mod worktree_pool;
 use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
+use crate::config::InferenceConfig;
 use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
@@ -46,7 +47,7 @@ enum Commands {
         repo: PathBuf,
         /// Restrict backend readiness checks to a single inference backend (defaults to checking both)
         #[arg(long, value_enum)]
-        backend: Option<BackendArg>,
+        backend: Option<Backend>,
         /// Explicit path to the claude CLI executable for Claude backend diagnostics
         #[arg(long)]
         claude_bin: Option<String>,
@@ -100,24 +101,24 @@ struct RunArgs {
     /// Disable the Approach Challenger architectural review stage
     #[arg(long, conflicts_with = "approach")]
     no_approach: bool,
-    /// Inference backend SDK to run all review stages on
-    #[arg(long, value_enum, default_value = "openai")]
-    backend: BackendArg,
-    /// Primary model for the Critic stage and default for other stages (defaults to gpt-6.1-terra on openai, opus on claude)
+    /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
+    #[arg(long, value_enum)]
+    backend: Option<Backend>,
+    /// Primary model (overrides [inference].model; built-in fallback: gpt-6.1-terra or opus)
     #[arg(long)]
     model: Option<String>,
-    /// Override model for the Falsifier stage (defaults to --model)
+    /// Falsifier model (overrides [inference].falsifier_model; falls back to the primary model)
     #[arg(long)]
     falsifier_model: Option<String>,
-    /// Override model for the Subtractive Auditor stage (defaults to --model)
+    /// Subtractive Auditor model (overrides [inference].auditor_model; falls back to the primary model)
     #[arg(long)]
     auditor_model: Option<String>,
-    /// Reasoning effort level (defaults to xhigh/medium on openai, high on claude; validated per backend)
+    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: xhigh/medium on openai, high on claude)
     #[arg(long)]
     thinking_effort: Option<String>,
-    /// Provider service tier (defaults to fast on openai, default on claude; flex is unsupported on claude)
+    /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
     #[arg(long, value_enum)]
-    service_tier: Option<ServiceTierArg>,
+    service_tier: Option<ServiceTier>,
     /// Maximum model turns allowed for the Critic stage (overrides .kantei.toml [budgets]; default: 24)
     #[arg(long)]
     max_critic_steps: Option<usize>,
@@ -130,7 +131,7 @@ struct RunArgs {
     /// Override the LLM API base URL (OpenAI/Codex base URL on openai, or ANTHROPIC_BASE_URL on claude)
     #[arg(long)]
     base_url: Option<String>,
-    /// Explicit path to the claude CLI executable when running on --backend claude (overrides CLAUDE_CODE_EXECUTABLE and PATH)
+    /// Explicit path to the claude CLI executable when using the Claude backend (overrides CLAUDE_CODE_EXECUTABLE and PATH)
     #[arg(long)]
     claude_bin: Option<String>,
     /// Optional SCIP index file(s) (.scip or .scip.json) overlaid onto the shared kagami graph (repeatable)
@@ -139,23 +140,6 @@ struct RunArgs {
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
-enum BackendArg {
-    /// OpenAI Agents SDK backend (defaults: gpt-6.1-terra, xhigh effort, fast tier)
-    Openai,
-    /// Anthropic Claude Agent SDK backend (defaults: opus, high effort, default tier)
-    Claude,
-}
-
-impl From<BackendArg> for Backend {
-    fn from(value: BackendArg) -> Self {
-        match value {
-            BackendArg::Openai => Backend::Openai,
-            BackendArg::Claude => Backend::Claude,
-        }
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -186,54 +170,12 @@ enum SandboxArg {
     Container,
 }
 
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
-enum ServiceTierArg {
-    /// Priority low-latency tier (mapped to OpenAI priority)
-    Fast,
-    /// Standard provider tier
-    Default,
-    /// Lower-cost flex tier
-    Flex,
-}
-
-impl From<ServiceTierArg> for ServiceTier {
-    fn from(value: ServiceTierArg) -> Self {
-        match value {
-            ServiceTierArg::Fast => ServiceTier::Fast,
-            ServiceTierArg::Default => ServiceTier::Default,
-            ServiceTierArg::Flex => ServiceTier::Flex,
-        }
-    }
-}
-
-fn resolve_run_settings(
-    backend: Backend,
-    model: Option<String>,
-    thinking_effort: Option<String>,
-    service_tier: Option<ServiceTierArg>,
-) -> anyhow::Result<(String, Option<String>, ServiceTier)> {
-    let resolved_model = model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| backend.default_model().to_string());
-    let resolved_effort = match thinking_effort {
-        Some(eff) => Some(backend.validate_thinking_effort(&eff)?),
-        None => None,
-    };
-    let resolved_tier = backend.validate_service_tier(
-        service_tier
-            .map(Into::into)
-            .unwrap_or_else(|| backend.default_service_tier()),
-    )?;
-    Ok((resolved_model, resolved_effort, resolved_tier))
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Doctor { format, repo, backend, claude_bin } => {
-            let report = doctor::run_doctor(&repo, backend.map(Into::into), claude_bin.as_deref());
+            let report = doctor::run_doctor(&repo, backend, claude_bin.as_deref());
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -251,15 +193,6 @@ async fn main() -> ExitCode {
             } else {
                 None
             };
-            let backend: Backend = backend.into();
-            let (model, thinking_effort, service_tier) = match resolve_run_settings(backend, model, thinking_effort, service_tier) {
-                Ok(v) => v,
-                Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
-            };
-            let resolved_auth = match auth::resolve_auth(backend, base_url.as_deref(), claude_bin.as_deref()) {
-                Ok(a) => a,
-                Err(e) => { eprintln!("kantei config error: {e}"); return ExitCode::from(2); }
-            };
             let approach_mode = if approach {
                 ApproachMode::ForceOn
             } else if no_approach {
@@ -272,7 +205,11 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, model, falsifier_model, auditor_model, service_tier, thinking_effort, max_critic_steps, max_falsifier_steps, timeout_secs, auth: resolved_auth, scip_files, no_cache,
+                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache,
+                inference: InferenceConfig {
+                    backend, model, falsifier_model, auditor_model, thinking_effort, service_tier,
+                },
+                base_url, claude_bin,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
@@ -491,6 +428,7 @@ fn render_markdown(r: &ReviewReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::resolve_run_settings;
     use crate::types::{DecisionEntry, DecisionLog, DiffMetrics};
 
     #[test]
@@ -733,8 +671,8 @@ mod tests {
         let cli_openai = Cli::try_parse_from(["kantei", "run"]).unwrap();
         match cli_openai.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, BackendArg::Openai);
-                let backend: Backend = args.backend.into();
+                assert_eq!(args.backend, None);
+                let backend = args.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
                 assert_eq!(model, "gpt-6.1-terra");
                 assert_eq!(effort, None);
@@ -759,8 +697,8 @@ mod tests {
         let cli_claude = Cli::try_parse_from(["kantei", "run", "--backend", "claude"]).unwrap();
         match cli_claude.command {
             Commands::Run(args) => {
-                assert_eq!(args.backend, BackendArg::Claude);
-                let backend: Backend = args.backend.into();
+                assert_eq!(args.backend, Some(Backend::Claude));
+                let backend = args.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
                 assert_eq!(model, "opus");
                 assert_eq!(effort, None);
@@ -791,7 +729,7 @@ mod tests {
         ]).unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
-                let backend: Backend = args.backend.into();
+                let backend = args.backend.unwrap_or(Backend::Openai);
                 let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
                 assert_eq!(model, "sonnet");
                 assert_eq!(effort.as_deref(), Some("max"));
@@ -815,7 +753,7 @@ mod tests {
         }
 
         // Fail-fast rejections
-        assert!(resolve_run_settings(Backend::Claude, None, None, Some(ServiceTierArg::Flex)).is_err());
+        assert!(resolve_run_settings(Backend::Claude, None, None, Some(ServiceTier::Flex)).is_err());
         assert!(resolve_run_settings(Backend::Claude, None, Some("minimal".to_string()), None).is_err());
         assert!(resolve_run_settings(Backend::Claude, None, Some("none".to_string()), None).is_err());
         assert!(resolve_run_settings(Backend::Openai, None, Some("bogus".to_string()), None).is_err());
