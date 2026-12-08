@@ -9,7 +9,9 @@ use std::path::Path;
 
 pub const DEFAULT_KAGAMI_MIN_SIMILARITY: f64 = 0.85;
 pub const DEFAULT_MAX_CRITIC_STEPS: usize = 24;
+pub const DEFAULT_MAX_XBOUND_STEPS: usize = 36;
 pub const DEFAULT_MAX_FALSIFIER_STEPS: usize = 14;
+pub const DEFAULT_TRUNCATED_WARN_THRESHOLD: usize = 3;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 420;
 pub const DEFAULT_STATIC_GATES_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_CRITIC_BUDGET_FRACTION: f64 = 0.65;
@@ -21,6 +23,7 @@ pub const DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS: u64 = 240;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BudgetsConfig {
     pub max_critic_steps: Option<usize>,
+    pub max_xbound_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub static_gates_timeout_secs: Option<u64>,
@@ -58,6 +61,7 @@ impl Default for KagamiConfig {
 pub struct DiffConfig {
     pub exclude_globs: Vec<String>,
     pub max_shard_bytes: Option<usize>,
+    pub max_truncated_prod_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +81,8 @@ pub struct StaticGatesConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct InferenceConfig {
     pub backend: Option<Backend>,
+    #[serde(default)]
+    pub fallback_backend: Option<Backend>,
     pub model: Option<String>,
     pub falsifier_model: Option<String>,
     pub auditor_model: Option<String>,
@@ -127,6 +133,8 @@ struct RawBudgetsConfig {
     #[serde(default)]
     max_critic_steps: Option<usize>,
     #[serde(default)]
+    max_xbound_steps: Option<usize>,
+    #[serde(default)]
     max_falsifier_steps: Option<usize>,
     #[serde(default)]
     timeout_secs: Option<u64>,
@@ -166,6 +174,8 @@ struct RawDiffConfig {
     exclude_globs: Vec<String>,
     #[serde(default)]
     max_shard_bytes: Option<usize>,
+    #[serde(default)]
+    max_truncated_prod_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,6 +220,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
                     .filter(|g| !g.is_empty())
                     .collect(),
                 max_shard_bytes: raw_diff.max_shard_bytes,
+                max_truncated_prod_files: raw_diff.max_truncated_prod_files,
             }
         }
         None => DiffConfig::default(),
@@ -320,6 +331,9 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
     if b.max_critic_steps == Some(0) {
         bail!("[budgets].max_critic_steps in .kantei.toml must be > 0");
     }
+    if b.max_xbound_steps == Some(0) {
+        bail!("[budgets].max_xbound_steps in .kantei.toml must be > 0");
+    }
     if b.max_falsifier_steps == Some(0) {
         bail!("[budgets].max_falsifier_steps in .kantei.toml must be > 0");
     }
@@ -352,6 +366,7 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
     }
     Ok(BudgetsConfig {
         max_critic_steps: b.max_critic_steps,
+        max_xbound_steps: b.max_xbound_steps,
         max_falsifier_steps: b.max_falsifier_steps,
         timeout_secs: b.timeout_secs,
         static_gates_timeout_secs: b.static_gates_timeout_secs,
@@ -393,6 +408,7 @@ mod tests {
         let raw = r#"
 [inference]
 backend = "claude"
+fallback_backend = "openai"
 model = "opus"
 falsifier_model = "sonnet"
 auditor_model = "haiku"
@@ -407,6 +423,7 @@ routes = ["/", "/settings"]
 [diff]
 exclude_globs = ["docs/generated/**", "*.snap.json"]
 max_shard_bytes = 65536
+max_truncated_prod_files = 4
 
 [[static_gates.checks]]
 name = "cargo-check"
@@ -431,6 +448,7 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         let cfg = parse_kantei_config(raw).unwrap();
         assert_eq!(cfg.inference, InferenceConfig {
             backend: Some(Backend::Claude),
+            fallback_backend: Some(Backend::Openai),
             model: Some("opus".to_string()),
             falsifier_model: Some("sonnet".to_string()),
             auditor_model: Some("haiku".to_string()),
@@ -442,6 +460,7 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert_eq!(ui.routes, vec!["/", "/settings"]);
         assert_eq!(cfg.diff.exclude_globs, vec!["docs/generated/**", "*.snap.json"]);
         assert_eq!(cfg.diff.max_shard_bytes, Some(65536));
+        assert_eq!(cfg.diff.max_truncated_prod_files, Some(4));
         assert_eq!(cfg.static_gates.checks.len(), 2);
         assert_eq!(cfg.static_gates.checks[0].name, "cargo-check");
         assert_eq!(cfg.static_gates.checks[0].timeout_secs, 90);
@@ -470,6 +489,11 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
     #[test]
     fn test_invalid_configs_rejected() {
         assert!(parse_kantei_config("[diff]\nmax_shard_bytes = 0\n").is_err());
+        assert!(parse_kantei_config("[budgets]\nmax_xbound_steps = 0\n").is_err());
+        let zero_trunc = parse_kantei_config("[diff]\nmax_truncated_prod_files = 0\n").unwrap();
+        assert_eq!(zero_trunc.diff.max_truncated_prod_files, Some(0));
+        let custom_xbound = parse_kantei_config("[budgets]\nmax_xbound_steps = 48\n").unwrap();
+        assert_eq!(custom_xbound.budgets.max_xbound_steps, Some(48));
         assert!(
             parse_kantei_config("[[static_gates.checks]]\nname = \"\"\ncommand = \"true\"\n")
                 .is_err()

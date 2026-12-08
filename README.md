@@ -69,6 +69,7 @@ For example, add this section to use Claude for plain `kantei run` commands:
 ```toml
 [inference]
 backend = "claude"
+fallback_backend = "openai"
 model = "opus"
 thinking_effort = "high"
 service_tier = "default"
@@ -76,6 +77,9 @@ service_tier = "default"
 
 All fields are optional. Without an override, the Falsifier and Auditor use
 the primary model. Set `falsifier_model` or `auditor_model` to change them.
+Set `fallback_backend` (or `--fallback-backend`) to automatically retry on an
+alternate provider with its default model/effort/tier if the primary backend
+returns a `429` rate/usage-limit error before any shard completes.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
 Without a configured backend, Kantei defaults to OpenAI.
@@ -87,6 +91,7 @@ for config lookup rules. Other optional sections include the following.
 [diff]
 exclude_globs = ["**/generated/**"]
 max_shard_bytes = 65536
+max_truncated_prod_files = 4
 
 [kagami]
 scip_files = ["index.scip"]
@@ -95,6 +100,8 @@ cross_lang_similar = false
 min_similarity = 0.85
 
 [budgets]
+max_critic_steps = 24
+max_xbound_steps = 36
 timeout_secs = 420
 static_gates_timeout_secs = 300 # defaults to min(300, timeout_secs), or --timeout-secs when explicitly passed
 
