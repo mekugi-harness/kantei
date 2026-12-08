@@ -42,6 +42,7 @@ uncommitted `.kantei.toml` from the repository root.
 | Key | CLI override |
 | --- | --- |
 | `backend` | `--backend` |
+| `fallback_backend` | `--fallback-backend` |
 | `model` | `--model` |
 | `falsifier_model` | `--falsifier-model` |
 | `auditor_model` | `--auditor-model` |

@@ -117,6 +117,18 @@ pub fn verify_repro(
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
     };
+    let uninit_head_submodules = try_hydrate_submodules_offline(repo, head_guard.path());
+    if !uninit_head_submodules.is_empty() {
+        return ReproOutcome {
+            verified: false,
+            infra_error: false,
+            evidence: String::new(),
+            failure_reason: Some(format!(
+                "repro skipped: uninitialized submodule(s) in head worktree ({}); run `git submodule update --init` in the repository",
+                uninit_head_submodules.join(", ")
+            )),
+        };
+    }
     if let Err(e) = apply_patch(head_guard.path(), &proposal.test_patch) {
         return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
@@ -149,6 +161,18 @@ pub fn verify_repro(
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
+    let uninit_base_submodules = try_hydrate_submodules_offline(repo, base_guard.path());
+    if !uninit_base_submodules.is_empty() {
+        return ReproOutcome {
+            verified: false,
+            infra_error: false,
+            evidence: head_res.excerpt,
+            failure_reason: Some(format!(
+                "repro skipped on base: uninitialized submodule(s) in base worktree ({}); run `git submodule update --init` in the repository",
+                uninit_base_submodules.join(", ")
+            )),
+        };
+    }
     let mut used_inapplicable_new_code = false;
     let base_status = if let Err(apply_err) = apply_patch(base_guard.path(), &proposal.test_patch) {
         if let Some(status) = classify_base_inapplicability(
@@ -293,6 +317,110 @@ fn sanitize_id(id: &str) -> String {
 
 pub fn container_name(run_id: u128, finding_id: &str, side: &str) -> String {
     format!("kantei-{run_id}-{}-{side}", sanitize_id(finding_id))
+}
+
+/// Detects uninitialized git submodules / gitlinks in `repo_or_wt`.
+/// Combines `git submodule status` (lines prefixed with `-`) and gitlink index entries
+/// (mode `160000`) whose checkout directory is missing or empty.
+pub(crate) fn detect_uninitialized_submodules(repo_or_wt: &Path) -> Vec<String> {
+    let mut uninit: Vec<String> = Vec::new();
+
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_or_wt)
+        .args(["submodule", "status"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.strip_prefix('-') {
+                let mut parts = rest.split_whitespace();
+                let _sha = parts.next();
+                if let Some(sub_path) = parts.next()
+                    && !sub_path.is_empty()
+                {
+                    uninit.push(sub_path.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_or_wt)
+        .args(["ls-files", "--stage"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.strip_prefix("160000 ")
+                && let Some((_, path)) = rest.split_once('\t')
+            {
+                let sub_dir = repo_or_wt.join(path);
+                let is_empty = std::fs::read_dir(&sub_dir)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(true);
+                if is_empty {
+                    uninit.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    uninit.sort();
+    uninit.dedup();
+    uninit
+}
+
+fn submodule_name_for_path(worktree: &Path, sub_path: &str) -> String {
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((key, val)) = line.split_once(' ')
+                && val.trim() == sub_path
+                && let Some(name) = key
+                    .strip_prefix("submodule.")
+                    .and_then(|s| s.strip_suffix(".path"))
+            {
+                return name.to_string();
+            }
+        }
+    }
+    sub_path.to_string()
+}
+
+/// Attempts to populate uninitialized submodules in `worktree` strictly offline from
+/// already-initialized checkouts in `parent_repo`. Returns any submodule paths that
+/// remain uninitialized after the offline attempt.
+pub(crate) fn try_hydrate_submodules_offline(parent_repo: &Path, worktree: &Path) -> Vec<String> {
+    let uninit = detect_uninitialized_submodules(worktree);
+    if uninit.is_empty() {
+        return Vec::new();
+    }
+    for sub_path in &uninit {
+        let parent_sub = parent_repo.join(sub_path);
+        let parent_has_checkout = parent_sub.join(".git").exists()
+            && std::fs::read_dir(&parent_sub)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false);
+        if !parent_has_checkout {
+            continue;
+        }
+        let sub_name = submodule_name_for_path(worktree, sub_path);
+        let url_override = format!("submodule.{sub_name}.url={}", parent_sub.display());
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["-c", "protocol.file.allow=always", "-c", &url_override, "submodule", "update", "--init", "--"])
+            .arg(sub_path)
+            .output();
+    }
+    detect_uninitialized_submodules(worktree)
 }
 
 fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
@@ -1120,5 +1248,119 @@ new file mode 100644
         assert_eq!(real_fail.exit_code, 101);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_submodule_detection_offline_hydration_and_repro_guard() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("kantei-submodule-test-{uniq}"));
+        let sub_src = root.join("wiki-origin");
+        let parent = root.join("parent");
+        let uninit_clone = root.join("parent-uninit");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Create a local submodule repo
+        run_git(&sub_src, &["init", "-q"]);
+        run_git(&sub_src, &["config", "user.name", "Test"]);
+        run_git(&sub_src, &["config", "user.email", "test@kantei.local"]);
+        run_git(&sub_src, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(sub_src.join("guide.md"), "# Wiki\n").unwrap();
+        run_git(&sub_src, &["add", "."]);
+        run_git(&sub_src, &["commit", "-q", "-m", "init wiki"]);
+
+        // 2. Create parent repo with initialized submodule wiki
+        run_git(&parent, &["init", "-q"]);
+        run_git(&parent, &["config", "user.name", "Test"]);
+        run_git(&parent, &["config", "user.email", "test@kantei.local"]);
+        run_git(&parent, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(parent.join("README.md"), "hello\n").unwrap();
+        run_git(&parent, &["add", "."]);
+        run_git(&parent, &["commit", "-q", "-m", "base"]);
+        let sub_url = sub_src.to_string_lossy().to_string();
+        run_git(
+            &parent,
+            &["-c", "protocol.file.allow=always", "submodule", "add", &sub_url, "wiki"],
+        );
+        run_git(&parent, &["commit", "-q", "-m", "add wiki submodule"]);
+        assert!(detect_uninitialized_submodules(&parent).is_empty());
+
+        // 3. Detached worktree starts with uninitialized wiki, then hydrates offline from parent
+        let head_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&parent)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let wt_path = root.join("wt-head");
+        let wt = create_detached_worktree(&parent, &wt_path, &head_sha).unwrap();
+        assert_eq!(detect_uninitialized_submodules(&wt.path), vec!["wiki".to_string()]);
+        let remaining = try_hydrate_submodules_offline(&parent, &wt.path);
+        assert!(remaining.is_empty(), "expected offline hydration to populate wiki, remaining={remaining:?}");
+        assert!(wt.path.join("wiki/guide.md").exists());
+        drop(wt);
+
+        // 4. Clone without initializing submodules -> verify_repro skips cleanly without infra_error
+        let clone_out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["clone", "-q"])
+            .arg(&parent)
+            .arg(&uninit_clone)
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+        assert_eq!(detect_uninitialized_submodules(&uninit_clone), vec!["wiki".to_string()]);
+
+        let proposal = ReproProposal {
+            finding_id: "F-SUB".to_string(),
+            target_file: "README.md".to_string(),
+            target_lines: [1, 1],
+            base_target_file: None,
+            test_patch: "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-hello\n+world\n".to_string(),
+        };
+        let outcome = verify_repro(
+            &uninit_clone,
+            &head_sha,
+            &head_sha,
+            &proposal,
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            None,
+        );
+        assert!(!outcome.verified);
+        assert!(!outcome.infra_error, "uninitialized submodule must not fail-closed as infra_error");
+        let reason = outcome.failure_reason.unwrap_or_default();
+        assert!(reason.contains("uninitialized submodule(s)"), "reason={reason}");
+        assert!(reason.contains("wiki"), "reason={reason}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

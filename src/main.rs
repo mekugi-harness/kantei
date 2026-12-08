@@ -104,6 +104,9 @@ struct RunArgs {
     /// Inference backend (overrides .kantei.toml [inference]; built-in default: openai)
     #[arg(long, value_enum)]
     backend: Option<Backend>,
+    /// Fallback inference backend when the primary backend hits a 429 rate/usage limit before any shard completes (overrides [inference].fallback_backend)
+    #[arg(long, value_enum)]
+    fallback_backend: Option<Backend>,
     /// Primary model (overrides [inference].model; built-in fallback: gpt-6.1-terra or opus)
     #[arg(long)]
     model: Option<String>,
@@ -122,6 +125,9 @@ struct RunArgs {
     /// Maximum model turns allowed for the Critic stage (overrides .kantei.toml [budgets]; default: 24)
     #[arg(long)]
     max_critic_steps: Option<usize>,
+    /// Maximum model turns allowed for the Cross-Boundary Critic stage (overrides .kantei.toml [budgets]; default: max(max_critic_steps, 36))
+    #[arg(long)]
+    max_xbound_steps: Option<usize>,
     /// Maximum model turns allowed per Falsifier evaluation (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
@@ -140,6 +146,12 @@ struct RunArgs {
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
+    /// Fail fast in preflight if more than N production files are truncated (overrides [diff].max_truncated_prod_files)
+    #[arg(long)]
+    max_truncated_files: Option<usize>,
+    /// Proceed past oversized/shard-overflow preflight guards (emits warnings instead of aborting before Stage 1)
+    #[arg(long)]
+    allow_oversized_diff: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -185,7 +197,7 @@ async fn main() -> ExitCode {
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
+            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache, max_truncated_files, allow_oversized_diff } = *args;
             let ephemeral_head = if staged {
                 Some(git::EphemeralHeadMode::Staged)
             } else if working_tree {
@@ -205,9 +217,9 @@ async fn main() -> ExitCode {
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache,
+                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache, max_truncated_files, allow_oversized_diff,
                 inference: InferenceConfig {
-                    backend, model, falsifier_model, auditor_model, thinking_effort, service_tier,
+                    backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier,
                 },
                 base_url, claude_bin,
             };

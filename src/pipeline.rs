@@ -70,10 +70,13 @@ pub struct RunOptions {
     pub base_url: Option<String>,
     pub claude_bin: Option<String>,
     pub max_critic_steps: Option<usize>,
+    pub max_xbound_steps: Option<usize>,
     pub max_falsifier_steps: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub scip_files: Vec<PathBuf>,
     pub no_cache: bool,
+    pub max_truncated_files: Option<usize>,
+    pub allow_oversized_diff: bool,
 }
 
 pub(crate) fn compute_stage_deadlines(
@@ -463,8 +466,17 @@ fn stage_sort_key(stage: &str) -> (u8, usize, &str) {
     if stage == "kagami" {
         return (1, 0, stage);
     }
-    if stage == "shard_overflow" {
+    if stage == "diff_preflight" {
         return (2, 0, stage);
+    }
+    if stage == "submodule_preflight" {
+        return (2, 1, stage);
+    }
+    if stage == "shard_overflow" {
+        return (2, 2, stage);
+    }
+    if stage == "backend_fallback" {
+        return (2, 3, stage);
     }
     if let Some(rest) = stage.strip_prefix("shard_critic_") {
         let idx = rest.parse::<usize>().unwrap_or(usize::MAX);
@@ -727,9 +739,136 @@ struct Stage1aOutcome {
 struct Stage1bOutcome {
     candidates: Vec<ShardCandidate>,
     had_stage_error: bool,
+    budget_exhausted_only: bool,
     diagnostics: Vec<StageDiagnostic>,
     usage: UsageSummary,
     turn_state: Option<String>,
+}
+
+/// Returns true when an inference stage error message indicates a 429 / rate-limit / usage-limit error.
+pub(crate) fn is_rate_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("usage_limit")
+        || lower.contains("usage limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || (lower.contains("hit your") && lower.contains("limit"))
+    {
+        return true;
+    }
+    lower.starts_with("429 ")
+        || lower.starts_with("429:")
+        || lower.contains("http 429")
+        || lower.contains("http/1.1 429")
+        || lower.contains("http/2 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains(r#""status_code":429"#)
+        || lower.contains(r#""status_code": 429"#)
+        || lower.contains(r#""status":429"#)
+        || lower.contains(r#""status": 429"#)
+        || lower.contains(r#""statuscode":429"#)
+        || lower.contains("error 429")
+        || lower.contains("error: 429")
+        || lower.contains("code 429")
+        || lower.contains("code: 429")
+        || lower.contains("(429)")
+        || lower.contains("[429]")
+}
+
+fn should_trigger_backend_fallback(
+    fallback_backend: Option<Backend>,
+    shards_total: usize,
+    s1a: &Stage1aOutcome,
+    s1b: &Stage1bOutcome,
+) -> bool {
+    if fallback_backend.is_none() || shards_total == 0 || s1a.shards_completed > 0 {
+        return false;
+    }
+    s1a.diagnostics
+        .iter()
+        .chain(s1b.diagnostics.iter())
+        .any(|d| d.status == "error" && is_rate_limit_error(&d.message))
+}
+
+/// Degrades `xbound_critic` step-budget exhaustion to a non-fatal coverage warning when all
+/// Stage 1a shard critics completed cleanly, avoiding `Incomplete` after a multi-million-token run.
+fn reconcile_xbound_outcome(s1a_all_shards_ok: bool, s1b: &mut Stage1bOutcome) {
+    if s1a_all_shards_ok && s1b.budget_exhausted_only {
+        s1b.had_stage_error = false;
+        for diag in &mut s1b.diagnostics {
+            if diag.stage == "xbound_critic" && diag.status == "error" {
+                diag.status = "warning".to_string();
+                diag.message = format!(
+                    "{} (degraded to coverage warning; all shard critics completed)",
+                    diag.message
+                );
+            }
+        }
+    }
+}
+
+/// Pre-flight guard for oversized or heavily truncated diffs before launching Stage 1 LLM shards.
+/// Returns `Err(PreflightError)` on hard guard violations (0 LLM tokens spent) or an optional
+/// non-fatal warning diagnostic when truncation crosses the advisory threshold.
+pub(crate) fn evaluate_diff_preflight_guard(
+    shard_plan: &shard::ShardPlan,
+    max_truncated_prod_files: Option<usize>,
+    allow_oversized_diff: bool,
+) -> Result<Option<StageDiagnostic>, PreflightError> {
+    if !shard_plan.overflow_prod_files.is_empty() && !allow_oversized_diff {
+        let sample: Vec<&str> = shard_plan
+            .overflow_prod_files
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let suffix = if shard_plan.overflow_prod_files.len() > sample.len() {
+            format!(" (+{} more)", shard_plan.overflow_prod_files.len() - sample.len())
+        } else {
+            String::new()
+        };
+        return Err(PreflightError(format!(
+            "kantei preflight guard: {} production file(s) exceeded MAX_SHARDS ({}) and cannot be covered ({}{}). Split the diff, add [diff].exclude_globs, raise [diff].max_shard_bytes, or pass --allow-oversized-diff to proceed anyway.",
+            shard_plan.overflow_prod_files.len(),
+            shard::MAX_SHARDS,
+            sample.join(", "),
+            suffix
+        )));
+    }
+    let trunc_count = shard_plan.truncated_prod_files.len();
+    if let Some(limit) = max_truncated_prod_files
+        && trunc_count > limit
+        && !allow_oversized_diff
+    {
+        let sample: Vec<&str> = shard_plan
+            .truncated_prod_files
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let suffix = if trunc_count > sample.len() {
+            format!(" (+{} more)", trunc_count - sample.len())
+        } else {
+            String::new()
+        };
+        return Err(PreflightError(format!(
+            "kantei preflight guard: {trunc_count} production file(s) truncated (limit: {limit}): {}{}. Split the diff, add [diff].exclude_globs, raise [diff].max_shard_bytes / [diff].max_truncated_prod_files, or pass --allow-oversized-diff to proceed anyway.",
+            sample.join(", "),
+            suffix
+        )));
+    }
+    if trunc_count >= config::DEFAULT_TRUNCATED_WARN_THRESHOLD {
+        let msg = format!(
+            "{trunc_count} of {} production file(s) truncated in shard diffs (consider splitting the diff, adding [diff].exclude_globs, or setting [diff].max_truncated_prod_files)",
+            shard_plan.prod_files_included
+        );
+        return Ok(Some(StageDiagnostic::new("diff_preflight", "warning", msg)));
+    }
+    Ok(None)
 }
 
 struct AdvisoryOutcome {
@@ -792,32 +931,37 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .map_err(|err| PreflightError(format!("kantei config error: {err:#}")))?;
     let configured_backend = kantei_cfg.inference.backend.unwrap_or(Backend::Openai);
     let backend = opts.inference.backend.unwrap_or(configured_backend);
+    let mut fallback_backend = opts
+        .inference
+        .fallback_backend
+        .or(kantei_cfg.inference.fallback_backend)
+        .filter(|fb| *fb != backend);
     // Settings for one provider cannot serve as defaults for another.
     let configured = if backend == configured_backend {
         std::mem::take(&mut kantei_cfg.inference)
     } else {
         InferenceConfig::default()
     };
-    let (model, thinking_effort, service_tier) = resolve_run_settings(
+    let (mut model, thinking_effort, mut service_tier) = resolve_run_settings(
         backend,
         opts.inference.model.or(configured.model),
         opts.inference.thinking_effort.or(configured.thinking_effort),
         opts.inference.service_tier.or(configured.service_tier),
     )
     .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
-    let falsifier_model = opts
+    let mut falsifier_model = opts
         .inference
         .falsifier_model
         .or(configured.falsifier_model)
         .unwrap_or_else(|| model.clone());
-    let auditor_model = opts
+    let mut auditor_model = opts
         .inference
         .auditor_model
         .or(configured.auditor_model)
         .unwrap_or_else(|| model.clone());
-    let auth = auth::resolve_auth(backend, opts.base_url.as_deref(), opts.claude_bin.as_deref())
+    let mut auth = auth::resolve_auth(backend, opts.base_url.as_deref(), opts.claude_bin.as_deref())
         .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
-    let routing = build_routing_info(
+    let mut routing = build_routing_info(
         auth.backend(),
         &model,
         &falsifier_model,
@@ -919,6 +1063,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .or(kantei_cfg.budgets.max_critic_steps)
         .unwrap_or(config::DEFAULT_MAX_CRITIC_STEPS)
         .max(1);
+    let effective_max_xbound_steps = opts
+        .max_xbound_steps
+        .or(kantei_cfg.budgets.max_xbound_steps)
+        .unwrap_or_else(|| effective_max_critic_steps.max(config::DEFAULT_MAX_XBOUND_STEPS))
+        .max(1);
     let effective_max_falsifier_steps = opts
         .max_falsifier_steps
         .or(kantei_cfg.budgets.max_falsifier_steps)
@@ -1005,7 +1154,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Start the review stage deadlines AFTER Stage 0 so preflight checks never consume
     // kagami, critic, or falsifier budget.
     let review_start = std::time::Instant::now();
-    let (critic_deadline, run_deadline) = compute_stage_deadlines(
+    let (mut critic_deadline, mut run_deadline) = compute_stage_deadlines(
         review_start,
         Duration::from_secs(effective_timeout_secs),
         critic_fraction,
@@ -1032,7 +1181,16 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let prep_kagami_cfg = kantei_cfg.kagami.clone();
     let prep_scip_files = opts.scip_files.clone();
 
-    let (kagami, kagami_preflight, head_to_base, gate_eval, diffs, shard_plan, generated_set) =
+    let (
+        kagami,
+        kagami_preflight,
+        head_to_base,
+        gate_eval,
+        diffs,
+        shard_plan,
+        generated_set,
+        uninit_repo_submodules,
+    ) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let diffs = git::diff_by_file(&prep_repo, &prep_base, &prep_head)?;
             let shard_plan = shard::build_shards(
@@ -1071,6 +1229,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prep_approach_mode,
                 &prep_files,
             )?;
+            let uninit_repo_submodules = repro::detect_uninitialized_submodules(&prep_repo);
             Ok((
                 kagami,
                 kagami_preflight,
@@ -1079,16 +1238,37 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 diffs,
                 shard_plan,
                 generated_set,
+                uninit_repo_submodules,
             ))
         })
         .await??;
 
     stage_diagnostics.push(kagami_preflight.diagnostic);
-    let kagami_dead = kagami_preflight.dead;
+    let effective_max_truncated_files = opts
+        .max_truncated_files
+        .or(kantei_cfg.diff.max_truncated_prod_files);
+    if let Some(warn_diag) = evaluate_diff_preflight_guard(
+        &shard_plan,
+        effective_max_truncated_files,
+        opts.allow_oversized_diff,
+    )? {
+        eprintln!("kantei preflight warning: {}", warn_diag.message);
+        stage_diagnostics.push(warn_diag);
+    }
+    if !uninit_repo_submodules.is_empty() {
+        let msg = format!(
+            "uninitialized submodule(s) in repository ({}); repro verification will skip compilation if builds depend on them — run `git submodule update --init`",
+            uninit_repo_submodules.join(", ")
+        );
+        eprintln!("kantei preflight warning: {msg}");
+        stage_diagnostics.push(StageDiagnostic::new("submodule_preflight", "warning", msg));
+    }
+    let kagami_dead = Arc::new(kagami_preflight.dead);
     let kagami_unchanged_dead = kagami_preflight.unchanged_dead;
     let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics;
-    let kagami_similar = kagami_preflight.similar;
-    let kagami_boundaries = kagami_preflight.boundaries;
+    let kagami_similar = Arc::new(kagami_preflight.similar);
+    let kagami_boundaries = Arc::new(kagami_preflight.boundaries);
+    let gate_eval = Arc::new(gate_eval);
 
     let pr_context_text = match &opts.pr_context_path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
@@ -1138,6 +1318,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         || shard_plan.has_schema_or_protocol_changes
         || kagami_boundaries
             .as_ref()
+            .as_ref()
             .is_some_and(|b| b.symbols_with_bridges > 0);
     let shard_map_summary = shard_plan
         .shards
@@ -1151,7 +1332,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &head_sha,
         &file_manifest,
         &shard_map_summary,
-        kagami_boundaries.as_ref(),
+        kagami_boundaries.as_ref().as_ref(),
         &xbound_diff_preview,
     );
 
@@ -1165,6 +1346,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let dead_json = kagami_dead
         .as_ref()
+        .as_ref()
         .map(|v| serde_json::to_string(v).unwrap_or_default())
         .unwrap_or_else(|| "null".to_string());
     let unchanged_dead_json = kagami_unchanged_dead
@@ -1175,8 +1357,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .map(|v| serde_json::to_string(v).unwrap_or_default());
     let sim_json = kagami_similar
         .as_ref()
+        .as_ref()
         .map(|v| serde_json::to_string(v).unwrap_or_default())
         .unwrap_or_else(|| "null".to_string());
+    let base_had_stage_error = had_stage_error;
+    let base_stage_diagnostics = stage_diagnostics.clone();
+    let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
+
+    // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
+    // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B).
+    // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
+    // before any shard completes (0 shards completed).
+    let (adv_handle, aud_handle, approach_handle, s1a, mut s1b) = loop {
     let (advisory_plan, auditor_plan) = build_auxiliary_prompt_plans(
         &head_sha,
         &base_sha,
@@ -1200,10 +1392,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
     let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
 
-    let llm_sem = Arc::new(Semaphore::new(GLOBAL_LLM_CONCURRENCY));
-
-    // Concurrent fan-out: Stage 1a (N Shard Blocking Critics) + Stage 1b (Cross-Boundary Critic)
-    // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B)
     let stage1a_fut = {
         let llm_sem = Arc::clone(&llm_sem);
         let stage_cache = Arc::clone(&stage_cache);
@@ -1213,7 +1401,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let effort = routing.critic_effort.clone();
         let backend_str = routing.backend.clone();
         let tier_str = routing.service_tier.clone();
-        let max_steps = effective_max_critic_steps;
+        let max_steps = effective_max_xbound_steps;
         let base_sha = base_sha.clone();
         let head_sha = head_sha.clone();
         let pr_ctx = pr_context_text.clone();
@@ -1427,6 +1615,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let mut out = Stage1bOutcome {
                 candidates: Vec::new(),
                 had_stage_error: false,
+                budget_exhausted_only: false,
                 diagnostics: Vec::new(),
                 usage: UsageSummary::default(),
                 turn_state: None,
@@ -1520,6 +1709,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         Ok(parsed) => {
                             if stage_out.budget_exhausted {
                                 out.had_stage_error = true;
+                                out.budget_exhausted_only = true;
                                 out.diagnostics.push(StageDiagnostic::with_usage(
                                     "xbound_critic",
                                     "error",
@@ -1564,6 +1754,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }
                         Err(e) => {
                             out.had_stage_error = true;
+                            out.budget_exhausted_only = stage_out.budget_exhausted;
                             let msg = if stage_out.budget_exhausted {
                                 format!("step budget exhausted; invalid JSON: {e}")
                             } else {
@@ -1828,10 +2019,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let round_number = dlog.rounds + 1;
         let prod_added = metrics.prod_lines_added;
         let approach_mode = opts.approach_mode;
-        let gate_eval_owned = gate_eval;
-        let kbound_owned = kagami_boundaries;
-        let kdead_owned = kagami_dead;
-        let ksim_owned = kagami_similar;
+        let gate_eval_owned = Arc::clone(&gate_eval);
+        let kbound_owned = Arc::clone(&kagami_boundaries);
+        let kdead_owned = Arc::clone(&kagami_dead);
+        let ksim_owned = Arc::clone(&kagami_similar);
         async move {
             if gate_eval_owned.decision.triggered {
                 let outcome = approach::run_approach_pipeline(
@@ -1842,9 +2033,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     read_ctx,
                     &pr_ctx,
                     &gate_eval_owned,
-                    kbound_owned.as_ref(),
-                    kdead_owned.as_ref(),
-                    ksim_owned.as_ref(),
+                    kbound_owned.as_ref().as_ref(),
+                    kdead_owned.as_ref().as_ref(),
+                    ksim_owned.as_ref().as_ref(),
                     round_number,
                     prod_added,
                     run_deadline,
@@ -1924,6 +2115,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             Err(e) => Stage1bOutcome {
                 candidates: Vec::new(),
                 had_stage_error: true,
+                budget_exhausted_only: false,
                 diagnostics: vec![StageDiagnostic::new(
                     "xbound_critic",
                     "error",
@@ -1943,6 +2135,82 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     add_usage(&mut total_usage, &s1a.usage);
     add_usage(&mut total_usage, &s1b.usage);
+
+    if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
+        let fb = fallback_backend.take().unwrap();
+        let primary_name = auth.backend().as_str().to_string();
+        adv_handle.abort();
+        aud_handle.abort();
+        approach_handle.abort();
+        match auth::resolve_auth(fb, None, opts.claude_bin.as_deref()) {
+            Ok(fb_auth) => {
+                match resolve_run_settings(fb, None, None, None) {
+                    Ok((fb_model, fb_effort, fb_tier)) => {
+                        let msg = format!(
+                            "primary backend '{primary_name}' hit 429 rate/usage limit (0/{shards_total} shards completed); switched to fallback backend '{}' (model={fb_model}, tier={})",
+                            fb.as_str(),
+                            fb_tier.as_cli_str()
+                        );
+                        eprintln!("kantei: {msg}");
+                        auth = fb_auth;
+                        model = fb_model.clone();
+                        falsifier_model = fb_model.clone();
+                        auditor_model = fb_model.clone();
+                        service_tier = fb_tier;
+                        routing = build_routing_info(
+                            auth.backend(),
+                            &model,
+                            &falsifier_model,
+                            &auditor_model,
+                            fb_effort.as_deref(),
+                            service_tier,
+                        );
+                        had_stage_error = base_had_stage_error;
+                        stage_diagnostics = base_stage_diagnostics.clone();
+                        stage_diagnostics.push(StageDiagnostic::new(
+                            "backend_fallback",
+                            "warning",
+                            msg,
+                        ));
+                        let retry_start = std::time::Instant::now();
+                        let (new_critic_dl, new_run_dl) = compute_stage_deadlines(
+                            retry_start,
+                            Duration::from_secs(effective_timeout_secs),
+                            critic_fraction,
+                        );
+                        critic_deadline = new_critic_dl;
+                        run_deadline = new_run_dl;
+                        continue;
+                    }
+                    Err(err) => {
+                        stage_diagnostics.push(StageDiagnostic::new(
+                            "backend_fallback",
+                            "error",
+                            format!(
+                                "primary backend '{primary_name}' hit 429 rate/usage limit; failed to resolve fallback backend '{}' defaults: {err}",
+                                fb.as_str()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                stage_diagnostics.push(StageDiagnostic::new(
+                    "backend_fallback",
+                    "error",
+                    format!(
+                        "primary backend '{primary_name}' hit 429 rate/usage limit; fallback backend '{}' auth unavailable: {err}",
+                        fb.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
+    break (adv_handle, aud_handle, approach_handle, s1a, s1b);
+    };
+
+    reconcile_xbound_outcome(!s1a.had_stage_error && s1a.shards_completed == shards_total, &mut s1b);
 
     if s1a.had_stage_error || s1b.had_stage_error {
         had_stage_error = true;
@@ -3382,5 +3650,149 @@ mod tests {
             Some("#![cfg(target_os = \"linux\")]\npub fn init() {}\n"),
             "linux"
         ));
+    }
+
+    #[test]
+    fn test_is_rate_limit_error_matches_429_and_avoids_false_positives() {
+        assert!(is_rate_limit_error("inference runtime error: 429 Too Many Requests"));
+        assert!(is_rate_limit_error("APIError: HTTP 429 rate_limit_exceeded"));
+        assert!(is_rate_limit_error("usage_limit_reached: try again later"));
+        assert!(is_rate_limit_error(r#"request failed: {"status":429,"error":"quota"}"#));
+        assert!(is_rate_limit_error("You have hit your limit for today"));
+        assert!(is_rate_limit_error(
+            "Claude Code returned an error result: You've hit your 5-hour limit · resets 8:40pm (Asia/Taipei)"
+        ));
+        assert!(is_rate_limit_error("status: 429 from upstream"));
+
+        assert!(!is_rate_limit_error("parse error at src/pipeline.rs:429"));
+        assert!(!is_rate_limit_error("invalid JSON on line 429"));
+        assert!(!is_rate_limit_error("stage timed out after 4290 ms"));
+        assert!(!is_rate_limit_error("step budget exhausted"));
+    }
+
+    #[test]
+    fn test_should_trigger_backend_fallback_only_on_zero_completed_429() {
+        let make_s1a = |completed: usize, diag_msg: &str| Stage1aOutcome {
+            candidates: Vec::new(),
+            shards_completed: completed,
+            had_stage_error: true,
+            diagnostics: vec![StageDiagnostic::new("shard_critic_0", "error", diag_msg)],
+            usage: UsageSummary::default(),
+            shard_turn_states: HashMap::new(),
+        };
+        let empty_s1b = Stage1bOutcome {
+            candidates: Vec::new(),
+            had_stage_error: false,
+            budget_exhausted_only: false,
+            diagnostics: Vec::new(),
+            usage: UsageSummary::default(),
+            turn_state: None,
+        };
+
+        let s1a_429 = make_s1a(0, "inference runtime error: 429 Too Many Requests");
+        assert!(should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_429, &empty_s1b));
+        assert!(!should_trigger_backend_fallback(None, 2, &s1a_429, &empty_s1b));
+        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 0, &s1a_429, &empty_s1b));
+
+        let s1a_partial = make_s1a(1, "inference runtime error: 429 Too Many Requests");
+        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_partial, &empty_s1b));
+
+        let s1a_other = make_s1a(0, "invalid JSON: expected value");
+        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_other, &empty_s1b));
+    }
+
+    #[test]
+    fn test_reconcile_xbound_outcome_degrades_budget_exhaustion_when_shards_ok() {
+        let mut s1b = Stage1bOutcome {
+            candidates: Vec::new(),
+            had_stage_error: true,
+            budget_exhausted_only: true,
+            diagnostics: vec![StageDiagnostic::new(
+                "xbound_critic",
+                "error",
+                "step budget exhausted",
+            )],
+            usage: UsageSummary::default(),
+            turn_state: None,
+        };
+        reconcile_xbound_outcome(true, &mut s1b);
+        assert!(!s1b.had_stage_error);
+        assert_eq!(s1b.diagnostics[0].status, "warning");
+        assert!(s1b.diagnostics[0].message.contains("degraded to coverage warning"));
+
+        // When a shard critic failed, xbound budget exhaustion must stay fail-closed.
+        let mut s1b_with_shard_err = Stage1bOutcome {
+            candidates: Vec::new(),
+            had_stage_error: true,
+            budget_exhausted_only: true,
+            diagnostics: vec![StageDiagnostic::new(
+                "xbound_critic",
+                "error",
+                "step budget exhausted",
+            )],
+            usage: UsageSummary::default(),
+            turn_state: None,
+        };
+        reconcile_xbound_outcome(false, &mut s1b_with_shard_err);
+        assert!(s1b_with_shard_err.had_stage_error);
+        assert_eq!(s1b_with_shard_err.diagnostics[0].status, "error");
+
+        // Non-budget errors must stay fail-closed even when all shard critics completed.
+        let mut s1b_net_err = Stage1bOutcome {
+            candidates: Vec::new(),
+            had_stage_error: true,
+            budget_exhausted_only: false,
+            diagnostics: vec![StageDiagnostic::new(
+                "xbound_critic",
+                "error",
+                "connection reset by peer",
+            )],
+            usage: UsageSummary::default(),
+            turn_state: None,
+        };
+        reconcile_xbound_outcome(true, &mut s1b_net_err);
+        assert!(s1b_net_err.had_stage_error);
+        assert_eq!(s1b_net_err.diagnostics[0].status, "error");
+    }
+
+    #[test]
+    fn test_evaluate_diff_preflight_guard_overflow_truncation_and_override() {
+        let make_plan = |truncated: Vec<&str>, overflow: Vec<&str>| shard::ShardPlan {
+            shards: Vec::new(),
+            generated_files: Vec::new(),
+            test_files: Vec::new(),
+            prod_files_included: 10,
+            truncated_prod_files: truncated.into_iter().map(str::to_string).collect(),
+            overflow_prod_files: overflow.into_iter().map(str::to_string).collect(),
+            has_schema_or_protocol_changes: false,
+        };
+
+        // Small diff: no error, no warning
+        let small = make_plan(vec!["src/a.rs"], vec![]);
+        assert!(evaluate_diff_preflight_guard(&small, None, false).unwrap().is_none());
+
+        // Advisory warning at >= DEFAULT_TRUNCATED_WARN_THRESHOLD (3)
+        let warn_plan = make_plan(vec!["src/a.rs", "src/b.rs", "src/c.rs"], vec![]);
+        let diag = evaluate_diff_preflight_guard(&warn_plan, None, false)
+            .unwrap()
+            .expect("expected preflight warning diagnostic");
+        assert_eq!(diag.stage, "diff_preflight");
+        assert_eq!(diag.status, "warning");
+
+        // Hard guard via max_truncated_prod_files
+        let err = evaluate_diff_preflight_guard(&warn_plan, Some(2), false).unwrap_err();
+        assert!(err.0.contains("3 production file(s) truncated (limit: 2)"));
+
+        // Override bypasses hard guard and falls back to warning
+        let override_diag = evaluate_diff_preflight_guard(&warn_plan, Some(2), true)
+            .unwrap()
+            .expect("expected warning when overridden");
+        assert_eq!(override_diag.status, "warning");
+
+        // Shard overflow fails fast unless overridden
+        let overflow_plan = make_plan(vec![], vec!["src/z.rs"]);
+        let overflow_err = evaluate_diff_preflight_guard(&overflow_plan, None, false).unwrap_err();
+        assert!(overflow_err.0.contains("exceeded MAX_SHARDS"));
+        assert!(evaluate_diff_preflight_guard(&overflow_plan, None, true).unwrap().is_none());
     }
 }
