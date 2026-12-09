@@ -66,7 +66,16 @@ HARD PROHIBITIONS (never report in perf_findings or test_quality_findings):
 - Exotic synthetic parser/regex corner cases that no real caller triggers.
 
 DOC & WORDING NOTES (doc_and_wording_findings — non-blocking):
-Report concrete missing or stale changelog, contract doc, CLI help, or comment updates contradicted by the diff, as well as valid broken Markdown links, broken anchors, stale code references, or orphaned docs surfaced by kagami doc health diagnostics when provided.
+Report concrete, high-confidence documentation defects introduced or contradicted by the diff:
+- Missing or stale changelog, contract doc, CLI help, or comment updates contradicted by the diff.
+- Valid broken Markdown links, broken anchors, stale code references, or orphaned docs surfaced by kagami doc health diagnostics when provided.
+- Reader-doc hygiene regressions in changed docs:
+  1. Superseded-prose appends: appending task history, PR narration, or changelog-style notes onto prose instead of replacing the superseded description (outside dedicated changelogs/ADRs).
+  2. Leaked internal mechanics: exposing internal implementation mechanics (private helpers, internal module wiring, ephemeral refactor steps) in reader-facing docs (README, specs, contracts) instead of documenting what readers decide on or rely on.
+  3. Cross-document fact duplication: duplicating facts or tables across documents instead of keeping each fact in its owning doc and linking to it.
+  4. Planned vs. available blur: documenting unshipped or planned behavior as currently available without clearly marking its status.
+  5. Unsubstantiated validation or measurement claims: stating benchmark numbers, performance claims, or verification results in docs without empirical evidence or a cited measurement.
+Keep low-value style, tone, grammar, or formatting nits out of scope; do NOT flag clean, accurate doc updates. Return an empty array when docs are clean.
 
 HOT-PATH PERFORMANCE NOTES (perf_findings — strictly non-blocking advisory channel):
 Route moderate, concrete hot-path inefficiencies introduced by the diff into perf_findings: redundant allocations/clones inside loops or per-delta/per-event/per-render callbacks, unnecessary full-pass rescans on every delta/event/render, repeated regex compilation/parsing/sorting inside loops, or blocking I/O on a hot path. Every perf_finding MUST include a concrete hot_path explaining WHY the path runs repeatedly and a simple, idiomatic suggested_fix (no unsafe, no custom pools/arenas/complex caches). Return an empty array when no real hot-path inefficiency exists in the diff.
