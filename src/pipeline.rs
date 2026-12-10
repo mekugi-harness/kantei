@@ -816,6 +816,7 @@ fn reconcile_xbound_outcome(s1a_all_shards_ok: bool, s1b: &mut Stage1bOutcome) {
 /// non-fatal warning diagnostic when truncation crosses the advisory threshold.
 pub(crate) fn evaluate_diff_preflight_guard(
     shard_plan: &shard::ShardPlan,
+    files: &[git::ChangedFile],
     max_truncated_prod_files: Option<usize>,
     allow_oversized_diff: bool,
 ) -> Result<Option<StageDiagnostic>, PreflightError> {
@@ -831,8 +832,14 @@ pub(crate) fn evaluate_diff_preflight_guard(
         } else {
             String::new()
         };
+        let deleted = files.iter().filter(|f| f.status == "D").count();
+        let non_deleted = files.len() - deleted;
         return Err(PreflightError(format!(
-            "kantei preflight guard: {} production file(s) exceeded MAX_SHARDS ({}) and cannot be covered ({}{}). Split the diff, add [diff].exclude_globs, raise [diff].max_shard_bytes, or pass --allow-oversized-diff to proceed anyway.",
+            "kantei preflight guard: {} production file(s) exceeded MAX_SHARDS ({}) and cannot be covered ({}{}). \
+             Diff range: {deleted} deleted, {non_deleted} non-deleted file(s) (including additions, modifications and renames). \
+             Review smaller ranges with --base <ref> --head <ref> (e.g. isolate intentional bulk removals), \
+             add narrow [diff].exclude_globs in .kantei.toml to exclude paths from shard coverage, \
+             or raise [diff].max_shard_bytes. Pass --allow-oversized-diff only to proceed with incomplete coverage.",
             shard_plan.overflow_prod_files.len(),
             shard::MAX_SHARDS,
             sample.join(", "),
@@ -1249,6 +1256,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .or(kantei_cfg.diff.max_truncated_prod_files);
     if let Some(warn_diag) = evaluate_diff_preflight_guard(
         &shard_plan,
+        &files,
         effective_max_truncated_files,
         opts.allow_oversized_diff,
     )? {
@@ -3769,30 +3777,57 @@ mod tests {
 
         // Small diff: no error, no warning
         let small = make_plan(vec!["src/a.rs"], vec![]);
-        assert!(evaluate_diff_preflight_guard(&small, None, false).unwrap().is_none());
+        assert!(evaluate_diff_preflight_guard(&small, &[], None, false).unwrap().is_none());
 
         // Advisory warning at >= DEFAULT_TRUNCATED_WARN_THRESHOLD (3)
         let warn_plan = make_plan(vec!["src/a.rs", "src/b.rs", "src/c.rs"], vec![]);
-        let diag = evaluate_diff_preflight_guard(&warn_plan, None, false)
+        let diag = evaluate_diff_preflight_guard(&warn_plan, &[], None, false)
             .unwrap()
             .expect("expected preflight warning diagnostic");
         assert_eq!(diag.stage, "diff_preflight");
         assert_eq!(diag.status, "warning");
 
         // Hard guard via max_truncated_prod_files
-        let err = evaluate_diff_preflight_guard(&warn_plan, Some(2), false).unwrap_err();
+        let err = evaluate_diff_preflight_guard(&warn_plan, &[], Some(2), false).unwrap_err();
         assert!(err.0.contains("3 production file(s) truncated (limit: 2)"));
 
         // Override bypasses hard guard and falls back to warning
-        let override_diag = evaluate_diff_preflight_guard(&warn_plan, Some(2), true)
+        let override_diag = evaluate_diff_preflight_guard(&warn_plan, &[], Some(2), true)
             .unwrap()
             .expect("expected warning when overridden");
         assert_eq!(override_diag.status, "warning");
 
         // Shard overflow fails fast unless overridden
         let overflow_plan = make_plan(vec![], vec!["src/z.rs"]);
-        let overflow_err = evaluate_diff_preflight_guard(&overflow_plan, None, false).unwrap_err();
+        let files = [
+            ("src/z.rs", "D"),
+            ("src/removed.rs", "D"),
+            ("src/modified.rs", "M"),
+            ("src/added.rs", "A"),
+            ("src/renamed.rs", "R100"),
+        ]
+        .map(|(path, status)| git::ChangedFile {
+            path: path.to_string(),
+            old_path: None,
+            status: status.to_string(),
+            is_test: false,
+            added: 0,
+            deleted: 0,
+        });
+        let overflow_err =
+            evaluate_diff_preflight_guard(&overflow_plan, &files, None, false).unwrap_err();
         assert!(overflow_err.0.contains("exceeded MAX_SHARDS"));
-        assert!(evaluate_diff_preflight_guard(&overflow_plan, None, true).unwrap().is_none());
+        assert!(overflow_err.0.contains("2 deleted, 3 non-deleted file(s)"));
+        assert!(overflow_err.0.contains("--base <ref> --head <ref>"));
+        assert!(overflow_err.0.contains("[diff].exclude_globs"));
+        assert!(overflow_err.0.contains("--allow-oversized-diff only to proceed with incomplete coverage"));
+
+        let deletion_only =
+            evaluate_diff_preflight_guard(&overflow_plan, &files[..2], None, false).unwrap_err();
+        assert!(deletion_only.0.contains("2 deleted, 0 non-deleted file(s)"));
+        let no_deletions =
+            evaluate_diff_preflight_guard(&overflow_plan, &files[2..], None, false).unwrap_err();
+        assert!(no_deletions.0.contains("0 deleted, 3 non-deleted file(s)"));
+        assert!(evaluate_diff_preflight_guard(&overflow_plan, &files, None, true).unwrap().is_none());
     }
 }

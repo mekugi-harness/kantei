@@ -59,6 +59,14 @@ kantei run --scip index.scip --format markdown
 | `2` | Configuration or preflight error |
 | `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
 
+For a diff that exceeds shard capacity, preflight reports the deleted and
+non-deleted file counts for the full range. Review smaller ranges using
+`--base <ref> --head <ref>`, or scope shard coverage with narrow
+`[diff].exclude_globs` in the reviewed head's `.kantei.toml`.
+Deleted production files still count toward shard capacity.
+`--allow-oversized-diff` bypasses the guard, but overflow leaves review
+coverage incomplete.
+
 ## Configuration (`.kantei.toml`)
 
 Place an optional `.kantei.toml` at the repository root to set inference
