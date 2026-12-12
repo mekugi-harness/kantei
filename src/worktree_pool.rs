@@ -36,12 +36,21 @@ impl CleanMode {
     }
 }
 
+struct SlotLock(File);
+
+impl Drop for SlotLock {
+    fn drop(&mut self) {
+        // A concurrent fork can hold a copy of the descriptor until exec.
+        // Closing our copy alone would leave the slot locked in the meantime.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct WorktreeLease {
     repo: PathBuf,
     path: PathBuf,
-    ephemeral: bool,
     clean_mode: CleanMode,
-    _lock: Option<File>,
+    lock: Option<SlotLock>,
 }
 
 impl WorktreeLease {
@@ -69,7 +78,7 @@ impl Drop for WorktreeLease {
         if points_to_repo {
             return;
         }
-        if self.ephemeral {
+        if self.lock.is_none() {
             let _ = git_cmd(&self.repo)
                 .args(["worktree", "remove", "--force"])
                 .arg(&self.path)
@@ -84,7 +93,7 @@ impl Drop for WorktreeLease {
                 .args(["clean", self.clean_mode.clean_flag()])
                 .output();
         }
-        // `_lock` drops here, after cleanup finishes.
+        // The slot lock drops after cleanup, including on early returns.
     }
 }
 
@@ -270,14 +279,14 @@ pub fn acquire_slot_in(
         };
         match file.try_lock() {
             Ok(()) => {
+                let lock = SlotLock(file);
                 let slot_path = pool_root.join(format!("kantei-{kind}-slot-{slot}"));
                 prepare_reusable_worktree(&repo_canon, &slot_path, sha, clean_mode)?;
                 return Ok(WorktreeLease {
                     repo: repo_canon,
                     path: slot_path,
-                    ephemeral: false,
                     clean_mode,
-                    _lock: Some(file),
+                    lock: Some(lock),
                 });
             }
             Err(TryLockError::WouldBlock) => continue,
@@ -306,9 +315,8 @@ fn acquire_ephemeral_in(
     Ok(WorktreeLease {
         repo: repo_canon.to_path_buf(),
         path: wt_path,
-        ephemeral: true,
         clean_mode,
-        _lock: None,
+        lock: None,
     })
 }
 
@@ -329,9 +337,9 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), ".worktrees/\n.cache-dir/\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
+            let out = git_cmd(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
                 .unwrap();
@@ -412,21 +420,30 @@ mod tests {
         let (repo, sha1, sha2) = make_temp_repo("remove-ignored");
         let pool_root = repo.join(".worktrees");
 
-        let first_path = {
-            let lease = acquire_slot_in(
-                &repo,
-                &pool_root,
-                "repro-head",
-                &sha1,
-                CleanMode::RemoveIgnored,
-            )
-            .unwrap();
-            std::fs::create_dir_all(lease.path().join(".cache-dir")).unwrap();
-            std::fs::write(lease.path().join(".cache-dir/stale-runner"), "old").unwrap();
-            lease.path().to_path_buf()
-        };
+        let first_path = pool_root.join("kantei-repro-head-slot-0");
+        let cache = first_path.join(".cache-dir");
+        let stale = cache.join("stale-runner");
 
-        assert!(!first_path.join(".cache-dir/stale-runner").exists());
+        let lease = acquire_slot_in(
+            &repo,
+            &pool_root,
+            "repro-head",
+            &sha1,
+            CleanMode::RemoveIgnored,
+        )
+        .unwrap();
+        assert_eq!(lease.path(), first_path);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&stale, "old").unwrap();
+
+        // Model a concurrent fork holding the same open file until exec.
+        let inherited = lease.lock.as_ref().unwrap().0.try_clone().unwrap();
+        drop(lease);
+        assert!(!stale.try_exists().unwrap());
+
+        // Also exercise cleanup on acquisition if a previous run left files behind.
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&stale, "left behind").unwrap();
         let lease2 = acquire_slot_in(
             &repo,
             &pool_root,
@@ -436,7 +453,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lease2.path(), first_path.as_path());
-        assert!(!lease2.path().join(".cache-dir/stale-runner").exists());
+        assert!(!stale.try_exists().unwrap());
+        drop(inherited);
         drop(lease2);
 
         let _ = std::fs::remove_dir_all(&repo);
