@@ -112,6 +112,8 @@ pub fn verify_repro(
     if proposal.test_patch.trim().is_empty() {
         return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::Other, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
     }
+    const MIN_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+    let repro_deadline = Instant::now() + timeout;
     let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let repo = repo.as_path();
     let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
@@ -146,7 +148,6 @@ pub fn verify_repro(
     if let Err(e) = apply_patch(head_guard.path(), &proposal.test_patch) {
         return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::PatchApply, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
-    let repro_start = Instant::now();
     // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
     let patch_targets = extract_patch_test_targets(&proposal.test_patch);
     let Some((cmd_str, narrowed_to_patch)) =
@@ -154,8 +155,18 @@ pub fn verify_repro(
     else {
         return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
+    let head_budget = repro_deadline.saturating_duration_since(Instant::now());
+    if head_budget.is_zero() || (timeout >= MIN_CMD_TIMEOUT && head_budget < MIN_CMD_TIMEOUT) {
+        return ReproOutcome {
+            verified: false,
+            infra_error: true,
+            failure_kind: ReproFailureKind::Timeout,
+            evidence: String::new(),
+            failure_reason: Some("repro timeout budget exhausted before head verification".into()),
+        };
+    }
     let head_container = container_name(run_id, &proposal.finding_id, "head");
-    let head_res = run_test_command(head_guard.path(), &cmd_str, effective_sandbox, sandbox_image, timeout, &head_container);
+    let head_res = run_test_command(head_guard.path(), &cmd_str, effective_sandbox, sandbox_image, head_budget, &head_container);
     if head_res.infra_or_compile_error {
         let reason = match head_res.failure_kind {
             ReproFailureKind::CompileError => {
@@ -163,7 +174,7 @@ pub fn verify_repro(
             }
             ReproFailureKind::Timeout => format!(
                 "repro timed out after {}s on head (exit {})",
-                timeout.as_secs().max(5),
+                head_budget.as_secs().max(5),
                 head_res.exit_code
             ),
             ReproFailureKind::OomKilled => {
@@ -186,6 +197,16 @@ pub fn verify_repro(
     }
     if head_res.exit_code == 0 {
         return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::Other, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
+    }
+    let base_remaining = repro_deadline.saturating_duration_since(Instant::now());
+    if base_remaining.is_zero() || (timeout >= MIN_CMD_TIMEOUT && base_remaining < MIN_CMD_TIMEOUT) {
+        return ReproOutcome {
+            verified: false,
+            infra_error: true,
+            failure_kind: ReproFailureKind::Timeout,
+            evidence: head_res.excerpt,
+            failure_reason: Some("repro timeout budget exhausted before base verification".into()),
+        };
     }
     // Differential check on base: fail closed if base worktree cannot be created (F-003)
     let base_guard = match acquire_repro_worktree(
@@ -234,8 +255,18 @@ pub fn verify_repro(
             };
         }
     } else {
+        let base_cmd_budget = repro_deadline.saturating_duration_since(Instant::now());
+        if base_cmd_budget.is_zero() || (timeout >= MIN_CMD_TIMEOUT && base_cmd_budget < MIN_CMD_TIMEOUT) {
+            return ReproOutcome {
+                verified: false,
+                infra_error: true,
+                failure_kind: ReproFailureKind::Timeout,
+                evidence: head_res.excerpt,
+                failure_reason: Some("repro timeout budget exhausted before base verification".into()),
+            };
+        }
         let base_container = container_name(run_id, &proposal.finding_id, "base");
-        let base_res = run_test_command(base_guard.path(), &cmd_str, effective_sandbox, sandbox_image, timeout, &base_container);
+        let base_res = run_test_command(base_guard.path(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
         if base_res.exit_code == 0 {
             "passed on base".to_string()
         } else if base_res.infra_or_compile_error && !base_res.infra_error {
@@ -271,8 +302,8 @@ pub fn verify_repro(
     // test file/function, verify unpatched head passes the same suite so an unrelated pre-existing
     // test failure cannot forge a blocker.
     if used_inapplicable_new_code && !narrowed_to_patch {
-        let remaining = timeout.saturating_sub(repro_start.elapsed());
-        if remaining.is_zero() {
+        let remaining = repro_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || (timeout >= MIN_CMD_TIMEOUT && remaining < MIN_CMD_TIMEOUT) {
             return ReproOutcome {
                 verified: false,
                 infra_error: true,
@@ -802,6 +833,67 @@ fn has_nonzero_cargo_running(lower: &str) -> bool {
     })
 }
 
+fn run_timeout_command_reaping_pgid(
+    worktree: &Path,
+    secs: &str,
+    cmd_str: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new("timeout");
+    cmd.args(["--kill-after=5", secs, "sh", "-c", cmd_str])
+        .current_dir(worktree)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn()?;
+    let child_pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = child.wait()?;
+    #[cfg(unix)]
+    {
+        // Reap any surviving grandchildren holding stdout/stderr pipes open (e.g. if the
+        // outer `sh` died on SIGTERM before `--kill-after` while a descendant trapped TERM).
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{child_pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child_pid;
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
     let effective_secs = timeout.as_secs().max(5);
     let effective_timeout = Duration::from_secs(effective_secs);
@@ -823,12 +915,29 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             }
             out
         }
-        SandboxMode::Auto | SandboxMode::Worktree => Command::new("timeout").args(["--kill-after=5", &secs, "sh", "-c", cmd_str]).current_dir(worktree).output(),
+        SandboxMode::Auto | SandboxMode::Worktree => {
+            run_timeout_command_reaping_pgid(worktree, &secs, cmd_str)
+        }
     };
     let elapsed = cmd_start.elapsed();
     match output {
         Ok(out) => {
-            let code = out.status.code().unwrap_or(1);
+            let signal: Option<i32> = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    out.status.signal()
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            };
+            let code = out
+                .status
+                .code()
+                .unwrap_or_else(|| signal.map(|s| 128 + s).unwrap_or(1));
+            let killed_by_term_or_kill = matches!(signal, Some(9 | 15));
             let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let lower = combined.to_ascii_lowercase();
@@ -867,6 +976,7 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
                 || lower.contains("ran 0 tests")
                 || lower.contains("no test files found");
             let infra_error = oom_killed
+                || killed_by_term_or_kill
                 || code == 124
                 || code == 126
                 || code == 127
@@ -880,11 +990,11 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             let failure_kind = if oom_killed {
                 ReproFailureKind::OomKilled
             } else if code == 124
-                || (code == 137
+                || ((code == 137 || killed_by_term_or_kill)
                     && elapsed >= effective_timeout.saturating_sub(Duration::from_millis(500)))
             {
                 ReproFailureKind::Timeout
-            } else if code == 137 {
+            } else if code == 137 || signal == Some(9) {
                 ReproFailureKind::OomKilled
             } else if compile_error && !infra_error {
                 ReproFailureKind::CompileError
@@ -1558,6 +1668,112 @@ new file mode 100644
         let reason = outcome.failure_reason.unwrap_or_default();
         assert!(reason.starts_with("repro failed to compile on head"), "reason={reason}");
         assert!(!outcome.evidence.is_empty(), "compile excerpt must be preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_forced_sigkill_timeout_and_verify_repro_deadline_before_base() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-forced-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Real GNU timeout --kill-after=5 killing a SIGTERM-ignoring process via SIGKILL
+        let forced = run_test_command(
+            &dir,
+            "trap \"\" TERM; while true; do sleep 1; done",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(5),
+            "test-forced-sigkill",
+        );
+        assert_eq!(forced.failure_kind, ReproFailureKind::Timeout);
+        assert!(forced.infra_error);
+        assert!(forced.infra_or_compile_error);
+        assert_eq!(forced.exit_code, 137);
+
+        // 1b. Grandchild trapping SIGTERM must also be reaped after `timeout` exits 124 (no pipe hang)
+        let nested_forced = run_test_command(
+            &dir,
+            "sh -c 'trap \"\" TERM; while true; do sleep 1; done'",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(5),
+            "test-nested-sigkill",
+        );
+        assert_eq!(nested_forced.failure_kind, ReproFailureKind::Timeout);
+        assert!(nested_forced.infra_error);
+        assert!(nested_forced.infra_or_compile_error);
+        assert_eq!(nested_forced.exit_code, 124);
+
+        // 2. verify_repro aborts before starting base when head consumes the deadline budget
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Kantei Test"]);
+        git(&["config", "user.email", "test@kantei.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join(".gitignore"), ".worktrees/\n").unwrap();
+        std::fs::write(repo.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        std::fs::write(repo.join("src/math.go"), "package src\nfunc Slow() bool { return true }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("src/math.go"), "package src\nfunc Slow() bool { return false }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let slow_fail_patch = concat!(
+            "diff --git a/src/math_test.go b/src/math_test.go\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/math_test.go\n",
+            "@@ -0,0 +1,4 @@\n",
+            "+package src\n",
+            "+import (\"testing\"; \"time\")\n",
+            "+func TestReproSlow(t *testing.T) { time.Sleep(2500 * time.Millisecond); if !Slow() { t.Fatal(\"boom\") } }\n",
+            "+\n",
+        );
+        // With timeout=7s, head takes ~2.5-3s (<5s left), so base would overrun if started.
+        let outcome = verify_repro(
+            &repo,
+            &base_sha,
+            &head_sha,
+            &ReproProposal {
+                finding_id: "C-DEADLINE".to_string(),
+                target_file: "src/math.go".to_string(),
+                target_lines: [2, 2],
+                base_target_file: None,
+                test_patch: slow_fail_patch.to_string(),
+            },
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(7),
+            None,
+        );
+        assert!(!outcome.verified);
+        assert!(outcome.infra_error);
+        assert_eq!(outcome.failure_kind, ReproFailureKind::Timeout);
+        let reason = outcome.failure_reason.unwrap_or_default();
+        assert!(reason.contains("before base verification"), "reason={reason}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

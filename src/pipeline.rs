@@ -739,7 +739,57 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
                 });
                 open_fence = None;
             }
-        } else if let Some(after_ticks) = trimmed.strip_prefix("```") {
+        } else if trimmed.starts_with("```")
+            && let Some(tick_rel) = raw_line.find("```")
+        {
+            let after_ticks_start = line_start + tick_rel + 3;
+            let after_ticks = s[after_ticks_start..line_end].trim_end_matches(['\r', '\n']);
+            if let Some(before_close) = after_ticks.trim_end().strip_suffix("```") {
+                let trimmed_body = before_close.trim_start();
+                let (is_json, rest) = if trimmed_body.len() >= 4
+                    && trimmed_body[..4].eq_ignore_ascii_case("json")
+                    && trimmed_body
+                        .as_bytes()
+                        .get(4)
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+                {
+                    (true, trimmed_body[4..].trim())
+                } else {
+                    (false, trimmed_body.trim())
+                };
+                if rest.starts_with('{') && rest.ends_with('}') {
+                    fences.push(FenceSpan {
+                        start: line_start,
+                        end: line_end,
+                        is_json,
+                        inner: rest,
+                    });
+                    continue;
+                }
+            }
+
+            let trimmed_after = after_ticks.trim_start();
+            if trimmed_after.len() >= 4
+                && trimmed_after[..4].eq_ignore_ascii_case("json")
+                && trimmed_after
+                    .as_bytes()
+                    .get(4)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+            {
+                let after_tag = trimmed_after[4..].trim_start();
+                if after_tag.starts_with('{') {
+                    let content_start =
+                        after_ticks_start + (after_ticks.len() - after_tag.len());
+                    open_fence = Some((line_start, true, content_start));
+                    continue;
+                }
+            } else if trimmed_after.starts_with('{') {
+                let content_start =
+                    after_ticks_start + (after_ticks.len() - trimmed_after.len());
+                open_fence = Some((line_start, false, content_start));
+                continue;
+            }
+
             let info = after_ticks.trim();
             if !info.contains('`') {
                 open_fence = Some((line_start, info.eq_ignore_ascii_case("json"), line_end));
@@ -2741,29 +2791,42 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         let kagami_r = rctx.kagami.clone();
                         let repro_budget = run_deadline
                             .saturating_duration_since(std::time::Instant::now())
+                            .saturating_sub(Duration::from_secs(5))
                             .min(Duration::from_secs(90));
-                        let mut outcome = match tokio::task::spawn_blocking(move || {
-                            repro::verify_repro(
-                                &repo_r,
-                                &bsha,
-                                &hsha,
-                                &proposal,
-                                sandbox,
-                                &sb_img,
-                                repro_budget,
-                                Some(&kagami_r),
-                            )
-                        })
-                        .await
-                        {
-                            Ok(o) => o,
-                            Err(e) => repro::ReproOutcome {
+                        let mut outcome = if repro_budget < Duration::from_secs(5) {
+                            repro::ReproOutcome {
                                 verified: false,
                                 infra_error: true,
-                                failure_kind: repro::ReproFailureKind::RunnerInfra,
+                                failure_kind: repro::ReproFailureKind::Timeout,
                                 evidence: String::new(),
-                                failure_reason: Some(format!("repro join error: {e}")),
-                            },
+                                failure_reason: Some(
+                                    "repro timeout budget exhausted before head verification".into(),
+                                ),
+                            }
+                        } else {
+                            match tokio::task::spawn_blocking(move || {
+                                repro::verify_repro(
+                                    &repo_r,
+                                    &bsha,
+                                    &hsha,
+                                    &proposal,
+                                    sandbox,
+                                    &sb_img,
+                                    repro_budget,
+                                    Some(&kagami_r),
+                                )
+                            })
+                            .await
+                            {
+                                Ok(o) => o,
+                                Err(e) => repro::ReproOutcome {
+                                    verified: false,
+                                    infra_error: true,
+                                    failure_kind: repro::ReproFailureKind::RunnerInfra,
+                                    evidence: String::new(),
+                                    failure_reason: Some(format!("repro join error: {e}")),
+                                },
+                            }
                         };
                         // Allow one bounded repair turn when git apply fails, compilation fails,
                         // or a repro test hangs/OOMs instead of failing cleanly via assertion.
@@ -2830,6 +2893,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     {
                                         let repro_budget2 = run_deadline
                                             .saturating_duration_since(std::time::Instant::now())
+                                            .saturating_sub(Duration::from_secs(5))
                                             .min(Duration::from_secs(90));
                                         if repro_budget2 >= Duration::from_secs(10) {
                                             let rep_proposal = ReproProposal {
@@ -4070,6 +4134,19 @@ mod tests {
             "```\n",
         );
         assert_eq!(extract_json_object(malformed_fenced), "{broken: true}");
+
+        // 6. Opening-line JSON payload after ```json with separate or same-line closing fence
+        let same_line_open = "```json {\"candidates\":[]}\n```\n";
+        assert_eq!(extract_json_object(same_line_open), "{\"candidates\":[]}");
+
+        let prose_then_same_line = "Done.\n```json {\"bloat_candidates\":[]}\n```\n";
+        assert_eq!(
+            extract_json_object(prose_then_same_line),
+            "{\"bloat_candidates\":[]}"
+        );
+
+        let single_line_fence = "Result: ```json {\"candidates\":[]}```";
+        assert_eq!(extract_json_object(single_line_fence), "{\"candidates\":[]}");
     }
 
     #[test]
