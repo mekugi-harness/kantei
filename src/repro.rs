@@ -243,6 +243,17 @@ pub fn verify_repro(
             kagami,
             "repro patch does not apply on base",
         ) {
+            if repro_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return ReproOutcome {
+                    verified: false,
+                    infra_error: true,
+                    failure_kind: ReproFailureKind::Timeout,
+                    evidence: head_res.excerpt,
+                    failure_reason: Some(
+                        "repro timeout budget exhausted during base applicability check".into(),
+                    ),
+                };
+            }
             used_inapplicable_new_code = true;
             status
         } else {
