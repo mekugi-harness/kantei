@@ -720,6 +720,51 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
         inner: &'a str,
     }
 
+    fn strip_json_fence_tag(s: &str) -> Option<&str> {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 4
+            && bytes[..4].eq_ignore_ascii_case(b"json")
+            && bytes
+                .get(4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+        {
+            Some(&s[4..])
+        } else {
+            None
+        }
+    }
+
+    fn find_closing_backticks_outside_json_string(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'`' && bytes[i..].starts_with(b"```") {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     let mut fences: Vec<FenceSpan<'_>> = Vec::new();
     let mut open_fence: Option<(usize, bool, usize)> = None;
     let mut offset = 0usize;
@@ -744,39 +789,29 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
         {
             let after_ticks_start = line_start + tick_rel + 3;
             let after_ticks = s[after_ticks_start..line_end].trim_end_matches(['\r', '\n']);
-            if let Some(before_close) = after_ticks.trim_end().strip_suffix("```") {
-                let trimmed_body = before_close.trim_start();
-                let (is_json, rest) = if trimmed_body.len() >= 4
-                    && trimmed_body[..4].eq_ignore_ascii_case("json")
-                    && trimmed_body
-                        .as_bytes()
-                        .get(4)
-                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
-                {
-                    (true, trimmed_body[4..].trim())
-                } else {
-                    (false, trimmed_body.trim())
-                };
-                if rest.starts_with('{') && rest.ends_with('}') {
-                    fences.push(FenceSpan {
-                        start: line_start,
-                        end: line_end,
-                        is_json,
-                        inner: rest,
-                    });
-                    continue;
+            if let Some(close_pos) = find_closing_backticks_outside_json_string(after_ticks) {
+                if after_ticks[close_pos + 3..].trim().is_empty() {
+                    let trimmed_body = after_ticks[..close_pos].trim_start();
+                    let (is_json, rest) = if let Some(after_tag) = strip_json_fence_tag(trimmed_body) {
+                        (true, after_tag.trim())
+                    } else {
+                        (false, trimmed_body.trim())
+                    };
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        fences.push(FenceSpan {
+                            start: line_start,
+                            end: line_end,
+                            is_json,
+                            inner: rest,
+                        });
+                    }
                 }
+                continue;
             }
 
             let trimmed_after = after_ticks.trim_start();
-            if trimmed_after.len() >= 4
-                && trimmed_after[..4].eq_ignore_ascii_case("json")
-                && trimmed_after
-                    .as_bytes()
-                    .get(4)
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
-            {
-                let after_tag = trimmed_after[4..].trim_start();
+            if let Some(after_tag_raw) = strip_json_fence_tag(trimmed_after) {
+                let after_tag = after_tag_raw.trim_start();
                 if after_tag.starts_with('{') {
                     let content_start =
                         after_ticks_start + (after_ticks.len() - after_tag.len());
@@ -4147,6 +4182,35 @@ mod tests {
 
         let single_line_fence = "Result: ```json {\"candidates\":[]}```";
         assert_eq!(extract_json_object(single_line_fence), "{\"candidates\":[]}");
+
+        // 7. Unicode fence info strings (both multiline and inline) do not panic
+        let unicode_fences = concat!(
+            "```日本語テスト\nhello\n```\n",
+            "```日本語 {\"x\":1}```\n",
+            "```json\n{\"candidates\":[{\"id\":\"u1\"}]}\n```\n",
+        );
+        assert_eq!(
+            extract_json_object(unicode_fences),
+            "{\"candidates\":[{\"id\":\"u1\"}]}"
+        );
+
+        // 8. Inline JSON examples with trailing prose do not swallow the final fenced JSON
+        let inline_example_then_final = concat!(
+            "```json {\"candidates\":[]}``` is the empty example.\n",
+            "```{\"candidates\":[]}``` is also an example.\n",
+            "```json\n{\"candidates\":[{\"id\":\"real\"}]}\n```\n",
+        );
+        assert_eq!(
+            extract_json_object(inline_example_then_final),
+            "{\"candidates\":[{\"id\":\"real\"}]}"
+        );
+
+        // 9. Opening-line JSON containing triple backticks inside a string literal
+        let opening_line_with_string_ticks = "```json {\"evidence\":\"a```b\"}\n```\n";
+        assert_eq!(
+            extract_json_object(opening_line_with_string_ticks),
+            "{\"evidence\":\"a```b\"}"
+        );
     }
 
     #[test]

@@ -199,7 +199,7 @@ pub fn verify_repro(
         return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::Other, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
     }
     let base_remaining = repro_deadline.saturating_duration_since(Instant::now());
-    if base_remaining.is_zero() || (timeout >= MIN_CMD_TIMEOUT && base_remaining < MIN_CMD_TIMEOUT) {
+    if base_remaining.is_zero() {
         return ReproOutcome {
             verified: false,
             infra_error: true,
@@ -878,7 +878,7 @@ fn run_timeout_command_reaping_pgid(
         // Reap any surviving grandchildren holding stdout/stderr pipes open (e.g. if the
         // outer `sh` died on SIGTERM before `--kill-after` while a descendant trapped TERM).
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{child_pid}")])
+            .args(["-KILL", "--", &format!("-{child_pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1774,6 +1774,51 @@ new file mode 100644
         assert_eq!(outcome.failure_kind, ReproFailureKind::Timeout);
         let reason = outcome.failure_reason.unwrap_or_default();
         assert!(reason.contains("before base verification"), "reason={reason}");
+
+        // 3. New-code repro with <5s remaining still succeeds via base patch non-applicability
+        std::fs::write(
+            repo.join("src/new_only.go"),
+            "package src\nfunc NewOnly() bool { return false }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/new_only_test.go"),
+            "package src\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add new_only"]);
+        let head_new_sha = git(&["rev-parse", "HEAD"]);
+        let new_only_patch = concat!(
+            "diff --git a/src/new_only_test.go b/src/new_only_test.go\n",
+            "--- a/src/new_only_test.go\n",
+            "+++ b/src/new_only_test.go\n",
+            "@@ -1,1 +1,3 @@\n",
+            " package src\n",
+            "+import (\"testing\"; \"time\")\n",
+            "+func TestReproNewOnly(t *testing.T) { time.Sleep(2500 * time.Millisecond); if !NewOnly() { t.Fatal(\"boom\") } }\n",
+        );
+        let new_code_outcome = verify_repro(
+            &repo,
+            &base_sha,
+            &head_new_sha,
+            &ReproProposal {
+                finding_id: "C-NEWCODE".to_string(),
+                target_file: "src/new_only.go".to_string(),
+                target_lines: [2, 2],
+                base_target_file: None,
+                test_patch: new_only_patch.to_string(),
+            },
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(7),
+            None,
+        );
+        assert!(
+            new_code_outcome.verified,
+            "new-code repro should not prematurely time out before checking base applicability: {:?}",
+            new_code_outcome.failure_reason
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
