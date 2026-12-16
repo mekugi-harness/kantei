@@ -679,16 +679,157 @@ fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -
         .join("\n")
 }
 
-fn extract_json_object(raw: &str) -> &str {
+pub(crate) fn extract_json_object(raw: &str) -> &str {
     let s = raw.trim();
-    if let Some(rest) = s.strip_prefix("```json")
-        && let Some(end) = rest.rfind("```")
+    if s.starts_with('{')
+        && s.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
     {
-        return rest[..end].trim();
-    } else if let Some(rest) = s.strip_prefix("```")
-        && let Some(end) = rest.rfind("```")
+        return s;
+    }
+
+    struct FenceSpan<'a> {
+        start: usize,
+        end: usize,
+        is_json: bool,
+        inner: &'a str,
+    }
+
+    let mut fences: Vec<FenceSpan<'_>> = Vec::new();
+    let mut open_fence: Option<(usize, bool, usize)> = None;
+    let mut offset = 0usize;
+    for raw_line in s.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let trimmed = raw_line.trim();
+        if let Some((f_start, is_json, content_start)) = open_fence {
+            if trimmed == "```" {
+                let inner = s[content_start..line_start].trim();
+                fences.push(FenceSpan {
+                    start: f_start,
+                    end: line_end,
+                    is_json,
+                    inner,
+                });
+                open_fence = None;
+            }
+        } else if let Some(after_ticks) = trimmed.strip_prefix("```") {
+            let info = after_ticks.trim();
+            if !info.contains('`') {
+                open_fence = Some((line_start, info.eq_ignore_ascii_case("json"), line_end));
+            }
+        }
+    }
+
+    let is_valid_json_obj = |candidate: &str| {
+        serde_json::from_str::<serde_json::Value>(candidate).is_ok_and(|v| v.is_object())
+    };
+    for fence in fences.iter().rev().filter(|f| f.is_json) {
+        if is_valid_json_obj(fence.inner) {
+            return fence.inner;
+        }
+    }
+    for fence in fences.iter().rev().filter(|f| !f.is_json) {
+        if is_valid_json_obj(fence.inner) {
+            return fence.inner;
+        }
+    }
+
+    // Scan unfenced regions for balanced JSON objects (ignoring braces inside JSON strings).
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut fence_idx = 0usize;
+    let mut failed_parses = 0usize;
+    let mut last_non_empty: Option<&str> = None;
+    let mut last_any: Option<&str> = None;
+
+    while idx < bytes.len() {
+        while fence_idx < fences.len() && idx >= fences[fence_idx].end {
+            fence_idx += 1;
+        }
+        if fence_idx < fences.len() && idx >= fences[fence_idx].start && idx < fences[fence_idx].end {
+            idx = fences[fence_idx].end;
+            continue;
+        }
+        if bytes[idx] != b'{' {
+            idx += 1;
+            continue;
+        }
+        // Skip prose/code blocks such as `{ ends = append(...) }` before running a full scan.
+        let mut probe = idx + 1;
+        while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t' | b'\r' | b'\n') {
+            probe += 1;
+        }
+        if probe >= bytes.len() || !matches!(bytes[probe], b'"' | b'}') {
+            idx += 1;
+            continue;
+        }
+
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut end_pos = None;
+        let mut j = idx;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_pos = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+
+        if let Some(end) = end_pos {
+            let candidate = &s[idx..=end];
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(candidate)
+            {
+                if map.is_empty() {
+                    last_any = Some(candidate);
+                } else {
+                    last_non_empty = Some(candidate);
+                }
+                idx = end + 1;
+                continue;
+            }
+            failed_parses += 1;
+            if failed_parses >= 64 {
+                break;
+            }
+        }
+        idx += 1;
+    }
+
+    if let Some(found) = last_non_empty.or(last_any) {
+        return found;
+    }
+
+    if let Some(fence) = fences
+        .iter()
+        .rev()
+        .find(|f| f.is_json)
+        .or_else(|| fences.last())
     {
-        return rest[..end].trim();
+        return fence.inner;
     }
     if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}'))
         && end > start
@@ -3829,5 +3970,55 @@ mod tests {
             evaluate_diff_preflight_guard(&overflow_plan, &files[2..], None, false).unwrap_err();
         assert!(no_deletions.0.contains("0 deleted, 3 non-deleted file(s)"));
         assert!(evaluate_diff_preflight_guard(&overflow_plan, &files, None, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_extract_json_object_handles_prose_braces_and_fences() {
+        // 1. Go loop braces in leading prose before a ```json fence
+        let go_prose_fenced = concat!(
+            "The `for x := b.start; x < b.end; x += b.interval { ends = append(ends, x+b.interval) }` loop is clean.\n\n",
+            "```json\n",
+            "{\"bloat_candidates\":[]}\n",
+            "```\n",
+        );
+        assert_eq!(extract_json_object(go_prose_fenced), "{\"bloat_candidates\":[]}");
+
+        // 2. Multiple fences: ```go followed by ```json
+        let multi_fence = concat!(
+            "Checked this snippet:\n```go\nfunc foo() { return }\n```\n",
+            "Result:\n```json\n{\"candidates\":[{\"id\":\"1\"}]}\n```\n",
+            "Trailing note with struct{}.\n",
+        );
+        assert_eq!(
+            extract_json_object(multi_fence),
+            "{\"candidates\":[{\"id\":\"1\"}]}"
+        );
+
+        // 3. Unfenced prose with unclosed '{' and trailing '}' around valid JSON object
+        let unfenced = "Note: `{ unclosed` and `x` before {\"decision\":\"survived\",\"notes\":\"a } b\"} and trailing }.";
+        assert_eq!(
+            extract_json_object(unfenced),
+            "{\"decision\":\"survived\",\"notes\":\"a } b\"}"
+        );
+
+        // 4. JSON string containing escaped newlines and triple backticks inside a fenced block
+        let escaped_backticks = concat!(
+            "Summary first:\n```json\n",
+            "{\"evidence\":\"line1\\n```\\nline2\"}\n",
+            "```\n",
+        );
+        assert_eq!(
+            extract_json_object(escaped_backticks),
+            "{\"evidence\":\"line1\\n```\\nline2\"}"
+        );
+
+        // 5. Malformed JSON inside ```json fence preceded by prose with `{x}` returns fenced body
+        let malformed_fenced = concat!(
+            "Prose mentioning `{x}` before broken block:\n",
+            "```json\n",
+            "{broken: true}\n",
+            "```\n",
+        );
+        assert_eq!(extract_json_object(malformed_fenced), "{broken: true}");
     }
 }

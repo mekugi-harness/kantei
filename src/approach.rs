@@ -6,6 +6,7 @@ use crate::config::{
 };
 use crate::git;
 use crate::kagami::ChangedBoundarySummary;
+use crate::pipeline::extract_json_object;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
     ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
@@ -863,25 +864,6 @@ fn stage_b_schema() -> Value {
             }
         }
     })
-}
-
-fn extract_json_object(raw: &str) -> &str {
-    let s = raw.trim();
-    if let Some(rest) = s.strip_prefix("\x60\x60\x60json")
-        && let Some(end) = rest.rfind("\x60\x60\x60")
-    {
-        return rest[..end].trim();
-    } else if let Some(rest) = s.strip_prefix("\x60\x60\x60")
-        && let Some(end) = rest.rfind("\x60\x60\x60")
-    {
-        return rest[..end].trim();
-    }
-    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}'))
-        && end > start
-    {
-        return &s[start..=end];
-    }
-    s
 }
 
 #[allow(clippy::too_many_arguments)]
