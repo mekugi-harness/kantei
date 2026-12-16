@@ -23,10 +23,23 @@ pub struct ReproProposal {
     pub test_patch: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReproFailureKind {
+    #[default]
+    Other,
+    PatchApply,
+    CompileError,
+    Timeout,
+    OomKilled,
+    NoTestsExecuted,
+    RunnerInfra,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReproOutcome {
     pub verified: bool,
     pub infra_error: bool,
+    pub failure_kind: ReproFailureKind,
     pub evidence: String,
     pub failure_reason: Option<String>,
 }
@@ -97,7 +110,7 @@ pub fn verify_repro(
     kagami: Option<&KagamiIndex>,
 ) -> ReproOutcome {
     if proposal.test_patch.trim().is_empty() {
-        return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
+        return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::Other, evidence: String::new(), failure_reason: Some("empty test_patch".into()) };
     }
     let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let repo = repo.as_path();
@@ -115,13 +128,14 @@ pub fn verify_repro(
         head_sha,
     ) {
         Ok(g) => g,
-        Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
+        Err(e) => return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
     };
     let uninit_head_submodules = try_hydrate_submodules_offline(repo, head_guard.path());
     if !uninit_head_submodules.is_empty() {
         return ReproOutcome {
             verified: false,
             infra_error: false,
+            failure_kind: ReproFailureKind::Other,
             evidence: String::new(),
             failure_reason: Some(format!(
                 "repro skipped: uninitialized submodule(s) in head worktree ({}); run `git submodule update --init` in the repository",
@@ -130,7 +144,7 @@ pub fn verify_repro(
         };
     }
     if let Err(e) = apply_patch(head_guard.path(), &proposal.test_patch) {
-        return ReproOutcome { verified: false, infra_error: false, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
+        return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::PatchApply, evidence: String::new(), failure_reason: Some(format!("apply repro patch on head: {e}")) };
     }
     let repro_start = Instant::now();
     // Security: always use host-discovered test command, never an arbitrary model-supplied shell command
@@ -138,15 +152,40 @@ pub fn verify_repro(
     let Some((cmd_str, narrowed_to_patch)) =
         discover_targeted_test_cmd_for_patch(head_guard.path(), &proposal.target_file, &patch_targets)
     else {
-        return ReproOutcome { verified: false, infra_error: true, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
+        return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: String::new(), failure_reason: Some("could not discover targeted test command".into()) };
     };
     let head_container = container_name(run_id, &proposal.finding_id, "head");
     let head_res = run_test_command(head_guard.path(), &cmd_str, effective_sandbox, sandbox_image, timeout, &head_container);
     if head_res.infra_or_compile_error {
-        return ReproOutcome { verified: false, infra_error: head_res.infra_error, evidence: head_res.excerpt, failure_reason: Some("repro failed to compile or hit infra/timeout/OOM error on head".into()) };
+        let reason = match head_res.failure_kind {
+            ReproFailureKind::CompileError => {
+                format!("repro failed to compile on head (exit {})", head_res.exit_code)
+            }
+            ReproFailureKind::Timeout => format!(
+                "repro timed out after {}s on head (exit {})",
+                timeout.as_secs().max(5),
+                head_res.exit_code
+            ),
+            ReproFailureKind::OomKilled => {
+                format!("repro killed by OOM/SIGKILL on head (exit {})", head_res.exit_code)
+            }
+            ReproFailureKind::NoTestsExecuted => {
+                format!("repro executed no tests on head (exit {})", head_res.exit_code)
+            }
+            ReproFailureKind::RunnerInfra | ReproFailureKind::Other | ReproFailureKind::PatchApply => {
+                format!("repro test runner infra error on head (exit {})", head_res.exit_code)
+            }
+        };
+        return ReproOutcome {
+            verified: false,
+            infra_error: head_res.infra_error,
+            failure_kind: head_res.failure_kind,
+            evidence: head_res.excerpt,
+            failure_reason: Some(reason),
+        };
     }
     if head_res.exit_code == 0 {
-        return ReproOutcome { verified: false, infra_error: false, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
+        return ReproOutcome { verified: false, infra_error: false, failure_kind: ReproFailureKind::Other, evidence: head_res.excerpt, failure_reason: Some("repro test passed on head (bug not reproduced)".into()) };
     }
     // Differential check on base: fail closed if base worktree cannot be created (F-003)
     let base_guard = match acquire_repro_worktree(
@@ -159,13 +198,14 @@ pub fn verify_repro(
         base_sha,
     ) {
         Ok(g) => g,
-        Err(e) => return ReproOutcome { verified: false, infra_error: true, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
+        Err(e) => return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
     let uninit_base_submodules = try_hydrate_submodules_offline(repo, base_guard.path());
     if !uninit_base_submodules.is_empty() {
         return ReproOutcome {
             verified: false,
             infra_error: false,
+            failure_kind: ReproFailureKind::Other,
             evidence: head_res.excerpt,
             failure_reason: Some(format!(
                 "repro skipped on base: uninitialized submodule(s) in base worktree ({}); run `git submodule update --init` in the repository",
@@ -188,6 +228,7 @@ pub fn verify_repro(
             return ReproOutcome {
                 verified: false,
                 infra_error: false,
+                failure_kind: ReproFailureKind::PatchApply,
                 evidence: head_res.excerpt,
                 failure_reason: Some(format!("repro patch did not apply on base where target symbol exists: {apply_err}")),
             };
@@ -211,6 +252,7 @@ pub fn verify_repro(
                 return ReproOutcome {
                     verified: false,
                     infra_error: base_res.infra_error,
+                    failure_kind: base_res.failure_kind,
                     evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
                     failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
                 };
@@ -219,6 +261,7 @@ pub fn verify_repro(
             return ReproOutcome {
                 verified: false,
                 infra_error: base_res.infra_error,
+                failure_kind: base_res.failure_kind,
                 evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
                 failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
             };
@@ -233,6 +276,7 @@ pub fn verify_repro(
             return ReproOutcome {
                 verified: false,
                 infra_error: true,
+                failure_kind: ReproFailureKind::Timeout,
                 evidence: head_res.excerpt,
                 failure_reason: Some(
                     "repro timeout budget exhausted before clean-head verification".into(),
@@ -262,6 +306,7 @@ pub fn verify_repro(
             return ReproOutcome {
                 verified: false,
                 infra_error: unpatched_res.infra_error,
+                failure_kind: unpatched_res.failure_kind,
                 evidence: format!("PATCHED HEAD:\n{}\nUNPATCHED HEAD:\n{}", head_res.excerpt, unpatched_res.excerpt),
                 failure_reason: Some(
                     "suite already failed on unpatched head; cannot confirm repro test caused the failure".into(),
@@ -272,6 +317,7 @@ pub fn verify_repro(
     ReproOutcome {
         verified: true,
         infra_error: false,
+        failure_kind: ReproFailureKind::Other,
         evidence: format!("cmd: {cmd_str}\nhead: FAILED (exit {})\nbase: {base_status}\nexcerpt:\n{}", head_res.exit_code, head_res.excerpt),
         failure_reason: None,
     }
@@ -731,7 +777,13 @@ fn parse_cargo_pkg_name(cargo_toml: &Path) -> Option<String> {
 
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
-struct CmdRunResult { exit_code: i32, excerpt: String, infra_or_compile_error: bool, infra_error: bool }
+struct CmdRunResult {
+    exit_code: i32,
+    excerpt: String,
+    infra_or_compile_error: bool,
+    infra_error: bool,
+    failure_kind: ReproFailureKind,
+}
 
 fn has_nonzero_cargo_running(lower: &str) -> bool {
     lower.lines().any(|line| {
@@ -751,8 +803,11 @@ fn has_nonzero_cargo_running(lower: &str) -> bool {
 }
 
 fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
-    let secs = timeout.as_secs().max(5).to_string();
+    let effective_secs = timeout.as_secs().max(5);
+    let effective_timeout = Duration::from_secs(effective_secs);
+    let secs = effective_secs.to_string();
     let mut oom_killed = false;
+    let cmd_start = Instant::now();
     let output = match sandbox {
         SandboxMode::Container => {
             let _guard = ContainerGuard(container_name.to_string());
@@ -770,6 +825,7 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
         }
         SandboxMode::Auto | SandboxMode::Worktree => Command::new("timeout").args(["--kill-after=5", &secs, "sh", "-c", cmd_str]).current_dir(worktree).output(),
     };
+    let elapsed = cmd_start.elapsed();
     match output {
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
@@ -821,9 +877,27 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
                 || no_tests_executed
                 || lower.contains("command not found")
                 || lower.contains("no such file or directory");
-            CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error }
+            let failure_kind = if oom_killed {
+                ReproFailureKind::OomKilled
+            } else if code == 124
+                || (code == 137
+                    && elapsed >= effective_timeout.saturating_sub(Duration::from_millis(500)))
+            {
+                ReproFailureKind::Timeout
+            } else if code == 137 {
+                ReproFailureKind::OomKilled
+            } else if compile_error && !infra_error {
+                ReproFailureKind::CompileError
+            } else if no_tests_executed {
+                ReproFailureKind::NoTestsExecuted
+            } else if infra_error {
+                ReproFailureKind::RunnerInfra
+            } else {
+                ReproFailureKind::Other
+            };
+            CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error, failure_kind }
         }
-        Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true },
+        Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra },
     }
 }
 
@@ -1362,5 +1436,129 @@ new file mode 100644
         assert!(reason.contains("wiki"), "reason={reason}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_run_test_command_and_verify_repro_classify_failures_specifically() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-classify-kinds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let compile = run_test_command(
+            &dir,
+            "sh -c 'echo \"FAIL demo/pkg [build failed]\" >&2; exit 2'",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-classify-compile",
+        );
+        assert_eq!(compile.failure_kind, ReproFailureKind::CompileError);
+        assert!(compile.infra_or_compile_error);
+        assert!(!compile.infra_error);
+
+        let timed_out = run_test_command(
+            &dir,
+            "sh -c 'echo \"still running\"; exit 124'",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-classify-timeout",
+        );
+        assert_eq!(timed_out.failure_kind, ReproFailureKind::Timeout);
+        assert!(timed_out.infra_or_compile_error);
+        assert!(timed_out.infra_error);
+
+        let oom = run_test_command(
+            &dir,
+            "sh -c 'echo \"fatal error: runtime: out of memory\"; exit 137'",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-classify-oom",
+        );
+        assert_eq!(oom.failure_kind, ReproFailureKind::OomKilled);
+        assert!(oom.infra_or_compile_error);
+        assert!(oom.infra_error);
+
+        let empty = run_test_command(
+            &dir,
+            "sh -c 'echo \"testing: warning: no tests to run\nno tests ran\"'",
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(10),
+            "test-classify-empty",
+        );
+        assert_eq!(empty.failure_kind, ReproFailureKind::NoTestsExecuted);
+        assert!(empty.infra_or_compile_error);
+        assert!(empty.infra_error);
+
+        // End-to-end verify_repro returns specific compile failure reason & preserves excerpt
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Kantei Test"]);
+        git(&["config", "user.email", "test@kantei.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join(".gitignore"), ".worktrees/\n").unwrap();
+        std::fs::write(repo.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        std::fs::write(repo.join("src/math.go"), "package src\nfunc Add(a, b int) int { return a + b }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("src/math.go"), "package src\nfunc Add(a, b int) int { return a + b + 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let bad_compile_patch = concat!(
+            "diff --git a/src/math_test.go b/src/math_test.go\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/math_test.go\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+package src\n",
+            "+import \"testing\"\n",
+            "+func TestReproCompileErr(t *testing.T) { undefinedSymbol() }\n",
+        );
+        let outcome = verify_repro(
+            &repo,
+            &base_sha,
+            &head_sha,
+            &ReproProposal {
+                finding_id: "C-001".to_string(),
+                target_file: "src/math.go".to_string(),
+                target_lines: [2, 2],
+                base_target_file: None,
+                test_patch: bad_compile_patch.to_string(),
+            },
+            SandboxMode::Worktree,
+            "",
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(!outcome.verified);
+        assert!(!outcome.infra_error, "compile error must not set infra_error");
+        assert_eq!(outcome.failure_kind, ReproFailureKind::CompileError);
+        let reason = outcome.failure_reason.unwrap_or_default();
+        assert!(reason.starts_with("repro failed to compile on head"), "reason={reason}");
+        assert!(!outcome.evidence.is_empty(), "compile excerpt must be preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -662,6 +662,31 @@ fn verify_reachability_trace(
     ("reachability_trace".to_string(), false, evidence, None)
 }
 
+fn format_repro_failure_note(reason: &str, evidence: &str) -> String {
+    let tail_lines: Vec<&str> = evidence
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail_lines.is_empty() {
+        return reason.to_string();
+    }
+    let joined = tail_lines.join(" | ");
+    const MAX_LEN: usize = 320;
+    let snippet = match joined.char_indices().nth(MAX_LEN) {
+        Some((idx, _)) => format!("{}...", &joined[..idx]),
+        None => joined,
+    };
+    format!("{reason}; output: {snippet}")
+}
+
 fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
     files
         .iter()
@@ -2735,20 +2760,26 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             Err(e) => repro::ReproOutcome {
                                 verified: false,
                                 infra_error: true,
+                                failure_kind: repro::ReproFailureKind::RunnerInfra,
                                 evidence: String::new(),
                                 failure_reason: Some(format!("repro join error: {e}")),
                             },
                         };
-                        // Allow one bounded repair turn when git apply fails on a malformed patch
+                        // Allow one bounded repair turn when git apply fails, compilation fails,
+                        // or a repro test hangs/OOMs instead of failing cleanly via assertion.
                         if !outcome.verified
-                            && !outcome.infra_error
-                            && let Some(ref patch_err) = outcome.failure_reason
-                            && patch_err.starts_with("apply repro patch on head:")
+                            && matches!(
+                                outcome.failure_kind,
+                                repro::ReproFailureKind::PatchApply
+                                    | repro::ReproFailureKind::CompileError
+                                    | repro::ReproFailureKind::Timeout
+                                    | repro::ReproFailureKind::OomKilled
+                            )
                         {
                             let repair_rem_ms = run_deadline
                                 .saturating_duration_since(std::time::Instant::now())
                                 .as_millis() as u64;
-                            if repair_rem_ms >= 15_000
+                            if repair_rem_ms >= 20_000
                                 && let Ok(_repair_permit) = l_sem.clone().acquire_owned().await
                             {
                                 let repair_cfg = StageConfig {
@@ -2760,10 +2791,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     timeout_ms: repair_rem_ms.min(60_000),
                                     initial_turn_state: out.turn_state.clone(),
                                 };
-                                let repair_input = format!(
-                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{patch_err}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
-                                    cand.file, cand.lines[0], parsed.test_patch
-                                );
+                                let failure_summary = outcome
+                                    .failure_reason
+                                    .as_deref()
+                                    .unwrap_or("repro failed on head");
+                                let repair_input = match outcome.failure_kind {
+                                    repro::ReproFailureKind::PatchApply => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], parsed.test_patch
+                                    ),
+                                    repro::ReproFailureKind::CompileError => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile on head ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                    ),
+                                    repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) triggered an external runner timeout or OOM kill ({failure_summary}). Kantei rejects external timeouts and OOM kills as unverified_repro.\n\nTest output:\n{}\n\nPrevious test_patch:\n{}\n\nRewrite test_patch so the test fails cleanly and quickly (<5s) via an assertion, panic, or short in-test watchdog timeout / bounded check instead of hanging or exhausting memory. Return ONLY a corrected raw JSON object matching the Falsifier schema.\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                    ),
+                                    _ => unreachable!(),
+                                };
                                 if let Ok(rep_out) = runner::run_stage(
                                     &repair_cfg,
                                     Arc::clone(&rctx),
@@ -2782,36 +2828,38 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     ) && rep_parsed.decision == "survived"
                                         && !rep_parsed.test_patch.trim().is_empty()
                                     {
-                                        let rep_proposal = ReproProposal {
-                                            finding_id: format!("C-{:03}", cand_idx + 1),
-                                            target_file: cand.file.clone(),
-                                            target_lines: cand.lines,
-                                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                            test_patch: rep_parsed.test_patch,
-                                        };
-                                        let repo_r2 = repo_c.clone();
-                                        let bsha2 = base_sha_c.clone();
-                                        let hsha2 = head_sha_c.clone();
-                                        let sb_img2 = sandbox_image.clone();
-                                        let kagami_r2 = rctx.kagami.clone();
                                         let repro_budget2 = run_deadline
                                             .saturating_duration_since(std::time::Instant::now())
                                             .min(Duration::from_secs(90));
-                                        if let Ok(o2) = tokio::task::spawn_blocking(move || {
-                                            repro::verify_repro(
-                                                &repo_r2,
-                                                &bsha2,
-                                                &hsha2,
-                                                &rep_proposal,
-                                                sandbox,
-                                                &sb_img2,
-                                                repro_budget2,
-                                                Some(&kagami_r2),
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            outcome = o2;
+                                        if repro_budget2 >= Duration::from_secs(10) {
+                                            let rep_proposal = ReproProposal {
+                                                finding_id: format!("C-{:03}", cand_idx + 1),
+                                                target_file: cand.file.clone(),
+                                                target_lines: cand.lines,
+                                                base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                                test_patch: rep_parsed.test_patch,
+                                            };
+                                            let repo_r2 = repo_c.clone();
+                                            let bsha2 = base_sha_c.clone();
+                                            let hsha2 = head_sha_c.clone();
+                                            let sb_img2 = sandbox_image.clone();
+                                            let kagami_r2 = rctx.kagami.clone();
+                                            if let Ok(o2) = tokio::task::spawn_blocking(move || {
+                                                repro::verify_repro(
+                                                    &repo_r2,
+                                                    &bsha2,
+                                                    &hsha2,
+                                                    &rep_proposal,
+                                                    sandbox,
+                                                    &sb_img2,
+                                                    repro_budget2,
+                                                    Some(&kagami_r2),
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                outcome = o2;
+                                            }
                                         }
                                     }
                                 }
@@ -2820,22 +2868,24 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         if outcome.verified {
                             ("repro_test".to_string(), true, outcome.evidence, None)
                         } else {
+                            let base_reason = outcome
+                                .failure_reason
+                                .as_deref()
+                                .unwrap_or("repro failed");
+                            let note = format_repro_failure_note(base_reason, &outcome.evidence);
                             if outcome.infra_error {
                                 task_err = true;
                                 task_diags.push(StageDiagnostic::new(
                                     format!("repro_{cand_idx}"),
                                     "error",
-                                    outcome
-                                        .failure_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "repro infra error".to_string()),
+                                    note.clone(),
                                 ));
                             }
                             (
                                 "repro_test".to_string(),
                                 false,
                                 outcome.evidence,
-                                Some(outcome.failure_reason.unwrap_or_else(|| "repro failed".to_string())),
+                                Some(note),
                             )
                         }
                     }
@@ -4020,5 +4070,27 @@ mod tests {
             "```\n",
         );
         assert_eq!(extract_json_object(malformed_fenced), "{broken: true}");
+    }
+
+    #[test]
+    fn test_format_repro_failure_note_preserves_and_truncates_tail() {
+        assert_eq!(
+            format_repro_failure_note("repro failed", "   \n  "),
+            "repro failed"
+        );
+        assert_eq!(
+            format_repro_failure_note(
+                "repro timed out after 90s on head (exit 124)",
+                "l1\nl2\n  l3 \n\nl4\nl5\nl6\n"
+            ),
+            "repro timed out after 90s on head (exit 124); output: l3 | l4 | l5 | l6"
+        );
+        let long_utf8 = "é".repeat(400);
+        let formatted = format_repro_failure_note("repro compile error", &long_utf8);
+        assert!(formatted.starts_with("repro compile error; output: "));
+        assert!(formatted.ends_with("..."));
+        let expected_prefix = "repro compile error; output: ";
+        let suffix = &formatted[expected_prefix.len()..];
+        assert_eq!(suffix.chars().count(), 323); // 320 chars + "..."
     }
 }
