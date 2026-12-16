@@ -662,6 +662,31 @@ fn verify_reachability_trace(
     ("reachability_trace".to_string(), false, evidence, None)
 }
 
+fn format_repro_failure_note(reason: &str, evidence: &str) -> String {
+    let tail_lines: Vec<&str> = evidence
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail_lines.is_empty() {
+        return reason.to_string();
+    }
+    let joined = tail_lines.join(" | ");
+    const MAX_LEN: usize = 320;
+    let snippet = match joined.char_indices().nth(MAX_LEN) {
+        Some((idx, _)) => format!("{}...", &joined[..idx]),
+        None => joined,
+    };
+    format!("{reason}; output: {snippet}")
+}
+
 fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -> String {
     files
         .iter()
@@ -679,16 +704,242 @@ fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -
         .join("\n")
 }
 
-fn extract_json_object(raw: &str) -> &str {
+pub(crate) fn extract_json_object(raw: &str) -> &str {
     let s = raw.trim();
-    if let Some(rest) = s.strip_prefix("```json")
-        && let Some(end) = rest.rfind("```")
+    if s.starts_with('{')
+        && s.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
     {
-        return rest[..end].trim();
-    } else if let Some(rest) = s.strip_prefix("```")
-        && let Some(end) = rest.rfind("```")
+        return s;
+    }
+
+    struct FenceSpan<'a> {
+        start: usize,
+        end: usize,
+        is_json: bool,
+        inner: &'a str,
+    }
+
+    fn strip_json_fence_tag(s: &str) -> Option<&str> {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 4
+            && bytes[..4].eq_ignore_ascii_case(b"json")
+            && bytes
+                .get(4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+        {
+            Some(&s[4..])
+        } else {
+            None
+        }
+    }
+
+    fn find_closing_backticks_outside_json_string(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'`' && bytes[i..].starts_with(b"```") {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let mut fences: Vec<FenceSpan<'_>> = Vec::new();
+    let mut open_fence: Option<(usize, bool, usize)> = None;
+    let mut offset = 0usize;
+    for raw_line in s.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let trimmed = raw_line.trim();
+        if let Some((f_start, is_json, content_start)) = open_fence {
+            if trimmed == "```" {
+                let inner = s[content_start..line_start].trim();
+                fences.push(FenceSpan {
+                    start: f_start,
+                    end: line_end,
+                    is_json,
+                    inner,
+                });
+                open_fence = None;
+            }
+        } else if trimmed.starts_with("```")
+            && let Some(tick_rel) = raw_line.find("```")
+        {
+            let after_ticks_start = line_start + tick_rel + 3;
+            let after_ticks = s[after_ticks_start..line_end].trim_end_matches(['\r', '\n']);
+            if let Some(close_pos) = find_closing_backticks_outside_json_string(after_ticks) {
+                if after_ticks[close_pos + 3..].trim().is_empty() {
+                    let trimmed_body = after_ticks[..close_pos].trim_start();
+                    let (is_json, rest) = if let Some(after_tag) = strip_json_fence_tag(trimmed_body) {
+                        (true, after_tag.trim())
+                    } else {
+                        (false, trimmed_body.trim())
+                    };
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        fences.push(FenceSpan {
+                            start: line_start,
+                            end: line_end,
+                            is_json,
+                            inner: rest,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let trimmed_after = after_ticks.trim_start();
+            if let Some(after_tag_raw) = strip_json_fence_tag(trimmed_after) {
+                let after_tag = after_tag_raw.trim_start();
+                if after_tag.starts_with('{') {
+                    let content_start =
+                        after_ticks_start + (after_ticks.len() - after_tag.len());
+                    open_fence = Some((line_start, true, content_start));
+                    continue;
+                }
+            } else if trimmed_after.starts_with('{') {
+                let content_start =
+                    after_ticks_start + (after_ticks.len() - trimmed_after.len());
+                open_fence = Some((line_start, false, content_start));
+                continue;
+            }
+
+            let info = after_ticks.trim();
+            if !info.contains('`') {
+                open_fence = Some((line_start, info.eq_ignore_ascii_case("json"), line_end));
+            }
+        }
+    }
+
+    let is_valid_json_obj = |candidate: &str| {
+        serde_json::from_str::<serde_json::Value>(candidate).is_ok_and(|v| v.is_object())
+    };
+    for fence in fences.iter().rev().filter(|f| f.is_json) {
+        if is_valid_json_obj(fence.inner) {
+            return fence.inner;
+        }
+    }
+    for fence in fences.iter().rev().filter(|f| !f.is_json) {
+        if is_valid_json_obj(fence.inner) {
+            return fence.inner;
+        }
+    }
+
+    // Scan unfenced regions for balanced JSON objects (ignoring braces inside JSON strings).
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut fence_idx = 0usize;
+    let mut failed_parses = 0usize;
+    let mut last_non_empty: Option<&str> = None;
+    let mut last_any: Option<&str> = None;
+
+    while idx < bytes.len() {
+        while fence_idx < fences.len() && idx >= fences[fence_idx].end {
+            fence_idx += 1;
+        }
+        if fence_idx < fences.len() && idx >= fences[fence_idx].start && idx < fences[fence_idx].end {
+            idx = fences[fence_idx].end;
+            continue;
+        }
+        if bytes[idx] != b'{' {
+            idx += 1;
+            continue;
+        }
+        // Skip prose/code blocks such as `{ ends = append(...) }` before running a full scan.
+        let mut probe = idx + 1;
+        while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t' | b'\r' | b'\n') {
+            probe += 1;
+        }
+        if probe >= bytes.len() || !matches!(bytes[probe], b'"' | b'}') {
+            idx += 1;
+            continue;
+        }
+
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut end_pos = None;
+        let mut j = idx;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_pos = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+
+        if let Some(end) = end_pos {
+            let candidate = &s[idx..=end];
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(candidate)
+            {
+                if map.is_empty() {
+                    last_any = Some(candidate);
+                } else {
+                    last_non_empty = Some(candidate);
+                }
+                idx = end + 1;
+                continue;
+            }
+            failed_parses += 1;
+            if failed_parses >= 64 {
+                break;
+            }
+        }
+        idx += 1;
+    }
+
+    if let Some(found) = last_non_empty.or(last_any) {
+        return found;
+    }
+
+    if let Some(fence) = fences
+        .iter()
+        .rev()
+        .find(|f| f.is_json)
+        .or_else(|| fences.last())
     {
-        return rest[..end].trim();
+        return fence.inner;
     }
     if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}'))
         && end > start
@@ -2575,39 +2826,58 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         let kagami_r = rctx.kagami.clone();
                         let repro_budget = run_deadline
                             .saturating_duration_since(std::time::Instant::now())
+                            .saturating_sub(Duration::from_secs(5))
                             .min(Duration::from_secs(90));
-                        let mut outcome = match tokio::task::spawn_blocking(move || {
-                            repro::verify_repro(
-                                &repo_r,
-                                &bsha,
-                                &hsha,
-                                &proposal,
-                                sandbox,
-                                &sb_img,
-                                repro_budget,
-                                Some(&kagami_r),
-                            )
-                        })
-                        .await
-                        {
-                            Ok(o) => o,
-                            Err(e) => repro::ReproOutcome {
+                        let mut outcome = if repro_budget < Duration::from_secs(5) {
+                            repro::ReproOutcome {
                                 verified: false,
                                 infra_error: true,
+                                failure_kind: repro::ReproFailureKind::Timeout,
                                 evidence: String::new(),
-                                failure_reason: Some(format!("repro join error: {e}")),
-                            },
+                                failure_reason: Some(
+                                    "repro timeout budget exhausted before head verification".into(),
+                                ),
+                            }
+                        } else {
+                            match tokio::task::spawn_blocking(move || {
+                                repro::verify_repro(
+                                    &repo_r,
+                                    &bsha,
+                                    &hsha,
+                                    &proposal,
+                                    sandbox,
+                                    &sb_img,
+                                    repro_budget,
+                                    Some(&kagami_r),
+                                )
+                            })
+                            .await
+                            {
+                                Ok(o) => o,
+                                Err(e) => repro::ReproOutcome {
+                                    verified: false,
+                                    infra_error: true,
+                                    failure_kind: repro::ReproFailureKind::RunnerInfra,
+                                    evidence: String::new(),
+                                    failure_reason: Some(format!("repro join error: {e}")),
+                                },
+                            }
                         };
-                        // Allow one bounded repair turn when git apply fails on a malformed patch
+                        // Allow one bounded repair turn when git apply fails, compilation fails,
+                        // or a repro test hangs/OOMs instead of failing cleanly via assertion.
                         if !outcome.verified
-                            && !outcome.infra_error
-                            && let Some(ref patch_err) = outcome.failure_reason
-                            && patch_err.starts_with("apply repro patch on head:")
+                            && matches!(
+                                outcome.failure_kind,
+                                repro::ReproFailureKind::PatchApply
+                                    | repro::ReproFailureKind::CompileError
+                                    | repro::ReproFailureKind::Timeout
+                                    | repro::ReproFailureKind::OomKilled
+                            )
                         {
                             let repair_rem_ms = run_deadline
                                 .saturating_duration_since(std::time::Instant::now())
                                 .as_millis() as u64;
-                            if repair_rem_ms >= 15_000
+                            if repair_rem_ms >= 20_000
                                 && let Ok(_repair_permit) = l_sem.clone().acquire_owned().await
                             {
                                 let repair_cfg = StageConfig {
@@ -2619,10 +2889,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     timeout_ms: repair_rem_ms.min(60_000),
                                     initial_turn_state: out.turn_state.clone(),
                                 };
-                                let repair_input = format!(
-                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{patch_err}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
-                                    cand.file, cand.lines[0], parsed.test_patch
-                                );
+                                let failure_summary = outcome
+                                    .failure_reason
+                                    .as_deref()
+                                    .unwrap_or("repro failed on head");
+                                let repair_input = match outcome.failure_kind {
+                                    repro::ReproFailureKind::PatchApply => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], parsed.test_patch
+                                    ),
+                                    repro::ReproFailureKind::CompileError => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile on head ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                    ),
+                                    repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) triggered an external runner timeout or OOM kill ({failure_summary}). Kantei rejects external timeouts and OOM kills as unverified_repro.\n\nTest output:\n{}\n\nPrevious test_patch:\n{}\n\nRewrite test_patch so the test fails cleanly and quickly (<5s) via an assertion, panic, or short in-test watchdog timeout / bounded check instead of hanging or exhausting memory. Return ONLY a corrected raw JSON object matching the Falsifier schema.\nSchema:\n{fschema}",
+                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                    ),
+                                    _ => unreachable!(),
+                                };
                                 if let Ok(rep_out) = runner::run_stage(
                                     &repair_cfg,
                                     Arc::clone(&rctx),
@@ -2641,36 +2926,39 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     ) && rep_parsed.decision == "survived"
                                         && !rep_parsed.test_patch.trim().is_empty()
                                     {
-                                        let rep_proposal = ReproProposal {
-                                            finding_id: format!("C-{:03}", cand_idx + 1),
-                                            target_file: cand.file.clone(),
-                                            target_lines: cand.lines,
-                                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                            test_patch: rep_parsed.test_patch,
-                                        };
-                                        let repo_r2 = repo_c.clone();
-                                        let bsha2 = base_sha_c.clone();
-                                        let hsha2 = head_sha_c.clone();
-                                        let sb_img2 = sandbox_image.clone();
-                                        let kagami_r2 = rctx.kagami.clone();
                                         let repro_budget2 = run_deadline
                                             .saturating_duration_since(std::time::Instant::now())
+                                            .saturating_sub(Duration::from_secs(5))
                                             .min(Duration::from_secs(90));
-                                        if let Ok(o2) = tokio::task::spawn_blocking(move || {
-                                            repro::verify_repro(
-                                                &repo_r2,
-                                                &bsha2,
-                                                &hsha2,
-                                                &rep_proposal,
-                                                sandbox,
-                                                &sb_img2,
-                                                repro_budget2,
-                                                Some(&kagami_r2),
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            outcome = o2;
+                                        if repro_budget2 >= Duration::from_secs(10) {
+                                            let rep_proposal = ReproProposal {
+                                                finding_id: format!("C-{:03}", cand_idx + 1),
+                                                target_file: cand.file.clone(),
+                                                target_lines: cand.lines,
+                                                base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                                test_patch: rep_parsed.test_patch,
+                                            };
+                                            let repo_r2 = repo_c.clone();
+                                            let bsha2 = base_sha_c.clone();
+                                            let hsha2 = head_sha_c.clone();
+                                            let sb_img2 = sandbox_image.clone();
+                                            let kagami_r2 = rctx.kagami.clone();
+                                            if let Ok(o2) = tokio::task::spawn_blocking(move || {
+                                                repro::verify_repro(
+                                                    &repo_r2,
+                                                    &bsha2,
+                                                    &hsha2,
+                                                    &rep_proposal,
+                                                    sandbox,
+                                                    &sb_img2,
+                                                    repro_budget2,
+                                                    Some(&kagami_r2),
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                outcome = o2;
+                                            }
                                         }
                                     }
                                 }
@@ -2679,22 +2967,24 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         if outcome.verified {
                             ("repro_test".to_string(), true, outcome.evidence, None)
                         } else {
+                            let base_reason = outcome
+                                .failure_reason
+                                .as_deref()
+                                .unwrap_or("repro failed");
+                            let note = format_repro_failure_note(base_reason, &outcome.evidence);
                             if outcome.infra_error {
                                 task_err = true;
                                 task_diags.push(StageDiagnostic::new(
                                     format!("repro_{cand_idx}"),
                                     "error",
-                                    outcome
-                                        .failure_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "repro infra error".to_string()),
+                                    note.clone(),
                                 ));
                             }
                             (
                                 "repro_test".to_string(),
                                 false,
                                 outcome.evidence,
-                                Some(outcome.failure_reason.unwrap_or_else(|| "repro failed".to_string())),
+                                Some(note),
                             )
                         }
                     }
@@ -3829,5 +4119,119 @@ mod tests {
             evaluate_diff_preflight_guard(&overflow_plan, &files[2..], None, false).unwrap_err();
         assert!(no_deletions.0.contains("0 deleted, 3 non-deleted file(s)"));
         assert!(evaluate_diff_preflight_guard(&overflow_plan, &files, None, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_extract_json_object_handles_prose_braces_and_fences() {
+        // 1. Go loop braces in leading prose before a ```json fence
+        let go_prose_fenced = concat!(
+            "The `for x := b.start; x < b.end; x += b.interval { ends = append(ends, x+b.interval) }` loop is clean.\n\n",
+            "```json\n",
+            "{\"bloat_candidates\":[]}\n",
+            "```\n",
+        );
+        assert_eq!(extract_json_object(go_prose_fenced), "{\"bloat_candidates\":[]}");
+
+        // 2. Multiple fences: ```go followed by ```json
+        let multi_fence = concat!(
+            "Checked this snippet:\n```go\nfunc foo() { return }\n```\n",
+            "Result:\n```json\n{\"candidates\":[{\"id\":\"1\"}]}\n```\n",
+            "Trailing note with struct{}.\n",
+        );
+        assert_eq!(
+            extract_json_object(multi_fence),
+            "{\"candidates\":[{\"id\":\"1\"}]}"
+        );
+
+        // 3. Unfenced prose with unclosed '{' and trailing '}' around valid JSON object
+        let unfenced = "Note: `{ unclosed` and `x` before {\"decision\":\"survived\",\"notes\":\"a } b\"} and trailing }.";
+        assert_eq!(
+            extract_json_object(unfenced),
+            "{\"decision\":\"survived\",\"notes\":\"a } b\"}"
+        );
+
+        // 4. JSON string containing escaped newlines and triple backticks inside a fenced block
+        let escaped_backticks = concat!(
+            "Summary first:\n```json\n",
+            "{\"evidence\":\"line1\\n```\\nline2\"}\n",
+            "```\n",
+        );
+        assert_eq!(
+            extract_json_object(escaped_backticks),
+            "{\"evidence\":\"line1\\n```\\nline2\"}"
+        );
+
+        // 5. Malformed JSON inside ```json fence preceded by prose with `{x}` returns fenced body
+        let malformed_fenced = concat!(
+            "Prose mentioning `{x}` before broken block:\n",
+            "```json\n",
+            "{broken: true}\n",
+            "```\n",
+        );
+        assert_eq!(extract_json_object(malformed_fenced), "{broken: true}");
+
+        // 6. Opening-line JSON payload after ```json with separate or same-line closing fence
+        let same_line_open = "```json {\"candidates\":[]}\n```\n";
+        assert_eq!(extract_json_object(same_line_open), "{\"candidates\":[]}");
+
+        let prose_then_same_line = "Done.\n```json {\"bloat_candidates\":[]}\n```\n";
+        assert_eq!(
+            extract_json_object(prose_then_same_line),
+            "{\"bloat_candidates\":[]}"
+        );
+
+        let single_line_fence = "Result: ```json {\"candidates\":[]}```";
+        assert_eq!(extract_json_object(single_line_fence), "{\"candidates\":[]}");
+
+        // 7. Unicode fence info strings (both multiline and inline) do not panic
+        let unicode_fences = concat!(
+            "```日本語テスト\nhello\n```\n",
+            "```日本語 {\"x\":1}```\n",
+            "```json\n{\"candidates\":[{\"id\":\"u1\"}]}\n```\n",
+        );
+        assert_eq!(
+            extract_json_object(unicode_fences),
+            "{\"candidates\":[{\"id\":\"u1\"}]}"
+        );
+
+        // 8. Inline JSON examples with trailing prose do not swallow the final fenced JSON
+        let inline_example_then_final = concat!(
+            "```json {\"candidates\":[]}``` is the empty example.\n",
+            "```{\"candidates\":[]}``` is also an example.\n",
+            "```json\n{\"candidates\":[{\"id\":\"real\"}]}\n```\n",
+        );
+        assert_eq!(
+            extract_json_object(inline_example_then_final),
+            "{\"candidates\":[{\"id\":\"real\"}]}"
+        );
+
+        // 9. Opening-line JSON containing triple backticks inside a string literal
+        let opening_line_with_string_ticks = "```json {\"evidence\":\"a```b\"}\n```\n";
+        assert_eq!(
+            extract_json_object(opening_line_with_string_ticks),
+            "{\"evidence\":\"a```b\"}"
+        );
+    }
+
+    #[test]
+    fn test_format_repro_failure_note_preserves_and_truncates_tail() {
+        assert_eq!(
+            format_repro_failure_note("repro failed", "   \n  "),
+            "repro failed"
+        );
+        assert_eq!(
+            format_repro_failure_note(
+                "repro timed out after 90s on head (exit 124)",
+                "l1\nl2\n  l3 \n\nl4\nl5\nl6\n"
+            ),
+            "repro timed out after 90s on head (exit 124); output: l3 | l4 | l5 | l6"
+        );
+        let long_utf8 = "é".repeat(400);
+        let formatted = format_repro_failure_note("repro compile error", &long_utf8);
+        assert!(formatted.starts_with("repro compile error; output: "));
+        assert!(formatted.ends_with("..."));
+        let expected_prefix = "repro compile error; output: ";
+        let suffix = &formatted[expected_prefix.len()..];
+        assert_eq!(suffix.chars().count(), 323); // 320 chars + "..."
     }
 }

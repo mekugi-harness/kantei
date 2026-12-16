@@ -98,7 +98,7 @@ Check in order:
 
 ONLY if the defect is genuinely real and survives falsification:
 - Set decision = "survived".
-- If channel is "local_control_flow" (or unit-testable), provide proof_type = "repro_test" with a minimal unified diff (test_patch) adding a targeted failing test, plus optional test_command.
+- If channel is "local_control_flow" (or unit-testable), provide proof_type = "repro_test" with a minimal unified diff (test_patch) adding a targeted failing test, plus optional test_command. The test MUST fail cleanly and quickly (<5s) via an assertion or panic: for infinite-loop, hang, or unbounded-allocation (`performance_cliff`) defects, run the repro call with a short in-test watchdog/deadline or bounded check and fail the test explicitly, because external test-runner timeouts and OOM kills are rejected as `unverified_repro`.
 - If non-unit-testable (cross-runtime wire contract, OS/PTY/signal race, CI workflow, external security boundary), provide proof_type = "reachability_trace" with an exact concrete entry_point -> call_path -> failing_state trace citing real file:line symbols."#;
 
 pub const AUDITOR_INSTRUCTIONS: &str = r#"You are the Subtractive Auditor stage of kantei. Your sole mandate is to identify newly introduced code bloat that can be deleted or simplified without breaking invariants.
