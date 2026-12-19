@@ -611,20 +611,55 @@ impl DeadFindings {
     }
 }
 
-enum UnchangedDeadOutcome {
-    Skipped,
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UnchangedDeadOutcome {
+    Skipped { reason: &'static str },
     Suppressed { raw_count: usize },
+    Empty,
+    Error,
+    #[serde(rename = "ok")]
     Report(UnchangedDeadReport),
 }
 
-#[derive(Debug, Clone)]
+impl UnchangedDeadOutcome {
+    pub fn into_report(self) -> Option<UnchangedDeadReport> {
+        match self {
+            Self::Report(report) => Some(report),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SimilarFindings {
+    pub total_pairs: usize,
+    pub pairs: Vec<SimilarPair>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct KagamiPreflight {
-    pub dead: Option<DeadFindings>,
-    pub unchanged_dead: Option<UnchangedDeadReport>,
-    pub doc_diagnostics: Option<DeadFindings>,
-    pub similar: Option<Vec<SimilarPair>>,
-    pub boundaries: Option<ChangedBoundarySummary>,
     pub diagnostic: StageDiagnostic,
+    pub dead: Option<DeadFindings>,
+    pub unchanged_dead: UnchangedDeadOutcome,
+    pub similar: Option<SimilarFindings>,
+    pub doc_diagnostics: Option<DeadFindings>,
+    pub boundaries: Option<ChangedBoundarySummary>,
+}
+
+impl KagamiPreflight {
+    pub fn empty(diagnostic: StageDiagnostic, reason: &'static str) -> Self {
+        Self {
+            diagnostic,
+            dead: None,
+            unchanged_dead: UnchangedDeadOutcome::Skipped { reason },
+            similar: None,
+            doc_diagnostics: None,
+            boundaries: None,
+        }
+    }
 }
 
 type DeadKey = (String, String, String, SymbolKind);
@@ -782,7 +817,7 @@ where
     let flag_thread = Arc::clone(&ctx.flag);
     let child_thread = Arc::clone(&ctx.active_child);
     let done_thread = Arc::clone(&done);
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
 
     let handle = std::thread::spawn(move || {
         let (lock, cvar) = &*done_thread;
@@ -790,20 +825,15 @@ where
             return;
         };
         while !*finished {
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 trigger_cancel(&flag_thread, &child_thread);
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let Ok((guard, wait_res)) = cvar.wait_timeout(finished, remaining) else {
+            let Ok((guard, _)) = cvar.wait_timeout(finished, remaining) else {
                 break;
             };
             finished = guard;
-            if wait_res.timed_out() && !*finished && Instant::now() >= deadline {
-                trigger_cancel(&flag_thread, &child_thread);
-                break;
-            }
         }
     });
 
@@ -1698,17 +1728,7 @@ impl KagamiIndex {
                     "error",
                     format!("{err} ({}ms)", t0.elapsed().as_millis()),
                 );
-                return (
-                    index,
-                    KagamiPreflight {
-                        dead: None,
-                        unchanged_dead: None,
-                        doc_diagnostics: None,
-                        similar: None,
-                        boundaries: None,
-                        diagnostic: diag,
-                    },
-                );
+                return (index, KagamiPreflight::empty(diag, "head index unavailable"));
             }
         };
 
@@ -1745,17 +1765,7 @@ impl KagamiIndex {
                     ),
                 )
             };
-            return (
-                index,
-                KagamiPreflight {
-                    dead: None,
-                    unchanged_dead: None,
-                    doc_diagnostics: None,
-                    similar: None,
-                    boundaries: None,
-                    diagnostic: diag,
-                },
-            );
+            return (index, KagamiPreflight::empty(diag, "no changed files"));
         }
 
         // Run head-only passes first so lazy base builds never starve boundaries or similar.
@@ -1783,7 +1793,15 @@ impl KagamiIndex {
             None
         } else {
             match index.similar_for_scope(scope, sim_budget) {
-                Ok(val) => val,
+                Ok(mut pairs) => {
+                    let total_pairs = pairs.len();
+                    pairs.truncate(SIMILAR_LIMIT);
+                    Some(SimilarFindings {
+                        total_pairs,
+                        pairs,
+                        truncated: total_pairs > SIMILAR_LIMIT,
+                    })
+                }
                 Err(err) => {
                     errors.push(err);
                     None
@@ -1808,21 +1826,11 @@ impl KagamiIndex {
 
         let t_unchanged = Instant::now();
         let unchanged_budget = post_index_pass_budget(timeout, t0.elapsed());
-        let mut unchanged_suppressed: Option<usize> = None;
-        let unchanged_dead = if !scope.has_prod_code_deletions {
-            None
-        } else {
-            match index.unchanged_dead_for_scope(scope, unchanged_budget) {
-                Ok(UnchangedDeadOutcome::Report(val)) => Some(val),
-                Ok(UnchangedDeadOutcome::Suppressed { raw_count }) => {
-                    unchanged_suppressed = Some(raw_count);
-                    None
-                }
-                Ok(UnchangedDeadOutcome::Skipped) => None,
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
+        let unchanged_dead = match index.unchanged_dead_for_scope(scope, unchanged_budget) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                errors.push(err);
+                UnchangedDeadOutcome::Error
             }
         };
         let unchanged_ms = t_unchanged.elapsed().as_millis();
@@ -1840,7 +1848,7 @@ impl KagamiIndex {
         let diagnostic = if errors.is_empty() {
             let dead_count = dead.as_ref().map_or(0, |d| d.report.total_dead);
             let doc_count = doc_diagnostics.as_ref().map_or(0, |d| d.report.total_dead);
-            let sim_count = similar.as_ref().map_or(0, Vec::len);
+            let sim_count = similar.as_ref().map_or(0, |s| s.pairs.len());
             let bound_suffix = match &boundaries {
                 Some(b) => format!(
                     ", boundaries={} ({} bridges, {bound_ms}ms)",
@@ -1849,15 +1857,14 @@ impl KagamiIndex {
                 ),
                 None => String::new(),
             };
-            let unchanged_suffix = if let Some(raw_count) = unchanged_suppressed {
-                format!(
+            let unchanged_suffix = match &unchanged_dead {
+                UnchangedDeadOutcome::Suppressed { raw_count } => format!(
                     ", unchanged_dead=suppressed({raw_count}>{UNCHANGED_DEAD_CIRCUIT_BREAKER}, {unchanged_ms}ms)"
-                )
-            } else if let Some(ref val) = unchanged_dead {
-                let cnt = val.total_unchanged_dead;
-                format!(", unchanged_dead={cnt} ({unchanged_ms}ms)")
-            } else {
-                String::new()
+                ),
+                UnchangedDeadOutcome::Report(report) => format!(
+                    ", unchanged_dead={} ({unchanged_ms}ms)", report.total_unchanged_dead
+                ),
+                _ => String::new(),
             };
             StageDiagnostic::new(
                 "kagami",
@@ -2057,11 +2064,11 @@ impl KagamiIndex {
         remaining: Duration,
     ) -> Result<UnchangedDeadOutcome, String> {
         if self.inner.base_sha == self.inner.head_sha || !scope.has_prod_code_deletions {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Skipped { reason: "no production code deletions" });
         }
         let head_idx = self.resolve_ref(false)?;
         if has_config_or_ignore_drift(&scope.all_changed_paths, &head_idx.allowlist_path) {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Skipped { reason: "Kagami config, allowlist or ignore rules changed" });
         }
         // Skip optional unchanged-file orphan scan if preflight budget is exhausted,
         // and check remaining budget BEFORE calling resolve_ref(true) so a tight preflight
@@ -2069,12 +2076,12 @@ impl KagamiIndex {
         if remaining.is_zero()
             || (self.inner.base.get().is_none() && remaining.as_millis() <= head_idx.build_ms)
         {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Skipped { reason: "insufficient analysis time" });
         }
 
         let base_idx = self.resolve_ref(true)?;
         if has_config_or_ignore_drift(&scope.all_changed_paths, &base_idx.allowlist_path) {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Skipped { reason: "Kagami config, allowlist or ignore rules changed" });
         }
 
         let code_langs = non_markdown_langs();
@@ -2092,7 +2099,7 @@ impl KagamiIndex {
             },
         );
         if head_report.symbols.is_empty() {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Empty);
         }
 
         let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
@@ -2108,7 +2115,7 @@ impl KagamiIndex {
             }
         }
         if unchanged_post.is_empty() {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Empty);
         }
 
         let base_report = analyze_dead(
@@ -2133,7 +2140,7 @@ impl KagamiIndex {
             |f| Some(f.to_string()),
         );
         if newly_dead.is_empty() {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Empty);
         }
 
         // Map every prod symbol in base by its DeadKey so we verify existence in base and
@@ -2367,7 +2374,7 @@ impl KagamiIndex {
         }
 
         if attributed.is_empty() {
-            return Ok(UnchangedDeadOutcome::Skipped);
+            return Ok(UnchangedDeadOutcome::Empty);
         }
         if attributed.len() > UNCHANGED_DEAD_CIRCUIT_BREAKER {
             return Ok(UnchangedDeadOutcome::Suppressed {
@@ -2569,18 +2576,15 @@ impl KagamiIndex {
         &self,
         scope: &KagamiDiffScope,
         timeout: Duration,
-    ) -> Result<Option<Vec<SimilarPair>>, String> {
-        if !scope.has_diff_lines {
-            return self.similar_for_paths(&scope.code_prod_paths, timeout);
-        }
+    ) -> Result<Vec<SimilarPair>, String> {
         let focus_paths: HashSet<String> = scope
             .code_prod_paths
             .iter()
             .map(|p| normalize_path(p))
-            .filter(|p| !p.is_empty() && scope.changed_lines_by_file.contains_key(p))
+            .filter(|p| !p.is_empty() && (!scope.has_diff_lines || scope.changed_lines_by_file.contains_key(p)))
             .collect();
         if focus_paths.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
         let indexed = self.resolve_ref(false)?;
         let mut all_funcs: Vec<_> = indexed
@@ -2613,6 +2617,9 @@ impl KagamiIndex {
             find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
         })
         .map_err(|e| e.into_message("similar"))?;
+        if !scope.has_diff_lines {
+            return Ok(pairs);
+        }
         pairs.retain(|pair| {
             let a_hit = scope
                 .changed_lines_by_file
@@ -2624,46 +2631,7 @@ impl KagamiIndex {
                 .is_some_and(|lines| lines.overlaps_span(pair.span_b.start_line, pair.span_b.end_line));
             a_hit || b_hit
         });
-        pairs.truncate(SIMILAR_LIMIT);
-        Ok(Some(pairs))
-    }
-
-    fn similar_for_paths(
-        &self,
-        paths: &[String],
-        timeout: Duration,
-    ) -> Result<Option<Vec<SimilarPair>>, String> {
-        let focus_paths: HashSet<String> = paths
-            .iter()
-            .map(|p| normalize_path(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if focus_paths.is_empty() {
-            return Ok(None);
-        }
-        let indexed = self.resolve_ref(false)?;
-        let all_funcs: Vec<_> = indexed
-            .graph
-            .extracts
-            .iter()
-            .flat_map(|e| e.ir_funcs.iter())
-            .filter(|f| !f.is_test)
-            .cloned()
-            .collect();
-        let opts = SimilarOptions {
-            min_similarity: self.inner.options.min_similarity,
-            cross_lang: self.inner.options.cross_lang_similar,
-            include_docs: false,
-            include_tests: false,
-            limit: SIMILAR_LIMIT,
-            focus_paths: Some(focus_paths),
-            ..SimilarOptions::default()
-        };
-        let pairs = run_with_cancel_timeout(timeout, |cancel| {
-            find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
-        })
-        .map_err(|e| e.into_message("similar"))?;
-        Ok(Some(pairs))
+        Ok(pairs)
     }
 
     pub fn changed_symbol_boundaries(
@@ -4264,7 +4232,7 @@ mod tests {
 
         let pairs = preflight
             .similar
-            .expect("expected similar output");
+            .expect("expected similar output").pairs;
         assert!(
             pairs.iter().any(|p| {
                 let fa = &p.file_a;
@@ -4860,7 +4828,7 @@ struct PreexistingDeadType {
         assert_eq!(pf_default.diagnostic.status, "ok");
         let default_pairs = pf_default
             .similar
-            .expect("expected similar output");
+            .expect("expected similar output").pairs;
         assert!(
             default_pairs.iter().all(|p| {
                 !is_markdown_path(&p.file_a) && !is_markdown_path(&p.file_b)
@@ -4887,7 +4855,7 @@ struct PreexistingDeadType {
         );
         let cross_pairs = pf_cross
             .similar
-            .expect("expected cross-lang similar output");
+            .expect("expected cross-lang similar output").pairs;
         assert!(
             cross_pairs.iter().any(|p| {
                 let fa = &p.file_a;
@@ -5753,7 +5721,7 @@ struct PreexistingDeadType {
         }
 
         let unchanged = preflight
-            .unchanged_dead
+            .unchanged_dead.into_report()
             .expect("unchanged_dead must surface newly orphaned helpers");
         let syms = unchanged.symbols;
         let by_name: HashMap<&str, &UnchangedDeadSymbol> = syms
@@ -5812,7 +5780,7 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        assert!(add_preflight.unchanged_dead.is_none());
+        assert!(add_preflight.unchanged_dead.into_report().is_none());
         assert!(
             add_idx.inner.base.get().is_none(),
             "additive PR must not eagerly build base graph"
@@ -5836,7 +5804,7 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         assert!(
-            cfg_preflight.unchanged_dead.is_none(),
+            cfg_preflight.unchanged_dead.into_report().is_none(),
             "config drift (.kagami.toml) must suppress unchanged_dead pass"
         );
 
@@ -5855,7 +5823,7 @@ struct PreexistingDeadType {
         let out = tight_idx
             .unchanged_dead_for_scope(&no_cfg_scope, Duration::ZERO)
             .unwrap();
-        assert!(matches!(out, UnchangedDeadOutcome::Skipped));
+        assert!(matches!(out, UnchangedDeadOutcome::Skipped { .. }));
         assert!(
             tight_idx.inner.base.get().is_none(),
             "tight budget skip must not poison base OnceLock"
@@ -5969,7 +5937,7 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let pairs = preflight.similar.expect("similar report present");
+        let pairs = preflight.similar.expect("similar report present").pairs;
         assert!(
             !pairs.is_empty(),
             "newly added duplicate must not be evicted by pre-existing untouched duplicates"
@@ -6067,7 +6035,7 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let unchanged = preflight.unchanged_dead.expect("leaf must be surfaced");
+        let unchanged = preflight.unchanged_dead.into_report().expect("leaf must be surfaced");
         let leaf_sym = unchanged.symbols.iter()
             .find(|s| s.dead.symbol == "leaf")
             .expect("leaf present");
@@ -6110,7 +6078,7 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let b_pairs = b_preflight.similar.expect("similar present");
+        let b_pairs = b_preflight.similar.expect("similar present").pairs;
         assert!(
             b_pairs
                 .iter()
@@ -6178,7 +6146,7 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         let ep_unchanged = ep_preflight
-            .unchanged_dead
+            .unchanged_dead.into_report()
             .expect("demoted entrypoint must surface orphaned leaf_ep");
         let ep_leaf = ep_unchanged.symbols.iter()
             .find(|s| s.dead.symbol == "leaf_ep")
@@ -6334,7 +6302,7 @@ struct PreexistingDeadType {
         let sim = idx
             .similar_for_scope(&scope, Duration::from_secs(15))
             .expect("similar_for_scope should succeed");
-        let count = sim.as_ref().map_or(0, Vec::len);
+        let count = sim.len();
         assert_eq!(
             count, 0,
             "#[cfg(test)] helper must be excluded from prod similarity pairs: {sim:?}"

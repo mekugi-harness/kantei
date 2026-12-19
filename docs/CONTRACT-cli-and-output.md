@@ -7,6 +7,7 @@
 ```text
 kantei run [options]
 kantei plan [options]
+kantei evidence [options]
 ```
 
 ### Offline review plan
@@ -59,6 +60,69 @@ A blocked plan still prints in full and exits with code `2`. A passing
 plan or a warning exits with code `0`. Invalid input and runtime failures
 produce an error on stderr without a plan.
 
+### Offline evidence
+
+`kantei evidence` prints the embedded Kagami results for a Git diff.
+It accepts the same Git targets and snapshots as
+[the review plan](#offline-review-plan), with the same local object,
+rename and config rules. It skips authentication, checks and inference.
+It uses the full diff before review sharding. The shard guard and its
+CLI options apply only to `plan` and `run`.
+
+The reviewed `[diff].exclude_globs`, test paths and generated files
+limit which production changes can trigger a code result. Other files
+can still supply graph context. The reviewed `[kagami]` settings
+control indexing, confidence and similarity. Repeat `--scip PATH` to
+supply local indexes alongside `[kagami].scip_files`. Config paths
+must be inside the repository. Overlays come from disk and apply only
+to the head graph.
+
+Markdown is the default. With `--format json`, stdout contains
+`target` and `files_changed` as in the plan, a Kagami `diagnostic`
+and five advisory sections. There is no review verdict or patch.
+Source spans and boundary line ranges are one-based and inclusive.
+
+- `dead` lists newly dead symbols in changed production files.
+  Subtraction accounts for recognized renames and line shifts.
+  A declaration can lose its last caller outside the edited lines.
+- `unchanged_dead` looks for helpers orphaned by production deletions.
+  Status `ok` includes symbols with up to five `former_callers_in_diff`
+  each, traced up to six hops. Their `base_line` identifies the former
+  caller declaration. An optional `via` gives intermediate symbols.
+  Status `empty` means the pass found no attributed rows, `skipped`
+  gives a reason such as insufficient time or changed ignore rules,
+  `suppressed` gives the `raw_count` when it exceeds 25, and `error`
+  means the pass failed.
+- `similar` lists head pairs where a function span overlaps an added
+  line or an interior deletion anchor. A comment inside an existing
+  duplicate can qualify. The other function may be unchanged. Kagami
+  samples large groups and does not compare pairs against the base.
+- `doc_diagnostics` lists new document issues, including broken links
+  and anchors in unchanged files that reference a changed target.
+- `boundaries` shows callers, callees and language bridges for changed
+  symbols. Analysis considers up to 200 symbols and reports up to 30.
+  Each symbol lists up to eight files per direction and eight bridges.
+
+`dead` and `doc_diagnostics` each show up to 25 `symbols` with a
+`total_dead` count. `unchanged_dead` shows up to 10 `symbols` with
+`total_unchanged_dead`. `similar` shows up to 15 `pairs` with
+`total_pairs`. Counts precede row limits. A `truncated` flag marks
+a shortened list or an early stop during boundary analysis. A null
+section means no report was produced. Unsupported languages and source
+blobs over 4 MiB can be skipped.
+
+Check `diagnostic.status` and the process exit code together.
+
+- `ok` and `skipped` exit with `0`, including when results are
+  limited. An empty diff skips indexing and reports `skipped`.
+- `error` exits with `3`. The report includes the reason and any
+  usable rows. This covers invalid pinned `.kagami.toml`, missing
+  SCIP files and index failures. Timings in `diagnostic.message`
+  vary between runs.
+- Invalid arguments, refs or `.kantei.toml` exit with `2`. Git
+  failures before analysis exit with `3`. Both cases emit an error
+  on stderr without a report.
+
 ### Core Options (Planned)
 - `--repo <path>`: Path to the target git repository (default: current working directory).
 - `--base <ref>`: Base git ref for comparison (default: repository default branch).
@@ -110,9 +174,12 @@ Repository config cannot set the API base URL or the Claude executable.
 
 ### Side-Effect Guarantees
 
-- `plan` and `run` use a temporary index for snapshots. The resulting
-  Git objects are unreferenced. Neither command moves branches or stages
-  files in the user's index.
+- `plan`, `evidence` and `run` use a temporary index for snapshots.
+  The resulting Git objects are unreferenced. Branches and the user's
+  index stay in place. Git applies local clean filters when taking a
+  working-tree snapshot.
+- `evidence` builds its graphs in memory. It writes no Kagami index
+  or review checkpoint.
 - `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).
 - When `--verify-repro` executes tests, it must operate inside an isolated temporary worktree and remove it on exit.
 - When `--decision-log` is provided, only that explicit state file is updated.
@@ -121,12 +188,14 @@ Repository config cannot set the API base URL or the Claude executable.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, passing plan, or plan with a warning. |
+| `0` | Clean review, passing plan with or without warnings, or evidence. |
 | `1` | Blocking verdict: one or more proof-backed blocking findings detected. |
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
-| `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
+| `3` | Infrastructure, static gate, provider or evidence analysis failure. |
 
 ## 3. JSON Output Schema (`v0.9`)
+
+This schema and its verdict rules apply to `kantei run`.
 
 ```json
 {

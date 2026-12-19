@@ -47,7 +47,13 @@ Each stage runs in a fresh context with a narrow, counter-balanced mandate:
    - *Rationale:* Prevents LLM reviewers from wasting budget or inventing workarounds for deterministically catchable issues.
 
 2. **Boundary-Aware Context Assembly (via embedded `kagami`)**
-   - Indexes pinned git refs (`head_sha`, and lazily `base_sha`) in memory and queries `kagami` (`blast-radius`, `dead`, `similar`) to assemble callers, callees, cross-language `WireContract`/`ExecTarget`/`EnvKey` bridges, newly unreachable code, and newly introduced near-duplicate helpers without touching the working tree.
+   - Indexes pinned Git refs (`head_sha`, then `base_sha` as needed)
+     in memory. It identifies callers, callees, cross-language bridges
+     (`WireContract`, `ExecTarget`, `EnvKey`), newly unreachable code
+     and new document issues. Similarity compares head functions touched
+     by the diff with other head functions. Pairs can predate the change.
+   - [Offline evidence](CONTRACT-cli-and-output.md#offline-evidence)
+     exposes these signals before any model evaluates them.
    - Attaches explicit PR scope metadata (PR intent, non-goals, intentional deprecations, stacked-PR boundaries) and any persisted prior-round decision log.
    - *Rationale:* In the 616-thread `mekugi` audit, `cross_file_contract` achieved a 69.8% valid-bug rate (6.4% noise), while missing stacked-PR context drove a large share of false positives.
 

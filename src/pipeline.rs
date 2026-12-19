@@ -1,3 +1,4 @@
+pub mod evidence;
 pub mod plan;
 
 use crate::approach;
@@ -1493,9 +1494,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         stage_diagnostics.push(StageDiagnostic::new("submodule_preflight", "warning", msg));
     }
     let kagami_dead = Arc::new(kagami_preflight.dead.map(serde_json::to_value).transpose()?);
-    let kagami_unchanged_dead = kagami_preflight.unchanged_dead.map(serde_json::to_value).transpose()?;
+    let kagami_unchanged_dead = kagami_preflight.unchanged_dead.into_report()
+        .map(serde_json::to_value).transpose()?;
     let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics.map(serde_json::to_value).transpose()?;
-    let kagami_similar = Arc::new(kagami_preflight.similar.map(serde_json::to_value).transpose()?);
+    let kagami_similar = Arc::new(kagami_preflight.similar.map(|s| serde_json::to_value(s.pairs)).transpose()?);
     let kagami_boundaries = Arc::new(kagami_preflight.boundaries);
     let gate_eval = Arc::new(gate_eval);
 

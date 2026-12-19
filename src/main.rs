@@ -22,7 +22,8 @@ use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::config::InferenceConfig;
-use crate::pipeline::plan::{DiffOptions, ReviewPlan};
+use crate::pipeline::evidence::Evidence;
+use crate::pipeline::plan::{DiffOptions, ReviewPlan, TargetOptions};
 use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
@@ -43,6 +44,17 @@ enum Commands {
         #[command(flatten)]
         diff: DiffOptions,
         /// Output format for the coverage plan
+        #[arg(long, value_enum, default_value = "markdown")]
+        format: OutputFormat,
+    },
+    /// Inspect offline Kagami evidence for a diff without checks or inference
+    Evidence {
+        #[command(flatten)]
+        target: TargetOptions,
+        /// Overlay a local SCIP index (.scip or .scip.json) on the head graph (repeatable)
+        #[arg(long = "scip")]
+        scip_files: Vec<PathBuf>,
+        /// Output format for the evidence report
         #[arg(long, value_enum, default_value = "markdown")]
         format: OutputFormat,
     },
@@ -193,6 +205,16 @@ async fn main() -> ExitCode {
                     OutputFormat::Markdown => print!("{}", plan.markdown()),
                 }
                 if plan.blocked() { ExitCode::from(2) } else { ExitCode::SUCCESS }
+            }
+            Err(e) => report_error(e),
+        },
+        Commands::Evidence { target, scip_files, format } => match Evidence::build(target, &scip_files) {
+            Ok(report) => {
+                match format {
+                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                    OutputFormat::Markdown => print!("{}", report.markdown()),
+                }
+                if report.failed() { ExitCode::from(3) } else { ExitCode::SUCCESS }
             }
             Err(e) => report_error(e),
         },

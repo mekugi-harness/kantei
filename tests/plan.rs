@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/offline.rs"]
+mod offline;
 
 use common::{TempRepo, run_git, write_files};
 use serde_json::{Value, json};
@@ -7,27 +9,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn plan(root: &Path, args: &[&str], code: i32) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", root.join(".git"))
-        .env("CLAUDE_CODE_EXECUTABLE", root.join(".git/claude"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .args(["plan", "--repo"])
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(code), "{out:?}");
-    out
+    offline::run("plan", root, args, code)
 }
 
 fn json_plan(root: &Path, args: &[&str], code: i32) -> Value {
-    let out = plan(root, &[args, &["--format", "json"]].concat(), code);
-    assert!(out.stderr.is_empty(), "{out:?}");
-    serde_json::from_slice(&out.stdout).unwrap()
+    offline::json("plan", root, args, code)
 }
 
 #[cfg(unix)]

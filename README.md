@@ -51,6 +51,21 @@ The last two commands compare against `HEAD` by default. Only
 `--working-tree` includes untracked, non-ignored files. To review the
 same changes, pass the same target options to `kantei run`.
 
+Use `kantei evidence` to find newly unused code, see which callers a
+change affects, and spot broken documentation links before review.
+It runs the embedded Kagami analysis offline with just Kantei and Git.
+
+```bash
+kantei evidence --staged
+kantei evidence --base main --head HEAD --format json
+```
+
+The Markdown report includes source locations and former callers of
+orphaned helpers. Similar functions appear when an edit touches a
+matching pair, even if both functions already existed. Check the
+[evidence limits](docs/CONTRACT-cli-and-output.md#offline-evidence)
+before interpreting an empty list.
+
 A full review also requires Bun 1.2.0 or later and credentials for OpenAI
 (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or
 `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
@@ -71,7 +86,7 @@ kantei run --scip index.scip --format markdown
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean review, successful plan, or passing host checks |
+| `0` | Clean review, successful plan or evidence, or passing host checks |
 | `1` | `blocking` or `circuit_breaker` verdict (or `kantei doctor` failed) |
 | `2` | Configuration or preflight error |
 | `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
@@ -79,6 +94,10 @@ kantei run --scip index.scip --format markdown
 `kantei plan` prints the [coverage plan](docs/CONTRACT-cli-and-output.md#offline-review-plan)
 even when the diff is too large for review and the command exits with
 code `2`. A warning alone leaves the exit code at `0`.
+
+Evidence is advisory. Candidates still return `0`. If analysis fails,
+the command prints the reason and any usable evidence, then exits with
+code `3`. In JSON, check `diagnostic.status` before using the results.
 
 For a diff that exceeds shard capacity, preflight reports the deleted and
 non-deleted file counts for the full range. Review smaller ranges using
@@ -151,7 +170,7 @@ routes = ["/"]
 ## Limits & Side Effects
 
 - **Git snapshots leave the checkout and index unchanged.** With
-  `--staged` or `--working-tree`, both `plan` and `run` create
+  `--staged` or `--working-tree`, `plan`, `evidence`, and `run` create
   unreferenced Git objects using a temporary index. Git applies its
   usual clean filters when staging working files.
 - **Isolated repro, UI & static-gate execution:** Local runs reuse locked git worktree slots (under `./.worktrees/` when gitignored, else `$XDG_CACHE_HOME/kantei/worktrees/`): repro slots wipe untracked and ignored files (`git clean -fdx`) between runs while keeping stable paths for external caches, whereas static-gate and UI slots preserve gitignored build/dependency caches (`git clean -fd`). In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`), repro verification and static gates run in ephemeral `--network none` Docker containers (UI audits always launch locally on the host). Passing static-gate results are cached per `head_sha` and `PATH` for 30 minutes (`--no-cache` bypasses), and Stage 0 runs on its own preflight budget without draining the post-preflight LLM review budget.
