@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 #[derive(Args, Debug, Clone)]
-pub struct DiffOptions {
+pub struct TargetOptions {
     /// Path to the target git repository
     #[arg(long, default_value = ".")]
     pub repo: PathBuf,
@@ -28,6 +28,12 @@ pub struct DiffOptions {
     /// Snapshot working-tree changes including untracked, non-ignored files
     #[arg(long, conflicts_with = "staged")]
     working_tree: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DiffOptions {
+    #[command(flatten)]
+    pub target: TargetOptions,
     /// Limit truncated production files (overrides [diff].max_truncated_prod_files)
     #[arg(long)]
     max_truncated_files: Option<usize>,
@@ -37,6 +43,16 @@ pub struct DiffOptions {
 }
 
 impl DiffOptions {
+    pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
+        let (target, mut config) = self.target.resolve()?;
+        config.diff.max_truncated_prod_files = self
+            .max_truncated_files
+            .or(config.diff.max_truncated_prod_files);
+        Ok((target, config))
+    }
+}
+
+impl TargetOptions {
     pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
         let base_ref = match &self.base {
             Some(base) => base.clone(),
@@ -63,10 +79,7 @@ impl DiffOptions {
         } else {
             (self.head.clone(), resolve_ref("head", &self.head)?)
         };
-        let mut config = config::load_kantei_config(&self.repo, &head_sha)?;
-        config.diff.max_truncated_prod_files = self
-            .max_truncated_files
-            .or(config.diff.max_truncated_prod_files);
+        let config = config::load_kantei_config(&self.repo, &head_sha)?;
         let target = TargetInfo {
             repo: runner::repo_display(&self.repo),
             base_ref,
@@ -103,9 +116,10 @@ pub struct ReviewPlan {
 impl ReviewPlan {
     pub fn build(opts: DiffOptions) -> Result<Self> {
         let (target, config) = opts.resolve()?;
-        let files = git::changed_files(&opts.repo, &target.base_sha, &target.head_sha)?;
-        let diffs = git::diff_by_file(&opts.repo, &target.base_sha, &target.head_sha)?;
-        let coverage = shard::build_shards(&opts.repo, &target.head_sha, &files, &diffs, &config.diff);
+        let repo = &opts.target.repo;
+        let files = git::changed_files(repo, &target.base_sha, &target.head_sha)?;
+        let diffs = git::diff_by_file(repo, &target.base_sha, &target.head_sha)?;
+        let coverage = shard::build_shards(repo, &target.head_sha, &files, &diffs, &config.diff);
         let max_truncated_prod_files = config.diff.max_truncated_prod_files;
         let guard = match evaluate_diff_preflight_guard(
             &coverage,

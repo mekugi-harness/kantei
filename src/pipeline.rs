@@ -9,7 +9,7 @@ use crate::decision_log;
 use crate::git;
 use crate::kagami::{
     ChangedBoundarySummary, DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope,
-    KagamiIndex,
+    KagamiIndex, KagamiPreflight,
 };
 use crate::prompts;
 use crate::repro::{self, ReproProposal, SandboxMode};
@@ -21,14 +21,14 @@ use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
     DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
     RoutingInfo, StageDiagnostic, StaticGateReport, TestQualityFinding, UiMeta,
-    UsageSummary, Verdict,
+    TargetInfo, UsageSummary, Verdict,
 };
 use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -1157,6 +1157,32 @@ struct Stage23TaskOutput {
     usage: UsageSummary,
 }
 
+fn analyze_diff(
+    repo: &Path,
+    target: &TargetInfo,
+    scope: &KagamiDiffScope,
+    config: &config::KagamiConfig,
+    scip_files: &[PathBuf],
+    review_deadline: Option<std::time::Instant>,
+) -> (KagamiIndex, KagamiPreflight) {
+    let options = KagamiAnalysisOptions::from_config_and_cli(repo, config, scip_files);
+    let mut timeout = config
+        .timeout_secs
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_KAGAMI_TIMEOUT);
+    if let Some(deadline) = review_deadline {
+        timeout = timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+    KagamiIndex::build(
+        repo.to_owned(),
+        target.head_sha.clone(),
+        target.base_sha.clone(),
+        scope,
+        options,
+        timeout,
+    )
+}
+
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (target, mut kantei_cfg) = opts.diff.resolve()?;
     let base_sha = target.base_sha.clone();
@@ -1202,8 +1228,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         service_tier,
     );
 
-    let files = git::changed_files(&opts.diff.repo, &base_sha, &head_sha)?;
-    let diffs = git::diff_by_file(&opts.diff.repo, &base_sha, &head_sha)?;
+    let repo = opts.diff.target.repo;
+    let files = git::changed_files(&repo, &base_sha, &head_sha)?;
+    let diffs = git::diff_by_file(&repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
         Some(p) => decision_log::load(p)?,
@@ -1321,7 +1348,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let ui_cfg = kantei_cfg.validate_ui()?;
         match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
             UiRequirement::Required(cfg) => {
-                let repo_c = opts.diff.repo.clone();
+                let repo_c = repo.clone();
                 let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
                 if !preflight.all_ok() {
                     return Err(PreflightError(preflight.format_stage0_error()).into());
@@ -1331,7 +1358,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     .clone()
                     .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
                 let chromium_path = preflight.chromium_path.clone();
-                let repo_c2 = opts.diff.repo.clone();
+                let repo_c2 = repo.clone();
                 let hsha = head_sha.clone();
                 let ui_budget = Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
                 tokio::task::spawn_blocking(move || {
@@ -1343,7 +1370,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let sg_repo = opts.diff.repo.clone();
+    let sg_repo = repo.clone();
     let sg_head = head_sha.clone();
     let sg_files = files.clone();
     let sg_cfg = kantei_cfg.static_gates.clone();
@@ -1392,9 +1419,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Blocking prep off the async runtime: sharding + in-memory kagami + approach_gate
-    let prep_repo = opts.diff.repo.clone();
-    let prep_base = base_sha.clone();
-    let prep_head = head_sha.clone();
+    let prep_repo = repo.clone();
+    let prep_target = target.clone();
     let prep_files = files.clone();
     let prep_approach_mode = opts.approach_mode;
     let max_truncated_files = kantei_cfg.diff.max_truncated_prod_files;
@@ -1414,33 +1440,23 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     ) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let shard_plan = shard::build_shards(
-                &prep_repo, &prep_head, &prep_files, &diffs, &prep_diff,
+                &prep_repo, &prep_target.head_sha, &prep_files, &diffs, &prep_diff,
             );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
             let kagami_scope =
                 KagamiDiffScope::from_changed_files(&prep_files, &generated_set).with_diffs(&diffs);
-            let kagami_opts = KagamiAnalysisOptions::from_config_and_cli(
+            let (kagami, kagami_preflight) = analyze_diff(
                 &prep_repo,
+                &prep_target,
+                &kagami_scope,
                 &prep_kagami_cfg,
                 &prep_scip_files,
-            );
-            let kagami_timeout = prep_kagami_cfg
-                .timeout_secs
-                .map(Duration::from_secs)
-                .unwrap_or(DEFAULT_KAGAMI_TIMEOUT)
-                .min(run_deadline.saturating_duration_since(std::time::Instant::now()));
-            let (kagami, kagami_preflight) = KagamiIndex::build(
-                prep_repo.clone(),
-                prep_head.clone(),
-                prep_base.clone(),
-                &kagami_scope,
-                kagami_opts,
-                kagami_timeout,
+                Some(run_deadline),
             );
             let gate_eval = approach_gate::evaluate_gate_for_repo(
                 &prep_repo,
-                &prep_base,
-                &prep_head,
+                &prep_target.base_sha,
+                &prep_target.head_sha,
                 prep_approach_mode,
                 &prep_files,
             )?;
@@ -1488,7 +1504,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         None => String::new(),
     };
     let read_ctx = Arc::new(RepoReadContext {
-        repo: opts.diff.repo.clone(),
+        repo: repo.clone(),
         base_sha: base_sha.clone(),
         head_sha: head_sha.clone(),
         kagami: kagami.clone(),
@@ -2000,7 +2016,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let read_ctx = Arc::clone(&read_ctx);
         let auth = auth.clone();
         let model = model.clone();
-        let repo = opts.diff.repo.clone();
+        let repo = repo.clone();
         let base_sha_c = base_sha.clone();
         let head_sha_c = head_sha.clone();
         let ckey = advisory_plan.cache_key;
@@ -2491,7 +2507,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let head_to_base_c = Arc::clone(&head_to_base_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
-        let repo_c = opts.diff.repo.clone();
+        let repo_c = repo.clone();
         let verify_repro = opts.verify_repro;
         let sandbox = opts.sandbox;
         let sandbox_image = opts.sandbox_image.clone();
