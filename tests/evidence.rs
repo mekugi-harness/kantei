@@ -213,6 +213,42 @@ fn similarity_needs_a_touched_span_and_can_predate_the_diff() {
 }
 
 #[test]
+fn only_an_eligible_function_can_trigger_a_similarity_match() {
+    let repo = TempRepo::new("pair-scope");
+    let root = repo.path();
+    let old = HELPER.replace("score", "legacy");
+    write_files(
+        root,
+        &[
+            (".kantei.toml", "[diff]\nexclude_globs = ['legacy.rs']\n"),
+            ("legacy.rs", &old),
+            ("math.rs", HELPER),
+        ],
+    );
+    commit(root, "old pair");
+    write_files(
+        root,
+        &[
+            ("legacy.rs", &old.replace("    let", "    // edit\n    let")),
+            ("math.rs", &format!("// header\n{HELPER}")),
+        ],
+    );
+    let args = ["--working-tree"];
+    assert_eq!(evidence(root, &args, 0)["similar"]["total_pairs"], 0);
+
+    // Both old functions are still valid comparison targets for a new copy.
+    write_files(root, &[("new.rs", &HELPER.replace("score", "new_copy"))]);
+    let result = evidence(root, &args, 0);
+    let pairs = result["similar"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert!(
+        pairs
+            .iter()
+            .all(|p| p["symbol_a"] == "new_copy" || p["symbol_b"] == "new_copy")
+    );
+}
+
+#[test]
 fn snapshot_contents_and_config_follow_the_private_index() {
     let repo = TempRepo::new("private-index");
     let root = repo.path();

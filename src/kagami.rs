@@ -503,9 +503,12 @@ impl KagamiDiffScope {
 
     pub fn with_diffs(mut self, diffs: &HashMap<String, String>) -> Self {
         self.has_diff_lines = true;
+        // Excluded files can supply graph context, but their hunks cannot
+        // qualify a pair whose eligible endpoint was untouched.
+        let code: HashSet<_> = self.code_prod_paths.iter().collect();
         for (raw_path, diff_text) in diffs {
             let norm = normalize_path(raw_path);
-            if norm.is_empty() {
+            if !code.contains(&norm) {
                 continue;
             }
             let parsed = parse_changed_file_lines(diff_text);
@@ -2577,12 +2580,11 @@ impl KagamiIndex {
         scope: &KagamiDiffScope,
         timeout: Duration,
     ) -> Result<Vec<SimilarPair>, String> {
-        let focus_paths: HashSet<String> = scope
-            .code_prod_paths
-            .iter()
-            .map(|p| normalize_path(p))
-            .filter(|p| !p.is_empty() && (!scope.has_diff_lines || scope.changed_lines_by_file.contains_key(p)))
-            .collect();
+        let focus_paths: HashSet<String> = if scope.has_diff_lines {
+            scope.changed_lines_by_file.keys().cloned().collect()
+        } else {
+            scope.code_prod_paths.iter().cloned().collect()
+        };
         if focus_paths.is_empty() {
             return Ok(Vec::new());
         }
