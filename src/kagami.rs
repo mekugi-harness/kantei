@@ -440,7 +440,6 @@ pub struct KagamiDiffScope {
     pub all_changed_paths: HashSet<String>,
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
-    pub has_diff_lines: bool,
     pub has_prod_code_deletions: bool,
     pub has_code_deletions: bool,
     pub has_any_deletions: bool,
@@ -448,7 +447,11 @@ pub struct KagamiDiffScope {
 }
 
 impl KagamiDiffScope {
-    pub fn from_changed_files(files: &[ChangedFile], generated_set: &HashSet<String>) -> Self {
+    pub fn from_changed_files(
+        files: &[ChangedFile],
+        generated_set: &HashSet<String>,
+        diffs: &HashMap<String, String>,
+    ) -> Self {
         let mut scope = Self::default();
         for f in files {
             let norm_path = normalize_path(&f.path);
@@ -494,29 +497,17 @@ impl KagamiDiffScope {
                 if is_markdown_path(&norm_path) {
                     scope.changed_md_paths.push(norm_path);
                 } else {
+                    if let Some(diff) = diffs.get(&f.path) {
+                        let lines = parse_changed_file_lines(diff);
+                        if !lines.is_empty() {
+                            scope.changed_lines_by_file.insert(norm_path.clone(), lines);
+                        }
+                    }
                     scope.code_prod_paths.push(norm_path);
                 }
             }
         }
         scope
-    }
-
-    pub fn with_diffs(mut self, diffs: &HashMap<String, String>) -> Self {
-        self.has_diff_lines = true;
-        // Excluded files can supply graph context, but their hunks cannot
-        // qualify a pair whose eligible endpoint was untouched.
-        let code: HashSet<_> = self.code_prod_paths.iter().collect();
-        for (raw_path, diff_text) in diffs {
-            let norm = normalize_path(raw_path);
-            if !code.contains(&norm) {
-                continue;
-            }
-            let parsed = parse_changed_file_lines(diff_text);
-            if !parsed.is_empty() {
-                self.changed_lines_by_file.insert(norm, parsed);
-            }
-        }
-        self
     }
 
     #[cfg(test)]
@@ -2580,11 +2571,7 @@ impl KagamiIndex {
         scope: &KagamiDiffScope,
         timeout: Duration,
     ) -> Result<Vec<SimilarPair>, String> {
-        let focus_paths: HashSet<String> = if scope.has_diff_lines {
-            scope.changed_lines_by_file.keys().cloned().collect()
-        } else {
-            scope.code_prod_paths.iter().cloned().collect()
-        };
+        let focus_paths: HashSet<_> = scope.changed_lines_by_file.keys().cloned().collect();
         if focus_paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -2619,9 +2606,6 @@ impl KagamiIndex {
             find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
         })
         .map_err(|e| e.into_message("similar"))?;
-        if !scope.has_diff_lines {
-            return Ok(pairs);
-        }
         pairs.retain(|pair| {
             let a_hit = scope
                 .changed_lines_by_file
@@ -4018,6 +4002,12 @@ mod tests {
             std::fs::write(&full, content).expect("write fixture file");
         }
 
+        fn diff_scope(&self, base: &str, head: &str) -> KagamiDiffScope {
+            let files = git::changed_files(self.path(), base, head).unwrap();
+            let diffs = git::diff_by_file(self.path(), base, head).unwrap();
+            KagamiDiffScope::from_changed_files(&files, &HashSet::new(), &diffs)
+        }
+
         fn commit_all(&self, msg: &str) -> String {
             self.git(&["add", "-A"]);
             self.git(&["commit", "-q", "-m", msg]);
@@ -4221,12 +4211,12 @@ mod tests {
         );
         let head_sha = repo.commit_all("add duplicate in single changed file");
 
-        let focus = vec!["src/changed.rs".to_string()];
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (_index, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
             base_sha,
-            &KagamiDiffScope::from_paths(&focus),
+            &scope,
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
@@ -4560,9 +4550,7 @@ mod tests {
         repo.write("after.rs", &format!("{old}fn newly_unused() {{}}\n"));
         let head = repo.commit_all("move and edit");
 
-        let files = crate::git::changed_files(repo.path(), &base, &head).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base, &head).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base, &head);
         let (_, result) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head,
@@ -4715,8 +4703,7 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("head");
 
-        let changed = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&changed, &HashSet::new());
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (_idx, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
@@ -4765,6 +4752,7 @@ struct PreexistingDeadType {
             "Cargo.toml",
             "[package]\nname = \"simopts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
+        let base_sha = repo.commit_all("base");
         let prose = "# Architecture\n\n## Overview\n\nThe review harness isolates diff inspection from the author conversation and enforces proof-backed blocking findings across every repository boundary.\n\nEach stage runs in a fresh read-only context and reports deterministic metrics and structured JSON verdicts for downstream consumers.\n";
         repo.write("docs/a.md", prose);
         repo.write("docs/b.md", prose);
@@ -4818,11 +4806,11 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("init");
 
-        let scope = KagamiDiffScope::from_paths(&["src/calc.ts".to_string(), "docs/a.md".to_string()]);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (_idx_default, pf_default) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha.clone(),
-            head_sha.clone(),
+            base_sha.clone(),
             &scope,
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
@@ -4850,7 +4838,7 @@ struct PreexistingDeadType {
         let (_idx_cross, pf_cross) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha.clone(),
-            head_sha.clone(),
+            base_sha.clone(),
             &scope,
             cross_opts,
             DEFAULT_KAGAMI_TIMEOUT,
@@ -5113,8 +5101,7 @@ struct PreexistingDeadType {
         let del_base = del_repo.commit_all("base");
         std::fs::remove_file(del_repo.path().join("README.md")).unwrap();
         let del_head = del_repo.commit_all("delete readme");
-        let del_changed = crate::git::changed_files(del_repo.path(), &del_base, &del_head).unwrap();
-        let del_scope = KagamiDiffScope::from_changed_files(&del_changed, &HashSet::new());
+        let del_scope = del_repo.diff_scope(&del_base, &del_head);
         let (_idx2, pf2) = KagamiIndex::build(
             del_repo.path().to_path_buf(),
             del_head,
@@ -5146,8 +5133,7 @@ struct PreexistingDeadType {
         dir_repo.write("src/main.rs", "mod api;\nfn main() {}\n");
         dir_repo.write("src/api.rs", "pub fn other() {}\n");
         let dir_head = dir_repo.commit_all("head");
-        let dir_changed = crate::git::changed_files(dir_repo.path(), &dir_base, &dir_head).unwrap();
-        let dir_scope = KagamiDiffScope::from_changed_files(&dir_changed, &HashSet::new());
+        let dir_scope = dir_repo.diff_scope(&dir_base, &dir_head);
         assert!(dir_scope.changed_md_paths.is_empty());
         let (_idx3, pf3) = KagamiIndex::build(
             dir_repo.path().to_path_buf(),
@@ -5177,8 +5163,7 @@ struct PreexistingDeadType {
             "# Demo\n\nOld [broken](docs/missing.md).\n\nNew [broken2](docs/missing.md).\n",
         );
         let dup_head = dup_repo.commit_all("head");
-        let dup_changed = crate::git::changed_files(dup_repo.path(), &dup_base, &dup_head).unwrap();
-        let dup_scope = KagamiDiffScope::from_changed_files(&dup_changed, &HashSet::new());
+        let dup_scope = dup_repo.diff_scope(&dup_base, &dup_head);
         let (_idx4, pf4) = KagamiIndex::build(
             dup_repo.path().to_path_buf(),
             dup_head,
@@ -5247,9 +5232,7 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("head");
 
-        let changed = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&changed, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (_idx, pf) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
@@ -5578,9 +5561,7 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("head");
 
-        let changed = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&changed, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (idx, _pf) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
@@ -5698,9 +5679,7 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("remove callers and delete doomed.rs");
 
-        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         assert!(scope.has_prod_code_deletions);
 
         let (_idx, preflight) = KagamiIndex::build(
@@ -5769,10 +5748,7 @@ struct PreexistingDeadType {
         // 1. Purely additive PR: no deletions -> unchanged_dead skipped and base OnceLock untouched
         repo.write("src/extra.rs", "pub fn added() -> i32 { 2 }\n");
         let add_sha = repo.commit_all("additive");
-        let add_files = crate::git::changed_files(repo.path(), &base_sha, &add_sha).unwrap();
-        let add_diffs = crate::git::diff_by_file(repo.path(), &base_sha, &add_sha).unwrap();
-        let add_scope =
-            KagamiDiffScope::from_changed_files(&add_files, &HashSet::new()).with_diffs(&add_diffs);
+        let add_scope = repo.diff_scope(&base_sha, &add_sha);
         assert!(!add_scope.has_prod_code_deletions);
         let (add_idx, add_preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5792,10 +5768,7 @@ struct PreexistingDeadType {
         repo.write(".kagami.toml", "[dead]\nallowlist = \".deadcode-allowlist\"\n");
         repo.write("src/main.rs", "mod helper;\nfn main() {}\n");
         let cfg_sha = repo.commit_all("config drift and delete call");
-        let cfg_files = crate::git::changed_files(repo.path(), &base_sha, &cfg_sha).unwrap();
-        let cfg_diffs = crate::git::diff_by_file(repo.path(), &base_sha, &cfg_sha).unwrap();
-        let cfg_scope =
-            KagamiDiffScope::from_changed_files(&cfg_files, &HashSet::new()).with_diffs(&cfg_diffs);
+        let cfg_scope = repo.diff_scope(&base_sha, &cfg_sha);
         assert!(cfg_scope.has_prod_code_deletions);
         let (_cfg_idx, cfg_preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5927,9 +5900,7 @@ struct PreexistingDeadType {
         repo.write("src/big.rs", &head_big);
         let head_sha = repo.commit_all("add new duplicate");
 
-        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
 
         let (_idx, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5974,9 +5945,7 @@ struct PreexistingDeadType {
         repo.write("src/many.rs", &many_dead);
         let head_sha = repo.commit_all("add 30 dead helpers");
 
-        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         assert!(!scope.has_prod_code_deletions);
         assert!(!scope.has_any_deletions);
 
@@ -6026,9 +5995,7 @@ struct PreexistingDeadType {
         repo.write("src/main.rs", "mod leaf;\nmod wrap;\nfn main() {}\n");
         let head_sha = repo.commit_all("remove main->wrap and edit wrap");
 
-        let files = crate::git::changed_files(repo.path(), &base_sha, &head_sha).unwrap();
-        let diffs = crate::git::diff_by_file(repo.path(), &base_sha, &head_sha).unwrap();
-        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let scope = repo.diff_scope(&base_sha, &head_sha);
         let (_idx, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
@@ -6068,10 +6035,7 @@ struct PreexistingDeadType {
         );
         bucket_repo.write("src/big.rs", &many);
         let b_head = bucket_repo.commit_all("append 66th copy");
-        let b_files = crate::git::changed_files(bucket_repo.path(), &b_base, &b_head).unwrap();
-        let b_diffs = crate::git::diff_by_file(bucket_repo.path(), &b_base, &b_head).unwrap();
-        let b_scope =
-            KagamiDiffScope::from_changed_files(&b_files, &HashSet::new()).with_diffs(&b_diffs);
+        let b_scope = bucket_repo.diff_scope(&b_base, &b_head);
         let (_b_idx, b_preflight) = KagamiIndex::build(
             bucket_repo.path().to_path_buf(),
             b_head,
@@ -6095,10 +6059,7 @@ struct PreexistingDeadType {
         let m_base = md_repo.commit_all("base docs");
         md_repo.git(&["mv", "docs/index.md", "docs/overview.md"]);
         let m_head = md_repo.commit_all("rename index.md to overview.md");
-        let m_files = crate::git::changed_files(md_repo.path(), &m_base, &m_head).unwrap();
-        let m_diffs = crate::git::diff_by_file(md_repo.path(), &m_base, &m_head).unwrap();
-        let m_scope =
-            KagamiDiffScope::from_changed_files(&m_files, &HashSet::new()).with_diffs(&m_diffs);
+        let m_scope = md_repo.diff_scope(&m_base, &m_head);
         assert!(m_scope.has_md_renames);
         let (_m_idx, m_preflight) = KagamiIndex::build(
             md_repo.path().to_path_buf(),
@@ -6135,10 +6096,7 @@ struct PreexistingDeadType {
             "mod leaf;\npub fn exported_entry() -> i32 { leaf::leaf_ep() }\n",
         );
         let ep_head = ep_repo.commit_all("remove no_mangle export");
-        let ep_files = crate::git::changed_files(ep_repo.path(), &ep_base, &ep_head).unwrap();
-        let ep_diffs = crate::git::diff_by_file(ep_repo.path(), &ep_base, &ep_head).unwrap();
-        let ep_scope =
-            KagamiDiffScope::from_changed_files(&ep_files, &HashSet::new()).with_diffs(&ep_diffs);
+        let ep_scope = ep_repo.diff_scope(&ep_base, &ep_head);
         let (_ep_idx, ep_preflight) = KagamiIndex::build(
             ep_repo.path().to_path_buf(),
             ep_head,
@@ -6270,6 +6228,8 @@ struct PreexistingDeadType {
     #[test]
     fn test_similar_for_scope_excludes_test_functions() {
         let repo = TempGitRepo::new("similar-excludes-tests");
+        repo.write("src/lib.rs", "");
+        let base_sha = repo.commit_all("base");
         let body = r#"
     let mut acc = 0;
     for i in 0..input.len() {
@@ -6289,22 +6249,17 @@ struct PreexistingDeadType {
         );
         let head_sha = repo.commit_all("init");
 
-        let mut scope = KagamiDiffScope::default();
-        scope.code_prod_paths.push("src/lib.rs".to_string());
-        scope.all_changed_paths.insert("src/lib.rs".to_string());
-        let (idx, _) = KagamiIndex::build(
+        let scope = repo.diff_scope(&base_sha, &head_sha);
+        let (_, preflight) = KagamiIndex::build(
             repo.dir.clone(),
-            head_sha.clone(),
             head_sha,
+            base_sha,
             &scope,
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-
-        let sim = idx
-            .similar_for_scope(&scope, Duration::from_secs(15))
-            .expect("similar_for_scope should succeed");
-        let count = sim.len();
+        let sim = preflight.similar.expect("expected similar output");
+        let count = sim.total_pairs;
         assert_eq!(
             count, 0,
             "#[cfg(test)] helper must be excluded from prod similarity pairs: {sim:?}"

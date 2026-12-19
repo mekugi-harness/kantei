@@ -32,7 +32,7 @@ impl Evidence {
                 })
                 .map(|file| file.path.clone())
                 .collect();
-            let scope = KagamiDiffScope::from_changed_files(&files, &generated).with_diffs(&diffs);
+            let scope = KagamiDiffScope::from_changed_files(&files, &generated, &diffs);
             analyze_diff(
                 &opts.repo,
                 &target,

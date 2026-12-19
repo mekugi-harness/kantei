@@ -1445,7 +1445,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
             let kagami_scope =
-                KagamiDiffScope::from_changed_files(&prep_files, &generated_set).with_diffs(&diffs);
+                KagamiDiffScope::from_changed_files(&prep_files, &generated_set, &diffs);
             let (kagami, kagami_preflight) = analyze_diff(
                 &prep_repo,
                 &prep_target,
@@ -3708,7 +3708,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        let scope = KagamiDiffScope::from_changed_files(&files, &generated_set);
+        let scope = KagamiDiffScope::from_changed_files(&files, &generated_set, &HashMap::new());
         assert_eq!(
             scope.code_prod_paths,
             vec![
