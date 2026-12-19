@@ -85,7 +85,9 @@ Source spans and boundary line ranges are one-based and inclusive.
 - `dead` lists newly dead symbols in changed production files.
   Subtraction accounts for recognized renames and line shifts.
   A declaration can lose its last caller outside the edited lines.
-- `unchanged_dead` looks for helpers orphaned by production deletions.
+- `unchanged_dead` looks for helpers orphaned by production deletions
+  in scope. Excluded changes cannot supply former callers or suppress
+  results from eligible files.
   Status `ok` includes symbols with up to five `former_callers_in_diff`
   each, traced up to six hops. Their `base_line` identifies the former
   caller declaration. An optional `via` gives intermediate symbols.
@@ -106,10 +108,11 @@ Source spans and boundary line ranges are one-based and inclusive.
 `dead` and `doc_diagnostics` each show up to 25 `symbols` with a
 `total_dead` count. `unchanged_dead` shows up to 10 `symbols` with
 `total_unchanged_dead`. `similar` shows up to 15 `pairs` with
-`total_pairs`. Counts precede row limits. A `truncated` flag marks
-a shortened list or an early stop during boundary analysis. A null
-section means no report was produced. Unsupported languages and source
-blobs over 4 MiB can be skipped.
+`total_pairs`. Counts precede row limits. A section's `truncated` flag
+marks a row limit or an early stop during boundary analysis. The nested
+lists of callers, files and bridges have independent limits without
+flags. A null section means no report was produced. Unsupported
+languages and source blobs over 4 MiB can be skipped.
 
 Check `diagnostic.status` and the process exit code together.
 

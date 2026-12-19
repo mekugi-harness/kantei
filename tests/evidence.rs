@@ -438,6 +438,62 @@ fn caps_follow_matching_even_beyond_the_review_patch_budget() {
 }
 
 #[test]
+fn excluded_deletions_do_not_suppress_orphans_from_an_eligible_move() {
+    let repo = TempRepo::new("excluded-caller");
+    let root = repo.path();
+    let mut helpers = String::from("pub fn retired() {}\n");
+    let mut excluded = String::from("use crate::helpers;\npub fn run() {\n");
+    for i in 0..26 {
+        helpers.push_str(&format!("pub fn helper_{i}() {{}}\n"));
+        excluded.push_str(&format!("    helpers::helper_{i}();\n"));
+    }
+    excluded.push_str("}\n");
+    let original = "use crate::helpers;\npub fn start() {\n    helpers::retired();\n}\n";
+    write_files(
+        root,
+        &[
+            (
+                ".kantei.toml",
+                "[diff]\nexclude_globs = ['src/legacy.rs']\n",
+            ),
+            ("Cargo.toml", CARGO),
+            (
+                "src/main.rs",
+                "mod helpers;\nmod legacy;\nmod entry;\nfn main() { legacy::run(); entry::start(); }\n",
+            ),
+            ("src/entry.rs", original),
+            ("src/helpers.rs", &helpers),
+            ("src/legacy.rs", &excluded),
+        ],
+    );
+    commit(root, "base");
+    run_git(root, &["rm", "src/legacy.rs"]);
+    run_git(root, &["mv", "src/entry.rs", "src/active.rs"]);
+    write_files(
+        root,
+        &[
+            (
+                "src/main.rs",
+                "mod helpers;\nmod active;\nfn main() { active::start(); }\n",
+            ),
+            (
+                "src/active.rs",
+                &original.replace("    helpers::retired();\n", ""),
+            ),
+        ],
+    );
+    let result = evidence(root, &["--working-tree"], 0);
+    assert_eq!(result["files_changed"], 3);
+    let orphans = &result["unchanged_dead"];
+    assert_eq!(orphans["status"], "ok");
+    assert_eq!(names(orphans), ["retired"]);
+    assert_eq!(
+        orphans["symbols"][0]["former_callers_in_diff"],
+        json!([{"file":"src/entry.rs", "symbol":"start", "base_line":2}])
+    );
+}
+
+#[test]
 fn optional_orphan_pass_distinguishes_empty_skipped_limited_and_suppressed() {
     let repo = TempRepo::new("orphan-limits");
     let root = repo.path();

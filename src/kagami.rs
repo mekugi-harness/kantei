@@ -440,7 +440,8 @@ pub struct KagamiDiffScope {
     pub all_changed_paths: HashSet<String>,
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
-    pub has_prod_code_deletions: bool,
+    // Former callers are identified in the base graph, even across moves.
+    pub prod_deletion_paths: HashSet<String>,
     pub has_code_deletions: bool,
     pub has_any_deletions: bool,
     pub has_md_renames: bool,
@@ -466,9 +467,9 @@ impl KagamiDiffScope {
             if let Some(ref old) = norm_old {
                 scope.all_changed_paths.insert(old.clone());
             }
+            let base_path = norm_old.as_ref().unwrap_or(&norm_path);
             if !norm_path.is_empty() && !f.status.starts_with('A') && !f.status.starts_with('D') {
-                let base_path = norm_old.unwrap_or_else(|| norm_path.clone());
-                scope.head_to_base.insert(norm_path.clone(), base_path);
+                scope.head_to_base.insert(norm_path.clone(), base_path.clone());
             }
             if (f.status.starts_with('R') || f.old_path.is_some())
                 && (is_markdown_path(&norm_path)
@@ -485,7 +486,7 @@ impl KagamiDiffScope {
                 {
                     scope.has_code_deletions = true;
                     if !f.is_test {
-                        scope.has_prod_code_deletions = true;
+                        scope.prod_deletion_paths.insert(base_path.clone());
                     }
                 }
             }
@@ -526,7 +527,7 @@ impl KagamiDiffScope {
                 scope.code_prod_paths.push(norm);
             }
         }
-        scope.has_prod_code_deletions = !scope.code_prod_paths.is_empty();
+        scope.prod_deletion_paths.extend(scope.code_prod_paths.iter().cloned());
         scope.has_code_deletions = !scope.code_prod_paths.is_empty();
         scope.has_any_deletions = !scope.all_changed_paths.is_empty();
         scope
@@ -2057,7 +2058,7 @@ impl KagamiIndex {
         scope: &KagamiDiffScope,
         remaining: Duration,
     ) -> Result<UnchangedDeadOutcome, String> {
-        if self.inner.base_sha == self.inner.head_sha || !scope.has_prod_code_deletions {
+        if self.inner.base_sha == self.inner.head_sha || scope.prod_deletion_paths.is_empty() {
             return Ok(UnchangedDeadOutcome::Skipped { reason: "no production code deletions" });
         }
         let head_idx = self.resolve_ref(false)?;
@@ -2316,21 +2317,24 @@ impl KagamiIndex {
                             curr.kind,
                         )
                     });
-                    let retained_in_dead_changed_caller = scope
-                        .all_changed_paths
-                        .contains(&pred.file)
+                    let changed = scope.all_changed_paths.contains(&pred.file);
+                    let retained_in_dead_caller = changed
                         && !pred.is_entrypoint
                         && head_dead_keys.contains(&pred_head_key)
                         && curr_head_key
                             .as_ref()
                             .is_some_and(|ck| head_live_edges.contains(&(pred_head_key.clone(), ck.clone())));
-                    if scope.all_changed_paths.contains(&pred.file) && !retained_in_dead_changed_caller {
-                        callers.push(FormerCallerInDiff {
-                            file: pred.file.clone(),
-                            symbol: pred.qualified_name.clone(),
-                            base_line: pred.span.start_line,
-                            via: next_via,
-                        });
+                    if changed && !retained_in_dead_caller {
+                        // A removed edge ends this path. Only an eligible deletion
+                        // can supply a caller or contribute to the suppression limit.
+                        if scope.prod_deletion_paths.contains(&pred.file) {
+                            callers.push(FormerCallerInDiff {
+                                file: pred.file.clone(),
+                                symbol: pred.qualified_name.clone(),
+                                base_line: pred.span.start_line,
+                                via: next_via,
+                            });
+                        }
                         continue;
                     }
                     if !visited.contains(pred_id) {
@@ -5680,7 +5684,7 @@ struct PreexistingDeadType {
         let head_sha = repo.commit_all("remove callers and delete doomed.rs");
 
         let scope = repo.diff_scope(&base_sha, &head_sha);
-        assert!(scope.has_prod_code_deletions);
+        assert!(!scope.prod_deletion_paths.is_empty());
 
         let (_idx, preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
@@ -5749,7 +5753,7 @@ struct PreexistingDeadType {
         repo.write("src/extra.rs", "pub fn added() -> i32 { 2 }\n");
         let add_sha = repo.commit_all("additive");
         let add_scope = repo.diff_scope(&base_sha, &add_sha);
-        assert!(!add_scope.has_prod_code_deletions);
+        assert!(add_scope.prod_deletion_paths.is_empty());
         let (add_idx, add_preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             add_sha,
@@ -5769,7 +5773,7 @@ struct PreexistingDeadType {
         repo.write("src/main.rs", "mod helper;\nfn main() {}\n");
         let cfg_sha = repo.commit_all("config drift and delete call");
         let cfg_scope = repo.diff_scope(&base_sha, &cfg_sha);
-        assert!(cfg_scope.has_prod_code_deletions);
+        assert!(!cfg_scope.prod_deletion_paths.is_empty());
         let (_cfg_idx, cfg_preflight) = KagamiIndex::build(
             repo.path().to_path_buf(),
             cfg_sha.clone(),
@@ -5946,7 +5950,7 @@ struct PreexistingDeadType {
         let head_sha = repo.commit_all("add 30 dead helpers");
 
         let scope = repo.diff_scope(&base_sha, &head_sha);
-        assert!(!scope.has_prod_code_deletions);
+        assert!(scope.prod_deletion_paths.is_empty());
         assert!(!scope.has_any_deletions);
 
         let (idx, preflight) = KagamiIndex::build(
