@@ -5,10 +5,10 @@ use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
-use kagami::graph::dead::{DeadKinds, DeadOptions, DeadScope, DeadSymbol, analyze_dead};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead};
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
-use kagami::ir::similar::{SimilarOptions, find_similar_all_cancellable};
+use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
 use kagami::lang::CancelledError;
 use kagami::model::{Confidence, EdgeKind, Language, SymbolKind};
 use kagami::walker::detect_language;
@@ -595,18 +595,34 @@ pub struct UnchangedDeadReport {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeadFindings {
+    #[serde(flatten)]
+    pub report: DeadReport,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl DeadFindings {
+    fn limited(mut report: DeadReport, limit: usize) -> Self {
+        let truncated = report.symbols.len() > limit;
+        report.symbols.truncate(limit);
+        Self { report, truncated }
+    }
+}
+
 enum UnchangedDeadOutcome {
     Skipped,
     Suppressed { raw_count: usize },
-    Report(Value),
+    Report(UnchangedDeadReport),
 }
 
 #[derive(Debug, Clone)]
 pub struct KagamiPreflight {
-    pub dead: Option<Value>,
-    pub unchanged_dead: Option<Value>,
-    pub doc_diagnostics: Option<Value>,
-    pub similar: Option<Value>,
+    pub dead: Option<DeadFindings>,
+    pub unchanged_dead: Option<UnchangedDeadReport>,
+    pub doc_diagnostics: Option<DeadFindings>,
+    pub similar: Option<Vec<SimilarPair>>,
     pub boundaries: Option<ChangedBoundarySummary>,
     pub diagnostic: StageDiagnostic,
 }
@@ -1822,20 +1838,9 @@ impl KagamiIndex {
         let doc_ms = t_docs.elapsed().as_millis();
 
         let diagnostic = if errors.is_empty() {
-            let dead_count = dead
-                .as_ref()
-                .and_then(|v| v.get("total_dead"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let doc_count = doc_diagnostics
-                .as_ref()
-                .and_then(|v| v.get("total_dead"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let sim_count = similar
-                .as_ref()
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+            let dead_count = dead.as_ref().map_or(0, |d| d.report.total_dead);
+            let doc_count = doc_diagnostics.as_ref().map_or(0, |d| d.report.total_dead);
+            let sim_count = similar.as_ref().map_or(0, Vec::len);
             let bound_suffix = match &boundaries {
                 Some(b) => format!(
                     ", boundaries={} ({} bridges, {bound_ms}ms)",
@@ -1849,10 +1854,7 @@ impl KagamiIndex {
                     ", unchanged_dead=suppressed({raw_count}>{UNCHANGED_DEAD_CIRCUIT_BREAKER}, {unchanged_ms}ms)"
                 )
             } else if let Some(ref val) = unchanged_dead {
-                let cnt = val
-                    .get("total_unchanged_dead")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let cnt = val.total_unchanged_dead;
                 format!(", unchanged_dead={cnt} ({unchanged_ms}ms)")
             } else {
                 String::new()
@@ -1962,7 +1964,7 @@ impl KagamiIndex {
         serde_json::to_value(&report).map_err(|e| format!("serialize kagami blast-radius: {e}"))
     }
 
-    pub fn dead_for_scope(&self, scope: &KagamiDiffScope) -> Result<Option<Value>, String> {
+    fn dead_for_scope(&self, scope: &KagamiDiffScope) -> Result<Option<DeadFindings>, String> {
         let exact_paths: HashSet<String> = scope
             .code_prod_paths
             .iter()
@@ -2046,17 +2048,7 @@ impl KagamiIndex {
                 .then_with(|| a.span.start_line.cmp(&b.span.start_line))
                 .then_with(|| a.symbol.cmp(&b.symbol))
         });
-        let truncated = report.symbols.len() > DEAD_ROW_LIMIT;
-        if truncated {
-            report.symbols.truncate(DEAD_ROW_LIMIT);
-        }
-
-        let mut val = serde_json::to_value(&report)
-            .map_err(|e| format!("serialize kagami dead: {e}"))?;
-        if truncated && let Some(obj) = val.as_object_mut() {
-            obj.insert("truncated".to_string(), Value::Bool(true));
-        }
-        Ok(Some(val))
+        Ok(Some(DeadFindings::limited(report, DEAD_ROW_LIMIT)))
     }
 
     fn unchanged_dead_for_scope(
@@ -2412,15 +2404,13 @@ impl KagamiIndex {
             symbols: attributed,
             truncated,
         };
-        serde_json::to_value(&report)
-            .map(UnchangedDeadOutcome::Report)
-            .map_err(|e| format!("serialize kagami unchanged dead: {e}"))
+        Ok(UnchangedDeadOutcome::Report(report))
     }
 
-    pub fn doc_diagnostics_for_scope(
+    fn doc_diagnostics_for_scope(
         &self,
         scope: &KagamiDiffScope,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<DeadFindings>, String> {
         if scope.changed_md_paths.is_empty() && scope.all_changed_paths.is_empty() {
             return Ok(None);
         }
@@ -2571,25 +2561,15 @@ impl KagamiIndex {
         report.total_dead = final_symbols.len();
         report.unreferenced = unreferenced;
         report.unreachable_clusters = unreachable_clusters;
-        let truncated = final_symbols.len() > DOC_DIAGNOSTICS_ROW_LIMIT;
-        if truncated {
-            final_symbols.truncate(DOC_DIAGNOSTICS_ROW_LIMIT);
-        }
         report.symbols = final_symbols;
-
-        let mut val = serde_json::to_value(&report)
-            .map_err(|e| format!("serialize kagami doc diagnostics: {e}"))?;
-        if truncated && let Some(obj) = val.as_object_mut() {
-            obj.insert("truncated".to_string(), Value::Bool(true));
-        }
-        Ok(Some(val))
+        Ok(Some(DeadFindings::limited(report, DOC_DIAGNOSTICS_ROW_LIMIT)))
     }
 
-    pub fn similar_for_scope(
+    fn similar_for_scope(
         &self,
         scope: &KagamiDiffScope,
         timeout: Duration,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Vec<SimilarPair>>, String> {
         if !scope.has_diff_lines {
             return self.similar_for_paths(&scope.code_prod_paths, timeout);
         }
@@ -2600,7 +2580,7 @@ impl KagamiIndex {
             .filter(|p| !p.is_empty() && scope.changed_lines_by_file.contains_key(p))
             .collect();
         if focus_paths.is_empty() {
-            return Ok(Some(Value::Array(Vec::new())));
+            return Ok(Some(Vec::new()));
         }
         let indexed = self.resolve_ref(false)?;
         let mut all_funcs: Vec<_> = indexed
@@ -2645,16 +2625,14 @@ impl KagamiIndex {
             a_hit || b_hit
         });
         pairs.truncate(SIMILAR_LIMIT);
-        serde_json::to_value(&pairs)
-            .map(Some)
-            .map_err(|e| format!("serialize kagami similar: {e}"))
+        Ok(Some(pairs))
     }
 
-    pub fn similar_for_paths(
+    fn similar_for_paths(
         &self,
         paths: &[String],
         timeout: Duration,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Vec<SimilarPair>>, String> {
         let focus_paths: HashSet<String> = paths
             .iter()
             .map(|p| normalize_path(p))
@@ -2685,9 +2663,7 @@ impl KagamiIndex {
             find_similar_all_cancellable(&all_funcs, &[], &opts, Some(cancel.flag()))
         })
         .map_err(|e| e.into_message("similar"))?;
-        serde_json::to_value(&pairs)
-            .map(Some)
-            .map_err(|e| format!("serialize kagami similar: {e}"))
+        Ok(Some(pairs))
     }
 
     pub fn changed_symbol_boundaries(
@@ -4138,11 +4114,7 @@ mod tests {
         );
 
         let dead = preflight.dead.expect("expected dead report");
-        let dead_names: Vec<&str> = dead["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let dead_names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(dead_names.contains(&"head_only_dead"), "dead={dead_names:?}");
         assert!(!dead_names.contains(&"dirty_worktree_only"), "dead={dead_names:?}");
@@ -4202,11 +4174,7 @@ mod tests {
         assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
 
         let dead = preflight.dead.expect("expected dead report");
-        let dead_names: Vec<&str> = dead["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let dead_names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(dead_names.contains(&"dead_in_helper"), "dead={dead_names:?}");
         assert!(dead_names.contains(&"otherSiblingDead"), "dead={dead_names:?}");
@@ -4296,14 +4264,11 @@ mod tests {
 
         let pairs = preflight
             .similar
-            .expect("expected similar output")
-            .as_array()
-            .cloned()
-            .expect("similar pairs array");
+            .expect("expected similar output");
         assert!(
             pairs.iter().any(|p| {
-                let fa = p["file_a"].as_str().unwrap_or("");
-                let fb = p["file_b"].as_str().unwrap_or("");
+                let fa = &p.file_a;
+                let fb = &p.file_b;
                 (fa == "src/changed.rs" && fb == "src/existing.rs")
                     || (fa == "src/existing.rs" && fb == "src/changed.rs")
             }),
@@ -4352,10 +4317,7 @@ mod tests {
         assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
 
         let dead = preflight.dead.expect("expected dead report");
-        let syms = dead["symbols"].as_array().expect("dead symbols array");
-        let files: HashSet<&str> = syms
-            .iter()
-            .filter_map(|s| s.get("file").and_then(Value::as_str))
+        let files: HashSet<&str> = dead.report.symbols.iter().map(|s| s.file.as_str())
             .collect();
         assert!(
             files.contains("src/mod_24.rs"),
@@ -4408,11 +4370,7 @@ mod tests {
         );
         assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
         let dead = preflight.dead.expect("expected dead report");
-        let names: Vec<&str> = dead["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(names.contains(&"real_dead_fn"), "names={names:?}");
         assert!(!names.contains(&"allowlisted_dead_fn"), "names={names:?}");
@@ -4462,11 +4420,7 @@ mod tests {
         );
         assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
         let dead = preflight.dead.expect("expected dead report");
-        let names: Vec<&str> = dead["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(!names.contains(&"ignoredFixtureDead"), "names={names:?}");
         assert!(names.contains(&"keptFixtureDead"), "names={names:?}");
@@ -4649,9 +4603,9 @@ mod tests {
         );
         assert_eq!(result.diagnostic.status, "ok", "{}", result.diagnostic.message);
         let dead = result.dead.expect("new dead symbol");
-        let symbols = dead["symbols"].as_array().unwrap();
+        let symbols = dead.report.symbols;
         assert_eq!(symbols.len(), 1, "{symbols:?}");
-        assert_eq!(symbols[0]["symbol"], "newly_unused");
+        assert_eq!(symbols[0].symbol, "newly_unused");
     }
 
     #[test]
@@ -4716,11 +4670,7 @@ struct PreexistingDeadType {
         );
         assert_eq!(pf_resolved.diagnostic.status, "ok", "{}", pf_resolved.diagnostic.message);
         let dead = pf_resolved.dead.expect("expected dead report");
-        let names: HashSet<&str> = dead["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let names: HashSet<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(names.contains("newly_dead_fn"), "names={names:?}");
         assert!(names.contains("was_called_fn"), "names={names:?}");
@@ -4751,11 +4701,7 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dead_h = pf_heur.dead.expect("expected dead report");
-        let names_h: HashSet<&str> = dead_h["symbols"]
-            .as_array()
-            .expect("dead symbols array")
-            .iter()
-            .filter_map(|s| s.get("symbol").and_then(Value::as_str))
+        let names_h: HashSet<&str> = dead_h.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(
             names_h.contains("HeuristicSerdeStruct"),
@@ -4813,13 +4759,11 @@ struct PreexistingDeadType {
         let doc_diags = preflight
             .doc_diagnostics
             .expect("expected deterministic doc diagnostics");
-        let items = doc_diags["symbols"].as_array().expect("doc symbols array");
+        let items = doc_diags.report.symbols;
 
         let has_diag = |file: &str, reason: &str, substr: &str| {
             items.iter().any(|item| {
-                item["file"].as_str() == Some(file)
-                    && item["reason"].as_str() == Some(reason)
-                    && item["symbol"].as_str().is_some_and(|s| s.contains(substr))
+                item.file == file && item.reason == reason && item.symbol.contains(substr)
             })
         };
         assert!(
@@ -4916,14 +4860,10 @@ struct PreexistingDeadType {
         assert_eq!(pf_default.diagnostic.status, "ok");
         let default_pairs = pf_default
             .similar
-            .expect("expected similar output")
-            .as_array()
-            .cloned()
-            .expect("similar array");
+            .expect("expected similar output");
         assert!(
             default_pairs.iter().all(|p| {
-                !is_markdown_path(p["file_a"].as_str().unwrap_or(""))
-                    && !is_markdown_path(p["file_b"].as_str().unwrap_or(""))
+                !is_markdown_path(&p.file_a) && !is_markdown_path(&p.file_b)
             }),
             "code similar must exclude Markdown docs; got {default_pairs:?}"
         );
@@ -4947,14 +4887,11 @@ struct PreexistingDeadType {
         );
         let cross_pairs = pf_cross
             .similar
-            .expect("expected cross-lang similar output")
-            .as_array()
-            .cloned()
-            .expect("similar array");
+            .expect("expected cross-lang similar output");
         assert!(
             cross_pairs.iter().any(|p| {
-                let fa = p["file_a"].as_str().unwrap_or("");
-                let fb = p["file_b"].as_str().unwrap_or("");
+                let fa = &p.file_a;
+                let fb = &p.file_b;
                 (fa == "src/calc.ts" && fb == "src/calc.js")
                     || (fa == "src/calc.js" && fb == "src/calc.ts")
             }),
@@ -4991,11 +4928,7 @@ struct PreexistingDeadType {
         assert_eq!(pf_plain.diagnostic.status, "ok");
         let plain_dead = pf_plain.dead.expect("expected plain dead report");
         assert!(
-            plain_dead["symbols"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["symbol"].as_str() == Some("dynamic_entry")),
+            plain_dead.report.symbols.iter().any(|s| s.symbol == "dynamic_entry"),
             "without SCIP, dynamic_entry should appear dead"
         );
         let plain_br = idx_plain
@@ -5047,7 +4980,7 @@ struct PreexistingDeadType {
         );
         let scip_dead = pf_scip.dead.expect("expected scip dead report");
         assert_eq!(
-            scip_dead["total_dead"], 0,
+            scip_dead.report.total_dead, 0,
             "SCIP caller edge must keep dynamic_entry alive; dead={scip_dead:?}"
         );
         let scip_br = idx_scip
@@ -5198,10 +5131,10 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dead = pf.dead.expect("expected dead report");
-        let syms = dead["symbols"].as_array().unwrap();
+        let syms = dead.report.symbols;
         assert_eq!(syms.len(), 1, "expected only new::parse; syms={syms:?}");
-        assert_eq!(syms[0]["symbol"].as_str(), Some("parse"));
-        assert_eq!(syms[0]["span"]["start_line"].as_u64(), Some(7));
+        assert_eq!(syms[0].symbol, "parse");
+        assert_eq!(syms[0].span.start_line, 7);
 
         // 2. Deleting only README.md newly orphans docs/guide.md
         let del_repo = TempGitRepo::new("delete-md-root");
@@ -5222,11 +5155,8 @@ struct PreexistingDeadType {
         );
         let del_docs = pf2.doc_diagnostics.expect("expected orphaned guide diagnostic");
         assert!(
-            del_docs["symbols"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["file"] == "docs/guide.md" && s["reason"] == "unreferenced"),
+            del_docs.report.symbols.iter()
+                .any(|s| s.file == "docs/guide.md" && s.reason == "unreferenced"),
             "docs={del_docs:?}"
         );
 
@@ -5258,12 +5188,12 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dir_docs = pf3.doc_diagnostics.expect("expected doc diagnostics");
-        let dir_items = dir_docs["symbols"].as_array().unwrap();
+        let dir_items = dir_docs.report.symbols;
         assert!(
             dir_items.iter().any(|s| {
-                s["file"] == "README.md"
-                    && s["reason"] == "broken_anchor"
-                    && s["symbol"].as_str().is_some_and(|t| t.contains("api.rs::run"))
+                s.file == "README.md"
+                    && s.reason == "broken_anchor"
+                    && s.symbol.contains("api.rs::run")
             }),
             "expected broken_anchor for unchanged kagami:ref directive; items={dir_items:?}"
         );
@@ -5288,13 +5218,11 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dup_docs = pf4.doc_diagnostics.expect("expected duplicate broken link diagnostic");
-        let dup_items = dup_docs["symbols"].as_array().unwrap();
+        let dup_items = dup_docs.report.symbols;
         let dup_broken_count = dup_items
             .iter()
             .filter(|s| {
-                s["file"] == "README.md"
-                    && s["reason"] == "broken_link"
-                    && s["symbol"] == "docs/missing.md"
+                s.file == "README.md" && s.reason == "broken_link" && s.symbol == "docs/missing.md"
             })
             .count();
         assert_eq!(
@@ -5816,11 +5744,7 @@ struct PreexistingDeadType {
 
         // Changed-files dead must stay isolated to changed files only
         if let Some(dead) = preflight.dead.as_ref() {
-            let dead_files: Vec<&str> = dead["symbols"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|s| s["file"].as_str())
+            let dead_files: Vec<&str> = dead.report.symbols.iter().map(|s| s.file.as_str())
                 .collect();
             assert!(
                 !dead_files.contains(&"src/helper.rs"),
@@ -5831,10 +5755,10 @@ struct PreexistingDeadType {
         let unchanged = preflight
             .unchanged_dead
             .expect("unchanged_dead must surface newly orphaned helpers");
-        let syms = unchanged["symbols"].as_array().unwrap();
-        let by_name: HashMap<&str, &Value> = syms
+        let syms = unchanged.symbols;
+        let by_name: HashMap<&str, &UnchangedDeadSymbol> = syms
             .iter()
-            .filter_map(|s| s["symbol"].as_str().map(|n| (n, s)))
+            .map(|s| (s.dead.symbol.as_str(), s))
             .collect();
 
         assert!(by_name.contains_key("used_by_mod"), "missing used_by_mod: {syms:?}");
@@ -5844,19 +5768,19 @@ struct PreexistingDeadType {
         assert!(!by_name.contains_key("preexisting_dead"), "preexisting dead must be excluded");
         assert!(!by_name.contains_key("still_used"), "live helper must be excluded");
 
-        let mod_callers = by_name["used_by_mod"]["former_callers_in_diff"].as_array().unwrap();
+        let mod_callers = &by_name["used_by_mod"].former_callers_in_diff;
         assert!(
-            mod_callers.iter().any(|c| c["file"] == "src/main.rs" && c["symbol"] == "main"),
+            mod_callers.iter().any(|c| c.file == "src/main.rs" && c.symbol == "main"),
             "expected src/main.rs::main caller for used_by_mod, got {mod_callers:?}"
         );
-        let del_callers = by_name["used_by_deleted"]["former_callers_in_diff"].as_array().unwrap();
+        let del_callers = &by_name["used_by_deleted"].former_callers_in_diff;
         assert!(
-            del_callers.iter().any(|c| c["file"] == "src/doomed.rs" && c["symbol"] == "run_doomed"),
+            del_callers.iter().any(|c| c.file == "src/doomed.rs" && c.symbol == "run_doomed"),
             "expected src/doomed.rs::run_doomed caller for used_by_deleted, got {del_callers:?}"
         );
-        let leaf_callers = by_name["chain_leaf"]["former_callers_in_diff"].as_array().unwrap();
+        let leaf_callers = &by_name["chain_leaf"].former_callers_in_diff;
         assert!(
-            leaf_callers.iter().any(|c| c["file"] == "src/main.rs" && c["via"].as_str().is_some_and(|v| v.contains("chain_mid"))),
+            leaf_callers.iter().any(|c| c.file == "src/main.rs" && c.via.as_deref().is_some_and(|v| v.contains("chain_mid"))),
             "expected chain_leaf to attribute src/main.rs via chain_mid, got {leaf_callers:?}"
         );
     }
@@ -6045,15 +5969,14 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let sim = preflight.similar.expect("similar report present");
-        let pairs = sim.as_array().expect("similar array");
+        let pairs = preflight.similar.expect("similar report present");
         assert!(
             !pairs.is_empty(),
             "newly added duplicate must not be evicted by pre-existing untouched duplicates"
         );
         for p in pairs {
-            let a = p["symbol_a"].as_str().unwrap_or("");
-            let b = p["symbol_b"].as_str().unwrap_or("");
+            let a = p.symbol_a;
+            let b = p.symbol_b;
             assert!(
                 a == "new_copy_pattern" || b == "new_copy_pattern",
                 "untouched pre-existing duplicate leaked past hunk filter: {a} <-> {b}"
@@ -6096,9 +6019,9 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         let dead = preflight.dead.expect("dead report present");
-        assert_eq!(dead["total_dead"].as_u64(), Some(30));
-        assert_eq!(dead["symbols"].as_array().unwrap().len(), DEAD_ROW_LIMIT);
-        assert_eq!(dead["truncated"].as_bool(), Some(true));
+        assert_eq!(dead.report.total_dead, 30);
+        assert_eq!(dead.report.symbols.len(), DEAD_ROW_LIMIT);
+        assert!(dead.truncated);
         // Purely additive PR with a brand-new file should never have needed to build base
         assert!(
             idx.inner.base.get().is_none(),
@@ -6145,15 +6068,12 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         let unchanged = preflight.unchanged_dead.expect("leaf must be surfaced");
-        let leaf_sym = unchanged["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["symbol"] == "leaf")
+        let leaf_sym = unchanged.symbols.iter()
+            .find(|s| s.dead.symbol == "leaf")
             .expect("leaf present");
-        let callers = leaf_sym["former_callers_in_diff"].as_array().unwrap();
+        let callers = &leaf_sym.former_callers_in_diff;
         assert!(
-            callers.iter().any(|c| c["file"] == "src/main.rs" && c["symbol"] == "main"),
+            callers.iter().any(|c| c.file == "src/main.rs" && c.symbol == "main"),
             "must traverse through edited dead wrapper to cite src/main.rs::main; got {callers:?}"
         );
 
@@ -6190,16 +6110,11 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let b_pairs = b_preflight
-            .similar
-            .expect("similar present")
-            .as_array()
-            .cloned()
-            .unwrap();
+        let b_pairs = b_preflight.similar.expect("similar present");
         assert!(
             b_pairs
                 .iter()
-                .any(|p| p["symbol_a"] == "dup_65_new" || p["symbol_b"] == "dup_65_new"),
+                .any(|p| p.symbol_a == "dup_65_new" || p.symbol_b == "dup_65_new"),
             "66th appended copy must not be dropped by >64 bucket sampling; got {b_pairs:?}"
         );
 
@@ -6226,11 +6141,7 @@ struct PreexistingDeadType {
         let doc_diag = m_preflight
             .doc_diagnostics
             .expect("renamed index must trigger orphan doc diagnostics");
-        let doc_files: Vec<&str> = doc_diag["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|s| s["file"].as_str())
+        let doc_files: Vec<&str> = doc_diag.report.symbols.iter().map(|s| s.file.as_str())
             .collect();
         assert!(
             doc_files.contains(&"docs/setup.md"),
@@ -6269,17 +6180,14 @@ struct PreexistingDeadType {
         let ep_unchanged = ep_preflight
             .unchanged_dead
             .expect("demoted entrypoint must surface orphaned leaf_ep");
-        let ep_leaf = ep_unchanged["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["symbol"] == "leaf_ep")
+        let ep_leaf = ep_unchanged.symbols.iter()
+            .find(|s| s.dead.symbol == "leaf_ep")
             .expect("leaf_ep present");
-        let ep_callers = ep_leaf["former_callers_in_diff"].as_array().unwrap();
+        let ep_callers = &ep_leaf.former_callers_in_diff;
         assert!(
             ep_callers
                 .iter()
-                .any(|c| c["file"] == "src/lib.rs" && c["symbol"] == "exported_entry"),
+                .any(|c| c.file == "src/lib.rs" && c.symbol == "exported_entry"),
             "must cite demoted entrypoint src/lib.rs::exported_entry; got {ep_callers:?}"
         );
     }
@@ -6426,10 +6334,7 @@ struct PreexistingDeadType {
         let sim = idx
             .similar_for_scope(&scope, Duration::from_secs(15))
             .expect("similar_for_scope should succeed");
-        let count = sim
-            .as_ref()
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+        let count = sim.as_ref().map_or(0, Vec::len);
         assert_eq!(
             count, 0,
             "#[cfg(test)] helper must be excluded from prod similarity pairs: {sim:?}"
