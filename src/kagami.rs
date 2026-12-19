@@ -3378,6 +3378,8 @@ fn symbol_kind_str(kind: SymbolKind) -> &'static str {
         SymbolKind::EnvKey => "env_key",
         SymbolKind::Document => "document",
         SymbolKind::Section => "section",
+        SymbolKind::Field => "field",
+        SymbolKind::Variant => "variant",
     }
 }
 
@@ -3386,6 +3388,8 @@ fn edge_kind_str(kind: EdgeKind) -> &'static str {
         EdgeKind::Calls => "calls",
         EdgeKind::Imports => "imports",
         EdgeKind::TypeRef => "type_ref",
+        EdgeKind::FieldRead => "field_read",
+        EdgeKind::VariantConstruct => "variant_construct",
         EdgeKind::Implements => "implements",
         EdgeKind::TemplateRef => "template_ref",
         EdgeKind::WireRpc => "wire_rpc",
@@ -3394,6 +3398,7 @@ fn edge_kind_str(kind: EdgeKind) -> &'static str {
         EdgeKind::RecipeDep => "recipe_dep",
         EdgeKind::DocLink => "doc_link",
         EdgeKind::DocRef => "doc_ref",
+        EdgeKind::AssertionLink => "assertion_link",
     }
 }
 
