@@ -529,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_kagami_blast_radius_full_options_and_optional_md_symbol() {
+    fn test_dispatch_git_diff_and_kagami_blast_radius() {
         use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
         use std::process::Command as StdCommand;
 
@@ -619,6 +619,8 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("docs/api.md"), "# API\n\nDetails.\n").unwrap();
         std::fs::write(dir.join("tests/integration.rs"), "#[test]\nfn it_works() {}\n").unwrap();
+        std::fs::write(dir.join("src/[id].ts"), "export const dynamicRoute = true;\n").unwrap();
+        std::fs::write(dir.join("src/i.ts"), "export const staticRoute = true;\n").unwrap();
         run_git(&["add", "-A"]);
         run_git(&["commit", "-q", "-m", "head"]);
         let head_sha = run_git(&["rev-parse", "HEAD"]);
@@ -638,6 +640,18 @@ mod tests {
             head_sha,
             kagami,
         };
+
+        // Git would also match src/i.ts if [id] were a pathspec character class.
+        let diff = dispatch_tool(
+            &ctx,
+            ToolProfile::FullReadOnly,
+            "git_diff",
+            &json!({ "path": "src/[id].ts" }),
+        )
+        .unwrap();
+        let patch = diff.as_str().unwrap();
+        assert!(patch.contains("+export const dynamicRoute"));
+        assert!(!patch.contains("staticRoute"));
 
         // 1. Optional symbol on .md defaults to <doc>, and no_tests filters unanchored test file links
         let md_br = dispatch_tool(

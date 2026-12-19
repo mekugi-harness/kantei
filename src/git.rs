@@ -502,7 +502,7 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
 
 pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>, max_bytes: usize) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
-    let mut args = vec!["diff", "--unified=3", &range];
+    let mut args = vec!["--literal-pathspecs", "diff", "--unified=3", &range];
     if let Some(p) = path {
         args.push("--");
         args.push(p);
