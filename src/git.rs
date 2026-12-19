@@ -283,6 +283,8 @@ pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashM
             "diff.mnemonicPrefix=false",
             "diff",
             "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--unified=3",
             &range,
         ],
@@ -433,7 +435,7 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
         if entry.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = entry.split('\t').collect();
+        let parts: Vec<&str> = entry.splitn(3, '\t').collect();
         if parts.len() < 3 {
             continue;
         }
@@ -721,7 +723,7 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
         git(&["add", "src/lib.rs"]);
         std::fs::write(dir.join("src/lib.rs"), "pub fn a() -> i32 { 3 }\n").unwrap();
-        std::fs::write(dir.join("src/untracked.rs"), "pub fn b() -> i32 { 4 }\n").unwrap();
+        std::fs::write(dir.join("src/new\tfile.rs"), "pub fn b() -> i32 { 4 }\n").unwrap();
         let status_before = git(&["status", "--porcelain"]);
 
         let index = dir.join(".git/index");
@@ -739,7 +741,10 @@ mod tests {
         let wt_files = changed_files(&dir, &head_before, &wt_sha).unwrap();
         let wt_paths: Vec<&str> = wt_files.iter().map(|f| f.path.as_str()).collect();
         assert!(wt_paths.contains(&"src/lib.rs"), "wt_paths={wt_paths:?}");
-        assert!(wt_paths.contains(&"src/untracked.rs"), "wt_paths={wt_paths:?}");
+        assert!(wt_paths.contains(&"src/new\tfile.rs"), "wt_paths={wt_paths:?}");
+        git(&["config", "diff.external", "false"]);
+        let diffs = diff_by_file(&dir, &head_before, &wt_sha).unwrap();
+        assert!(diffs["src/new\tfile.rs"].contains("+pub fn b()"));
         let wt_content = git_stdout(&dir, &["show", &format!("{wt_sha}:src/lib.rs")]).unwrap();
         assert!(wt_content.contains("{ 3 }"), "working-tree snapshot must have working-tree version");
 
