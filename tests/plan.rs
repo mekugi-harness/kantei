@@ -223,6 +223,49 @@ fn overflow_still_leaves_unassigned_files_when_the_guard_is_bypassed() {
 }
 
 #[test]
+fn rename_settings_do_not_change_review_coverage() {
+    let repo = TempRepo::new("moves");
+    let root = repo.path();
+    let original = "fn original() {}\n".repeat(100);
+    let first = "fn first() {}\n".repeat(100);
+    let second = "fn second() {}\n".repeat(100);
+    write_files(
+        root,
+        &[
+            (".kantei.toml", "[diff]\nmax_shard_bytes = 1024\n"),
+            ("old.rs", "fn moved() {}\n"),
+            ("one.rs", &first),
+            ("two.rs", &second),
+            ("original.rs", &original),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    run_git(root, &["mv", "old.rs", "moved.rs"]);
+    run_git(root, &["rm", "one.rs", "two.rs"]);
+    write_files(
+        root,
+        &[
+            ("first.rs", &format!("{first}// edit\n")),
+            ("second.rs", &format!("{second}// edit\n")),
+            ("copy.rs", &original),
+            ("original.rs", &format!("{original}// edit\n")),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "moves and a copy"]);
+    for (renames, limit) in [("false", "1000"), ("copies", "1000"), ("true", "1")] {
+        run_git(root, &["config", "diff.renames", renames]);
+        run_git(root, &["config", "diff.renameLimit", limit]);
+        let report = json_plan(root, &["--base", "HEAD~1"], 0);
+        assert_eq!(report["files_changed"], 5);
+        assert_eq!(report["deleted_files"], json!([]));
+        // Only the copy needs a full-file patch. The edits fit in the budget.
+        assert_eq!(report["truncated_prod_files"], json!(["copy.rs"]));
+    }
+}
+
+#[test]
 fn missing_git_is_a_runtime_failure() {
     let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
         .env_clear()

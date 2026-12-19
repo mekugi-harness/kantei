@@ -270,25 +270,28 @@ pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
     extra_globs.iter().any(|g| glob_match(g, norm))
 }
 
+// Status, counts and patches must agree on moves. Use Git's standard
+// rename limit and treat copies as additions regardless of local settings.
+pub fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
+    let mut command = vec![
+        "--literal-pathspecs",
+        "-c", "core.quotepath=false",
+        "-c", "diff.noprefix=false",
+        "-c", "diff.mnemonicPrefix=false",
+        "diff",
+        "--find-renames",
+        "-l1000",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    command.extend_from_slice(args);
+    git_stdout(repo, &command)
+}
+
 pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashMap<String, String>> {
     let range = format!("{base_sha}..{head_sha}");
-    let raw = git_stdout(
-        repo,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--unified=3",
-            &range,
-        ],
-    )?;
+    let raw = diff_stdout(repo, &["--unified=3", &range])?;
     Ok(parse_diff_by_file(&raw))
 }
 
@@ -406,26 +409,17 @@ fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
 
 pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedFile>> {
     let range = format!("{base_sha}..{head_sha}");
-    let status_out = git_stdout(repo, &["diff", "--name-status", "-z", &range])?;
-    let numstat_out = git_stdout(repo, &["diff", "--numstat", "-z", &range])?;
+    let status_out = diff_stdout(repo, &["--name-status", "-z", &range])?;
+    let numstat_out = diff_stdout(repo, &["--numstat", "-z", &range])?;
 
-    let mut statuses = std::collections::HashMap::new();
-    let mut rename_old_paths = std::collections::HashMap::new();
+    let mut statuses = HashMap::new();
     let mut st_tokens = status_out.split('\0').filter(|s| !s.is_empty());
     while let Some(code) = st_tokens.next() {
-        let is_rename_or_copy = code.starts_with('R') || code.starts_with('C');
-        if is_rename_or_copy {
-            let old = st_tokens.next();
-            if let Some(new_path) = st_tokens.next() {
-                if code.starts_with('R')
-                    && let Some(old_p) = old
-                {
-                    rename_old_paths.insert(new_path.to_string(), old_p.to_string());
-                }
-                statuses.insert(new_path.to_string(), code.to_string());
-            }
-        } else if let Some(path) = st_tokens.next() {
-            statuses.insert(path.to_string(), code.to_string());
+        if code.starts_with('R') {
+            st_tokens.next(); // numstat supplies the old path alongside the counts
+        }
+        if let Some(path) = st_tokens.next() {
+            statuses.insert(path, code);
         }
     }
 
@@ -441,22 +435,19 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
         }
         let added = parts[0].parse::<usize>().unwrap_or(0);
         let deleted = parts[1].parse::<usize>().unwrap_or(0);
-        let path = if parts[2].is_empty() {
-            let _old = ns_tokens.next();
-            match ns_tokens.next() {
-                Some(new_p) => new_p.to_string(),
-                None => continue,
-            }
+        let (old_path, path) = if parts[2].is_empty() {
+            let (Some(old), Some(new)) = (ns_tokens.next(), ns_tokens.next()) else {
+                continue;
+            };
+            (Some(old.to_string()), new)
         } else {
-            parts[2].to_string()
+            (None, parts[2])
         };
-        let status = statuses.get(&path).cloned().unwrap_or_else(|| "M".to_string());
-        let old_path = rename_old_paths.remove(&path);
         files.push(ChangedFile {
-            is_test: is_test_path(&path),
-            path,
+            is_test: is_test_path(path),
+            path: path.to_string(),
             old_path,
-            status,
+            status: statuses.get(path).copied().unwrap_or("M").to_string(),
             added,
             deleted,
         });
@@ -476,12 +467,12 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
 
 pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>, max_bytes: usize) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
-    let mut args = vec!["--literal-pathspecs", "diff", "--unified=3", &range];
+    let mut args = vec!["--unified=3", &range];
     if let Some(p) = path {
         args.push("--");
         args.push(p);
     }
-    let mut out = git_stdout(repo, &args)?;
+    let mut out = diff_stdout(repo, &args)?;
     if out.len() > max_bytes {
         let mut cut = max_bytes;
         while cut > 0 && !out.is_char_boundary(cut) {

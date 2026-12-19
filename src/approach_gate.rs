@@ -91,7 +91,7 @@ pub fn extract_added_lines_by_file(
     head_sha: &str,
 ) -> Result<HashMap<String, Vec<String>>> {
     let range = format!("{base_sha}..{head_sha}");
-    let raw = git::git_stdout(repo, &["diff", "--unified=0", &range])?;
+    let raw = git::diff_stdout(repo, &["--unified=0", &range])?;
     Ok(parse_added_lines_from_diff(&raw))
 }
 

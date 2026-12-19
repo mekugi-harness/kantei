@@ -19,6 +19,10 @@ UI audits, static gates, indexing, and review stages.
 - Use `--staged` or `--working-tree` to replace the head with a snapshot.
   These modes are mutually exclusive. Both default the base to `HEAD`.
   The working tree includes untracked files unless Git ignores them.
+- Both commands use Git rename detection with its 50% similarity threshold
+  and a limit of 1,000 for the exhaustive search. A move counts once under
+  its destination. A copy counts as an addition, even when local Git
+  settings enable copy detection or disable rename detection.
 - Both commands use the reviewed snapshot's `[diff]` config. Only a
   checked-out `HEAD` without a committed config can use the file on disk.
 - `--max-truncated-files N` overrides `[diff].max_truncated_prod_files`.

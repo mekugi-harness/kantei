@@ -4637,6 +4637,35 @@ mod tests {
     }
 
     #[test]
+    fn differential_dead_keeps_the_baseline_for_an_edited_move() {
+        let repo = TempGitRepo::new("diff-dead-move");
+        repo.git(&["config", "diff.renames", "false"]);
+        let old = "fn already_unused() -> usize { 100 }\nfn also_unused() -> usize { 200 }\n";
+        repo.write("before.rs", old);
+        let base = repo.commit_all("base");
+        repo.git(&["rm", "before.rs"]);
+        repo.write("after.rs", &format!("{old}fn newly_unused() {{}}\n"));
+        let head = repo.commit_all("move and edit");
+
+        let files = crate::git::changed_files(repo.path(), &base, &head).unwrap();
+        let diffs = crate::git::diff_by_file(repo.path(), &base, &head).unwrap();
+        let scope = KagamiDiffScope::from_changed_files(&files, &HashSet::new()).with_diffs(&diffs);
+        let (_, result) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head,
+            base,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+        assert_eq!(result.diagnostic.status, "ok", "{}", result.diagnostic.message);
+        let dead = result.dead.expect("new dead symbol");
+        let symbols = dead["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{symbols:?}");
+        assert_eq!(symbols[0]["symbol"], "newly_unused");
+    }
+
+    #[test]
     fn test_differential_dead_subtracts_preexisting_includes_types_and_filters_confidence() {
         let repo = TempGitRepo::new("diff-dead-types-conf");
         repo.write(
