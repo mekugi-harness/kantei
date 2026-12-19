@@ -21,7 +21,7 @@ impl Drop for TempFileGuard {
 
 fn run_git_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]).args(args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -40,63 +40,35 @@ pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Res
     static TEMP_INDEX_SEQ: AtomicUsize = AtomicUsize::new(0);
     let parent_sha = rev_parse(repo, "HEAD").context("resolve HEAD parent for ephemeral snapshot")?;
 
-    let tree_oid = match mode {
-        EphemeralHeadMode::Staged => git_stdout(repo, &["write-tree"])
-            .context("write-tree for staged index")?
-            .trim()
-            .to_string(),
-        EphemeralHeadMode::WorkingTree => {
-            let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let temp_index = std::env::temp_dir().join(format!(
-                "kantei-wt-index-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
-            let _guard = TempFileGuard(temp_index.clone());
-            let index_path_raw = git_stdout(repo, &["rev-parse", "--git-path", "index"])
-                .context("locate git index path")?;
-            let index_rel = index_path_raw.trim();
-            let real_index = if Path::new(index_rel).is_absolute() {
-                std::path::PathBuf::from(index_rel)
-            } else {
-                repo.join(index_rel)
-            };
-            let temp_index_str = temp_index.to_string_lossy().to_string();
-            if real_index.exists() {
-                std::fs::copy(&real_index, &temp_index).with_context(|| {
-                    format!(
-                        "copy git index {} to temp index {}",
-                        real_index.display(),
-                        temp_index.display()
-                    )
-                })?;
-            } else {
-                run_git_env(
-                    repo,
-                    &["read-tree", &parent_sha],
-                    &[("GIT_INDEX_FILE", &temp_index_str)],
-                )
-                .context("initialize temp index from HEAD")?;
-            }
-            run_git_env(
-                repo,
-                &["add", "-A"],
-                &[("GIT_INDEX_FILE", &temp_index_str)],
-            )
+    // Even write-tree can refresh the index's cache-tree extension.
+    let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_index = std::env::temp_dir().join(format!(
+        "kantei-wt-index-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(temp_index.clone());
+    let index_path = git_stdout(repo, &["rev-parse", "--git-path", "index"])
+        .context("locate git index path")?;
+    let real_index = repo.join(index_path.trim());
+    let temp_path = temp_index.to_string_lossy();
+    let env = [("GIT_INDEX_FILE", temp_path.as_ref())];
+    if real_index.try_exists()? {
+        std::fs::copy(&real_index, &temp_index)
+            .with_context(|| format!("copy git index {}", real_index.display()))?;
+    } else if mode == EphemeralHeadMode::WorkingTree {
+        run_git_env(repo, &["read-tree", &parent_sha], &env)
+            .context("initialize temp index from HEAD")?;
+    }
+    if mode == EphemeralHeadMode::WorkingTree {
+        run_git_env(repo, &["add", "-A"], &env)
             .context("stage working tree into temporary index")?;
-            run_git_env(
-                repo,
-                &["write-tree"],
-                &[("GIT_INDEX_FILE", &temp_index_str)],
-            )
-            .context("write-tree from temporary working-tree index")?
-            .trim()
-            .to_string()
-        }
-    };
+    }
+    let tree_oid = run_git_env(repo, &["write-tree"], &env)
+        .context("write-tree from temporary index")?;
 
     let msg = match mode {
         EphemeralHeadMode::Staged => "kantei ephemeral staged snapshot",
@@ -104,7 +76,7 @@ pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Res
     };
     let commit_sha = run_git_env(
         repo,
-        &["commit-tree", &tree_oid, "-p", &parent_sha, "-m", msg],
+        &["commit-tree", tree_oid.trim(), "-p", &parent_sha, "-m", msg],
         &[
             ("GIT_AUTHOR_NAME", "kantei"),
             ("GIT_AUTHOR_EMAIL", "kantei@local"),
@@ -725,7 +697,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let git = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -745,7 +724,10 @@ mod tests {
         std::fs::write(dir.join("src/untracked.rs"), "pub fn b() -> i32 { 4 }\n").unwrap();
         let status_before = git(&["status", "--porcelain"]);
 
+        let index = dir.join(".git/index");
+        let index_before = std::fs::read(&index).unwrap();
         let staged_sha = materialize_ephemeral_commit(&dir, EphemeralHeadMode::Staged).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
         let staged_files = changed_files(&dir, &head_before, &staged_sha).unwrap();
         assert_eq!(staged_files.len(), 1);
         assert_eq!(staged_files[0].path, "src/lib.rs");
@@ -753,6 +735,7 @@ mod tests {
         assert!(staged_content.contains("{ 2 }"), "staged snapshot must have staged version");
 
         let wt_sha = materialize_ephemeral_commit(&dir, EphemeralHeadMode::WorkingTree).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
         let wt_files = changed_files(&dir, &head_before, &wt_sha).unwrap();
         let wt_paths: Vec<&str> = wt_files.iter().map(|f| f.path.as_str()).collect();
         assert!(wt_paths.contains(&"src/lib.rs"), "wt_paths={wt_paths:?}");
