@@ -178,9 +178,15 @@ routes = ["/"]
 
 ## Development Workflow
 
-Requires Rust (stable, edition 2024), `bun` (>= 1.2.0), and optionally [`just`](https://github.com/casey/just):
+Use stable Rust (edition 2024) and the Bun version in
+[`.bun-version`](.bun-version). CI compares the embedded bundles byte for
+byte, and Bun upgrades can change the output. After editing the runtime or
+updating the pin, run `bun run build` and commit any changes in `src/dist/`.
+
+With [`just`](https://github.com/casey/just) installed, run the checks locally.
 
 ```bash
+bun install --frozen-lockfile
 just check          # bun run check, bun test, cargo clippy -D warnings, cargo test
 just build          # bundle embedded runtime and build release binary
 just install        # build and install kantei via cargo
