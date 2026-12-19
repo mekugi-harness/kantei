@@ -131,16 +131,15 @@ pub fn is_schema_or_protocol_path(path: &str) -> bool {
 
 pub fn build_shards(
     repo: &Path,
-    base_sha: &str,
     head_sha: &str,
     files: &[ChangedFile],
+    diffs: &HashMap<String, String>,
     config: &DiffConfig,
-) -> anyhow::Result<(HashMap<String, String>, ShardPlan)> {
-    let diffs = git::diff_by_file(repo, base_sha, head_sha)?;
+) -> ShardPlan {
     let mut cache: HashMap<String, bool> = HashMap::new();
-    let plan = build_shards_with_probe(
+    build_shards_with_probe(
         files,
-        &diffs,
+        diffs,
         &config.exclude_globs,
         config.max_shard_bytes,
         |rel_path| {
@@ -148,8 +147,7 @@ pub fn build_shards(
                 .entry(rel_path.to_string())
                 .or_insert_with(|| git::file_exists_at_ref(repo, head_sha, rel_path))
         },
-    );
-    Ok((diffs, plan))
+    )
 }
 
 #[derive(Debug, Clone)]

@@ -495,7 +495,7 @@ pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>
     Ok(out)
 }
 
-pub fn compute_metrics(repo: &Path, base_sha: &str, head_sha: &str, files: &[ChangedFile]) -> Result<DiffMetrics> {
+pub fn compute_metrics(files: &[ChangedFile], diffs: &HashMap<String, String>) -> DiffMetrics {
     let mut m = DiffMetrics {
         files_changed: files.len(),
         ..Default::default()
@@ -507,29 +507,20 @@ pub fn compute_metrics(repo: &Path, base_sha: &str, head_sha: &str, files: &[Cha
         } else {
             m.prod_lines_added += f.added;
             m.prod_lines_deleted += f.deleted;
+            if let Some(diff) = diffs.get(&f.path) {
+                // Only hunk bodies contain code. A deleted file has no +++ path.
+                for line in diff.lines().skip_while(|line| !line.starts_with("@@ ")) {
+                    if let Some(code) = line.strip_prefix('+') {
+                        m.branch_delta += count_branches(code) as isize;
+                    } else if let Some(code) = line.strip_prefix('-') {
+                        m.branch_delta -= count_branches(code) as isize;
+                    }
+                }
+            }
         }
     }
     m.prod_net_loc_delta = m.prod_lines_added as isize - m.prod_lines_deleted as isize;
-
-    let raw_diff = git_stdout(repo, &["diff", "--unified=0", &format!("{base_sha}..{head_sha}")])?;
-    let mut current_is_test = false;
-    let mut branch_delta: isize = 0;
-    for line in raw_diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_is_test = is_test_path(rest);
-            continue;
-        }
-        if current_is_test || line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
-            continue;
-        }
-        if let Some(code) = line.strip_prefix('+') {
-            branch_delta += count_branches(code) as isize;
-        } else if let Some(code) = line.strip_prefix('-') {
-            branch_delta -= count_branches(code) as isize;
-        }
-    }
-    m.branch_delta = branch_delta;
-    Ok(m)
+    m
 }
 
 pub fn count_branches(line: &str) -> usize {
@@ -715,6 +706,9 @@ mod tests {
         git(&["config", "user.email", "test@local"]);
         git(&["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/a_test.rs"), "fn test() {}\n").unwrap();
+        std::fs::write(dir.join("src/deleted.rs"), "if ok && ready {}\n").unwrap();
+        std::fs::write(dir.join("src/z_test.rs"), "if ok {}\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
         let head_before = rev_parse(&dir, "HEAD").unwrap();
@@ -724,6 +718,9 @@ mod tests {
         git(&["add", "src/lib.rs"]);
         std::fs::write(dir.join("src/lib.rs"), "pub fn a() -> i32 { 3 }\n").unwrap();
         std::fs::write(dir.join("src/new\tfile.rs"), "pub fn b() -> i32 { 4 }\n").unwrap();
+        std::fs::write(dir.join("src/a_test.rs"), "if other {}\n").unwrap();
+        std::fs::remove_file(dir.join("src/deleted.rs")).unwrap();
+        std::fs::remove_file(dir.join("src/z_test.rs")).unwrap();
         let status_before = git(&["status", "--porcelain"]);
 
         let index = dir.join(".git/index");
@@ -745,6 +742,9 @@ mod tests {
         git(&["config", "diff.external", "false"]);
         let diffs = diff_by_file(&dir, &head_before, &wt_sha).unwrap();
         assert!(diffs["src/new\tfile.rs"].contains("+pub fn b()"));
+        // The deleted production file follows a test, and the deleted test
+        // follows production. Neither inherits its predecessor's classification.
+        assert_eq!(compute_metrics(&wt_files, &diffs).branch_delta, -2);
         let wt_content = git_stdout(&dir, &["show", &format!("{wt_sha}:src/lib.rs")]).unwrap();
         assert!(wt_content.contains("{ 3 }"), "working-tree snapshot must have working-tree version");
 

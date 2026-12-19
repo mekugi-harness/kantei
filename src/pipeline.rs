@@ -1203,7 +1203,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     );
 
     let files = git::changed_files(&opts.diff.repo, &base_sha, &head_sha)?;
-    let mut metrics = git::compute_metrics(&opts.diff.repo, &base_sha, &head_sha, &files)?;
+    let diffs = git::diff_by_file(&opts.diff.repo, &base_sha, &head_sha)?;
+    let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
         Some(p) => decision_log::load(p)?,
         None => Default::default(),
@@ -1390,7 +1391,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    // Blocking prep off the async runtime: single-pass diff_by_file + sharding + in-memory kagami + approach_gate
+    // Blocking prep off the async runtime: sharding + in-memory kagami + approach_gate
     let prep_repo = opts.diff.repo.clone();
     let prep_base = base_sha.clone();
     let prep_head = head_sha.clone();
@@ -1412,9 +1413,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         uninit_repo_submodules,
     ) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let (diffs, shard_plan) = shard::build_shards(
-                &prep_repo, &prep_base, &prep_head, &prep_files, &prep_diff,
-            )?;
+            let shard_plan = shard::build_shards(
+                &prep_repo, &prep_head, &prep_files, &diffs, &prep_diff,
+            );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
             let kagami_scope =
                 KagamiDiffScope::from_changed_files(&prep_files, &generated_set).with_diffs(&diffs);
