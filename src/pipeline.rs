@@ -1,3 +1,5 @@
+pub mod plan;
+
 use crate::approach;
 use crate::approach_gate::{self, ApproachMode};
 use crate::auth::{self, ServiceTier};
@@ -18,7 +20,7 @@ use crate::static_gates;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
     DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
-    RoutingInfo, StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, UiMeta,
+    RoutingInfo, StageDiagnostic, StaticGateReport, TestQualityFinding, UiMeta,
     UsageSummary, Verdict,
 };
 use crate::ui::{self, UiRequirement};
@@ -54,10 +56,7 @@ pub enum VerifyReproMode { Auto, Always, Never }
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    pub repo: PathBuf,
-    pub base_ref: Option<String>,
-    pub head_ref: String,
-    pub ephemeral_head: Option<git::EphemeralHeadMode>,
+    pub diff: plan::DiffOptions,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
     pub verify_repro: VerifyReproMode,
@@ -75,8 +74,6 @@ pub struct RunOptions {
     pub timeout_secs: Option<u64>,
     pub scip_files: Vec<PathBuf>,
     pub no_cache: bool,
-    pub max_truncated_files: Option<usize>,
-    pub allow_oversized_diff: bool,
 }
 
 pub(crate) fn compute_stage_deadlines(
@@ -1122,7 +1119,7 @@ pub(crate) fn evaluate_diff_preflight_guard(
     if trunc_count >= config::DEFAULT_TRUNCATED_WARN_THRESHOLD {
         let msg = format!(
             "{trunc_count} of {} production file(s) truncated in shard diffs (consider splitting the diff, adding [diff].exclude_globs, or setting [diff].max_truncated_prod_files)",
-            shard_plan.prod_files_included
+            shard_plan.prod_files_included + shard_plan.overflow_prod_files.len()
         );
         return Ok(Some(StageDiagnostic::new("diff_preflight", "warning", msg)));
     }
@@ -1161,32 +1158,9 @@ struct Stage23TaskOutput {
 }
 
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
-    let base_ref = opts.base_ref.clone().unwrap_or_else(|| {
-        if opts.ephemeral_head.is_some() {
-            "HEAD".to_string()
-        } else {
-            git::default_base_ref(&opts.repo)
-        }
-    });
-    let base_sha = git::rev_parse(&opts.repo, &base_ref)
-        .with_context(|| format!("resolve base ref {base_ref}"))?;
-    let (head_ref_label, head_sha) = match opts.ephemeral_head {
-        Some(git::EphemeralHeadMode::Staged) => (
-            "STAGED".to_string(),
-            git::materialize_ephemeral_commit(&opts.repo, git::EphemeralHeadMode::Staged)?,
-        ),
-        Some(git::EphemeralHeadMode::WorkingTree) => (
-            "WORKTREE".to_string(),
-            git::materialize_ephemeral_commit(&opts.repo, git::EphemeralHeadMode::WorkingTree)?,
-        ),
-        None => (
-            opts.head_ref.clone(),
-            git::rev_parse(&opts.repo, &opts.head_ref)
-                .with_context(|| format!("resolve head ref {}", opts.head_ref))?,
-        ),
-    };
-    let mut kantei_cfg = config::load_kantei_config(&opts.repo, &head_sha)
-        .map_err(|err| PreflightError(format!("kantei config error: {err:#}")))?;
+    let (target, mut kantei_cfg) = opts.diff.resolve()?;
+    let base_sha = target.base_sha.clone();
+    let head_sha = target.head_sha.clone();
     let configured_backend = kantei_cfg.inference.backend.unwrap_or(Backend::Openai);
     let backend = opts.inference.backend.unwrap_or(configured_backend);
     let mut fallback_backend = opts
@@ -1228,8 +1202,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         service_tier,
     );
 
-    let files = git::changed_files(&opts.repo, &base_sha, &head_sha)?;
-    let mut metrics = git::compute_metrics(&opts.repo, &base_sha, &head_sha, &files)?;
+    let files = git::changed_files(&opts.diff.repo, &base_sha, &head_sha)?;
+    let mut metrics = git::compute_metrics(&opts.diff.repo, &base_sha, &head_sha, &files)?;
     let mut dlog = match &opts.decision_log_path {
         Some(p) => decision_log::load(p)?,
         None => Default::default(),
@@ -1262,13 +1236,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if metrics.circuit_breaker_triggered {
         return Ok(ReviewReport {
             schema_version: SCHEMA_VERSION.to_string(),
-            target: TargetInfo {
-                repo: runner::repo_display(&opts.repo),
-                base_ref,
-                head_ref: head_ref_label,
-                base_sha,
-                head_sha,
-            },
+            target,
             routing,
             verdict: Verdict::CircuitBreaker,
             static_gates: default_static_gates,
@@ -1290,13 +1258,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if files.is_empty() {
         return Ok(ReviewReport {
             schema_version: SCHEMA_VERSION.to_string(),
-            target: TargetInfo {
-                repo: runner::repo_display(&opts.repo),
-                base_ref,
-                head_ref: head_ref_label,
-                base_sha,
-                head_sha,
-            },
+            target,
             routing,
             verdict: Verdict::Clean,
             static_gates: default_static_gates,
@@ -1358,7 +1320,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let ui_cfg = kantei_cfg.validate_ui()?;
         match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
             UiRequirement::Required(cfg) => {
-                let repo_c = opts.repo.clone();
+                let repo_c = opts.diff.repo.clone();
                 let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
                 if !preflight.all_ok() {
                     return Err(PreflightError(preflight.format_stage0_error()).into());
@@ -1368,7 +1330,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     .clone()
                     .ok_or_else(|| PreflightError(preflight.format_stage0_error()))?;
                 let chromium_path = preflight.chromium_path.clone();
-                let repo_c2 = opts.repo.clone();
+                let repo_c2 = opts.diff.repo.clone();
                 let hsha = head_sha.clone();
                 let ui_budget = Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
                 tokio::task::spawn_blocking(move || {
@@ -1380,7 +1342,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
-    let sg_repo = opts.repo.clone();
+    let sg_repo = opts.diff.repo.clone();
     let sg_head = head_sha.clone();
     let sg_files = files.clone();
     let sg_cfg = kantei_cfg.static_gates.clone();
@@ -1429,13 +1391,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Blocking prep off the async runtime: single-pass diff_by_file + sharding + in-memory kagami + approach_gate
-    let prep_repo = opts.repo.clone();
+    let prep_repo = opts.diff.repo.clone();
     let prep_base = base_sha.clone();
     let prep_head = head_sha.clone();
     let prep_files = files.clone();
     let prep_approach_mode = opts.approach_mode;
-    let prep_exclude_globs = kantei_cfg.diff.exclude_globs.clone();
-    let prep_max_shard_bytes = kantei_cfg.diff.max_shard_bytes;
+    let max_truncated_files = kantei_cfg.diff.max_truncated_prod_files;
+    let prep_diff = kantei_cfg.diff;
     let prep_kagami_cfg = kantei_cfg.kagami.clone();
     let prep_scip_files = opts.scip_files.clone();
 
@@ -1450,15 +1412,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         uninit_repo_submodules,
     ) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let diffs = git::diff_by_file(&prep_repo, &prep_base, &prep_head)?;
-            let shard_plan = shard::build_shards(
-                &prep_repo,
-                &prep_head,
-                &prep_files,
-                &diffs,
-                &prep_exclude_globs,
-                prep_max_shard_bytes,
-            );
+            let (diffs, shard_plan) = shard::build_shards(
+                &prep_repo, &prep_base, &prep_head, &prep_files, &prep_diff,
+            )?;
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
             let kagami_scope =
                 KagamiDiffScope::from_changed_files(&prep_files, &generated_set).with_diffs(&diffs);
@@ -1502,14 +1458,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .await??;
 
     stage_diagnostics.push(kagami_preflight.diagnostic);
-    let effective_max_truncated_files = opts
-        .max_truncated_files
-        .or(kantei_cfg.diff.max_truncated_prod_files);
     if let Some(warn_diag) = evaluate_diff_preflight_guard(
         &shard_plan,
         &files,
-        effective_max_truncated_files,
-        opts.allow_oversized_diff,
+        max_truncated_files,
+        opts.diff.allow_oversized_diff,
     )? {
         eprintln!("kantei preflight warning: {}", warn_diag.message);
         stage_diagnostics.push(warn_diag);
@@ -1534,7 +1487,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         None => String::new(),
     };
     let read_ctx = Arc::new(RepoReadContext {
-        repo: opts.repo.clone(),
+        repo: opts.diff.repo.clone(),
         base_sha: base_sha.clone(),
         head_sha: head_sha.clone(),
         kagami: kagami.clone(),
@@ -2046,7 +1999,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let read_ctx = Arc::clone(&read_ctx);
         let auth = auth.clone();
         let model = model.clone();
-        let repo = opts.repo.clone();
+        let repo = opts.diff.repo.clone();
         let base_sha_c = base_sha.clone();
         let head_sha_c = head_sha.clone();
         let ckey = advisory_plan.cache_key;
@@ -2537,7 +2490,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let head_to_base_c = Arc::clone(&head_to_base_arc);
         let head_sha_c = head_sha.clone();
         let base_sha_c = base_sha.clone();
-        let repo_c = opts.repo.clone();
+        let repo_c = opts.diff.repo.clone();
         let verify_repro = opts.verify_repro;
         let sandbox = opts.sandbox;
         let sandbox_image = opts.sandbox_image.clone();
@@ -3241,13 +3194,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     Ok(ReviewReport {
         schema_version: SCHEMA_VERSION.to_string(),
-        target: TargetInfo {
-            repo: runner::repo_display(&opts.repo),
-            base_ref,
-            head_ref: head_ref_label,
-            base_sha,
-            head_sha,
-        },
+        target,
         routing,
         verdict,
         static_gates: static_gates_outcome.report,
@@ -4057,6 +4004,7 @@ mod tests {
     fn test_evaluate_diff_preflight_guard_overflow_truncation_and_override() {
         let make_plan = |truncated: Vec<&str>, overflow: Vec<&str>| shard::ShardPlan {
             shards: Vec::new(),
+            max_shard_bytes: shard::MAX_SHARD_BYTES,
             generated_files: Vec::new(),
             test_files: Vec::new(),
             prod_files_included: 10,

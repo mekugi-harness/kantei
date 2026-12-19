@@ -1,4 +1,6 @@
+use crate::config::DiffConfig;
 use crate::git::{self, ChangedFile};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -7,24 +9,27 @@ pub const MIN_MERGE_BYTES: usize = 8 * 1024;
 pub const MAX_SHARDS: usize = 6;
 const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DiffShard {
     pub id: usize,
     pub label: String,
     pub files: Vec<String>,
+    #[serde(skip)]
     pub diff_text: String,
     pub bytes: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ShardPlan {
     pub shards: Vec<DiffShard>,
+    pub max_shard_bytes: usize,
+    #[serde(rename = "excluded_generated_files")]
     pub generated_files: Vec<String>,
-    #[allow(dead_code)]
     pub test_files: Vec<String>,
     pub prod_files_included: usize,
     pub truncated_prod_files: Vec<String>,
     pub overflow_prod_files: Vec<String>,
+    #[serde(skip)]
     pub has_schema_or_protocol_changes: bool,
 }
 
@@ -126,24 +131,25 @@ pub fn is_schema_or_protocol_path(path: &str) -> bool {
 
 pub fn build_shards(
     repo: &Path,
+    base_sha: &str,
     head_sha: &str,
     files: &[ChangedFile],
-    diffs: &HashMap<String, String>,
-    extra_exclude_globs: &[String],
-    max_shard_bytes: Option<usize>,
-) -> ShardPlan {
+    config: &DiffConfig,
+) -> anyhow::Result<(HashMap<String, String>, ShardPlan)> {
+    let diffs = git::diff_by_file(repo, base_sha, head_sha)?;
     let mut cache: HashMap<String, bool> = HashMap::new();
-    build_shards_with_probe(
+    let plan = build_shards_with_probe(
         files,
-        diffs,
-        extra_exclude_globs,
-        max_shard_bytes,
+        &diffs,
+        &config.exclude_globs,
+        config.max_shard_bytes,
         |rel_path| {
             *cache
                 .entry(rel_path.to_string())
                 .or_insert_with(|| git::file_exists_at_ref(repo, head_sha, rel_path))
         },
-    )
+    );
+    Ok((diffs, plan))
 }
 
 #[derive(Debug, Clone)]
@@ -491,6 +497,7 @@ where
 
     ShardPlan {
         shards,
+        max_shard_bytes: max_bytes,
         generated_files,
         test_files,
         prod_files_included,

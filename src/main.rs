@@ -22,6 +22,7 @@ use crate::approach_gate::ApproachMode;
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::config::InferenceConfig;
+use crate::pipeline::plan::{DiffOptions, ReviewPlan};
 use crate::pipeline::{PreflightError, RunOptions, VerifyReproMode};
 use crate::repro::SandboxMode;
 use crate::types::{ReviewReport, Verdict};
@@ -37,6 +38,14 @@ struct Cli { #[command(subcommand)] command: Commands }
 enum Commands {
     /// Review a git diff range (base..head) read-only and emit a structured verdict
     Run(Box<RunArgs>),
+    /// Preview blocking review coverage offline without running checks or inference
+    Plan {
+        #[command(flatten)]
+        diff: DiffOptions,
+        /// Output format for the coverage plan
+        #[arg(long, value_enum, default_value = "markdown")]
+        format: OutputFormat,
+    },
     /// Check host prerequisites (git, bun, auth, docker, Playwright/Chromium)
     Doctor {
         /// Output format for the diagnostics report
@@ -56,21 +65,8 @@ enum Commands {
 
 #[derive(Args)]
 struct RunArgs {
-    /// Path to the target git repository
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-    /// Base git ref for comparison (defaults to origin/HEAD, main, master, or HEAD~1)
-    #[arg(long)]
-    base: Option<String>,
-    /// Head git ref for comparison
-    #[arg(long, default_value = "HEAD")]
-    head: String,
-    /// Review staged index changes via an ephemeral commit snapshot without mutating git state
-    #[arg(long, conflicts_with = "working_tree")]
-    staged: bool,
-    /// Review working-tree changes (including untracked files) via an ephemeral commit snapshot
-    #[arg(long, conflicts_with = "staged")]
-    working_tree: bool,
+    #[command(flatten)]
+    diff: DiffOptions,
     /// Path to a JSON or Markdown file describing PR intent and scope for the Falsifier
     #[arg(long)]
     pr_context: Option<PathBuf>,
@@ -146,12 +142,6 @@ struct RunArgs {
     /// Disable per-stage checkpoint cache (do not read or write cached stage outputs)
     #[arg(long)]
     no_cache: bool,
-    /// Fail fast in preflight if more than N production files are truncated (overrides [diff].max_truncated_prod_files)
-    #[arg(long)]
-    max_truncated_files: Option<usize>,
-    /// Proceed past oversized/shard-overflow preflight guards (emits warnings instead of aborting before Stage 1)
-    #[arg(long)]
-    allow_oversized_diff: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -196,15 +186,18 @@ async fn main() -> ExitCode {
             }
             if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
         }
+        Commands::Plan { diff, format } => match ReviewPlan::build(diff) {
+            Ok(plan) => {
+                match format {
+                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&plan).unwrap()),
+                    OutputFormat::Markdown => print!("{}", plan.markdown()),
+                }
+                if plan.blocked() { ExitCode::from(2) } else { ExitCode::SUCCESS }
+            }
+            Err(e) => report_error(e),
+        },
         Commands::Run(args) => {
-            let RunArgs { repo, base, head, staged, working_tree, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache, max_truncated_files, allow_oversized_diff } = *args;
-            let ephemeral_head = if staged {
-                Some(git::EphemeralHeadMode::Staged)
-            } else if working_tree {
-                Some(git::EphemeralHeadMode::WorkingTree)
-            } else {
-                None
-            };
+            let RunArgs { diff, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
             } else if no_approach {
@@ -213,11 +206,11 @@ async fn main() -> ExitCode {
                 ApproachMode::Auto
             };
             let opts = RunOptions {
-                repo, base_ref: base, head_ref: head, ephemeral_head, pr_context_path: pr_context, decision_log_path: decision_log,
+                diff, pr_context_path: pr_context, decision_log_path: decision_log,
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
-                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache, max_truncated_files, allow_oversized_diff,
+                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache,
                 inference: InferenceConfig {
                     backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier,
                 },
@@ -235,17 +228,19 @@ async fn main() -> ExitCode {
                         Verdict::Incomplete => ExitCode::from(3),
                     }
                 }
-                Err(e) => {
-                    if let Some(pf) = e.downcast_ref::<PreflightError>() {
-                        eprintln!("{pf}");
-                        ExitCode::from(2)
-                    } else {
-                        eprintln!("kantei error: {e:#}");
-                        ExitCode::from(3)
-                    }
-                }
+                Err(e) => report_error(e),
             }
         }
+    }
+}
+
+fn report_error(e: anyhow::Error) -> ExitCode {
+    if let Some(pf) = e.downcast_ref::<PreflightError>() {
+        eprintln!("{pf}");
+        ExitCode::from(2)
+    } else {
+        eprintln!("kantei error: {e:#}");
+        ExitCode::from(3)
     }
 }
 

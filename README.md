@@ -36,7 +36,24 @@ Download release tarballs and SHA256 checksums for `x86_64-unknown-linux-gnu`, `
 
 ## Quickstart
 
-Requires `git`, `bun` (>= 1.2.0), and credentials for either OpenAI (`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or `ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
+Preview the review scope with just Kantei and Git. The plan shows which
+production files fit in each shard, which patches would be truncated,
+and which files fall outside blocking review. It runs offline without
+credentials, project checks, or browser startup.
+
+```bash
+kantei plan --base main --head HEAD
+kantei plan --staged
+kantei plan --working-tree --format json
+```
+
+The last two commands compare against `HEAD` by default. Only
+`--working-tree` includes untracked, non-ignored files. To review the
+same changes, pass the same target options to `kantei run`.
+
+A full review also requires Bun 1.2.0 or later and credentials for OpenAI
+(`codex login` or `OPENAI_API_KEY`) or Claude (`claude auth login` or
+`ANTHROPIC_API_KEY` with the `claude` CLI on `PATH`).
 
 ```bash
 # Check host prerequisites and backend readiness (passes when at least one backend is ready)
@@ -54,10 +71,14 @@ kantei run --scip index.scip --format markdown
 
 | Code | Meaning |
 | --- | --- |
-| `0` | `clean` verdict (or `kantei doctor` passed) |
+| `0` | Clean review, successful plan, or passing host checks |
 | `1` | `blocking` or `circuit_breaker` verdict (or `kantei doctor` failed) |
 | `2` | Configuration or preflight error |
 | `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
+
+`kantei plan` prints the [coverage plan](docs/CONTRACT-cli-and-output.md#offline-review-plan)
+even when the diff is too large for review and the command exits with
+code `2`. A warning alone leaves the exit code at `0`.
 
 For a diff that exceeds shard capacity, preflight reports the deleted and
 non-deleted file counts for the full range. Review smaller ranges using
@@ -129,7 +150,10 @@ routes = ["/"]
 
 ## Limits & Side Effects
 
-- **Read-only by default:** `kantei run` does not modify the repository working tree.
+- **Git snapshots leave the checkout and index unchanged.** With
+  `--staged` or `--working-tree`, both `plan` and `run` create
+  unreferenced Git objects using a temporary index. Git applies its
+  usual clean filters when staging working files.
 - **Isolated repro, UI & static-gate execution:** Local runs reuse locked git worktree slots (under `./.worktrees/` when gitignored, else `$XDG_CACHE_HOME/kantei/worktrees/`): repro slots wipe untracked and ignored files (`git clean -fdx`) between runs while keeping stable paths for external caches, whereas static-gate and UI slots preserve gitignored build/dependency caches (`git clean -fd`). In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`), repro verification and static gates run in ephemeral `--network none` Docker containers (UI audits always launch locally on the host). Passing static-gate results are cached per `head_sha` and `PATH` for 30 minutes (`--no-cache` bypasses), and Stage 0 runs on its own preflight budget without draining the post-preflight LLM review budget.
 - **Not a style linter or auto-merger:** Formatting, lint rules, and merge decisions stay outside the LLM review stages.
 

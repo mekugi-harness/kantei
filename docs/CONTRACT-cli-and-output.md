@@ -6,7 +6,48 @@
 
 ```text
 kantei run [options]
+kantei plan [options]
 ```
+
+### Offline review plan
+
+Use `kantei plan` to inspect blocking review coverage before starting
+checks or inference. It needs local Git data and skips backend setup,
+UI audits, static gates, indexing, and review stages.
+
+- `--repo`, `--base`, and `--head` select the same range as `run`.
+- Use `--staged` or `--working-tree` to replace the head with a snapshot.
+  These modes are mutually exclusive. Both default the base to `HEAD`.
+  The working tree includes untracked files unless Git ignores them.
+- Both commands use the reviewed snapshot's `[diff]` config. Only a
+  checked-out `HEAD` without a committed config can use the file on disk.
+- `--max-truncated-files N` overrides `[diff].max_truncated_prod_files`.
+  `--allow-oversized-diff` previews how bypassing the guard affects
+  coverage. Neither option changes shard assignments.
+
+Markdown is the default. With `--format json`, stdout contains a plan
+with the following fields and no patch text or review verdict.
+
+- `target` identifies the repository and resolved refs and commits.
+  `files_changed` counts all changed files, including `deleted_files`.
+- `shards` lists each shard's zero-based `id`, subsystem `label`,
+  assigned `files`, and patch `bytes`. Markdown numbers shards from one.
+  `prod_files_included` counts assigned production files.
+- `test_files` can receive advisory review. `excluded_generated_files`
+  combines generated files, artifacts, and `[diff].exclude_globs` matches.
+- `truncated_prod_files` includes `overflow_prod_files`. Overflow means
+  some production files have no shard. In that case `coverage_incomplete`
+  is true, even with `allow_oversized_diff` enabled.
+- `max_shards`, `max_shard_bytes` (minimum 1024), and
+  `max_truncated_prod_files` (null means unlimited) are effective limits.
+- `guard.status` is `pass`, `warning`, or `blocked`. Warnings and blocks
+  include a `guard.message`. Overflow or exceeding the truncation limit
+  blocks review unless bypassed. Otherwise, three or more truncated
+  files trigger a warning.
+
+A blocked plan still prints in full and exits with code `2`. A passing
+plan or a warning exits with code `0`. Invalid input and runtime failures
+produce an error on stderr without a plan.
 
 ### Core Options (Planned)
 - `--repo <path>`: Path to the target git repository (default: current working directory).
@@ -58,6 +99,10 @@ Repository config cannot set the API base URL or the Claude executable.
 `kantei doctor` remains a host check and checks both backends by default.
 
 ### Side-Effect Guarantees
+
+- `plan` and `run` use a temporary index for snapshots. The resulting
+  Git objects are unreferenced. Neither command moves branches or stages
+  files in the user's index.
 - `kantei run` is **read-only** with respect to the user's working tree and git index (including embedded `kagami` indexing, which reads pinned git objects in memory and never creates `.kagami/` files in the target repository).
 - When `--verify-repro` executes tests, it must operate inside an isolated temporary worktree and remove it on exit.
 - When `--decision-log` is provided, only that explicit state file is updated.
@@ -66,9 +111,9 @@ Repository config cannot set the API base URL or the Claude executable.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean verdict: zero blocking findings. |
+| `0` | Clean review, passing plan, or plan with a warning. |
 | `1` | Blocking verdict: one or more proof-backed blocking findings detected. |
-| `2` | Usage, configuration, or invalid git ref error. |
+| `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
 | `3` | Infrastructure, static gate, or provider execution failure (verdict incomplete). |
 
 ## 3. JSON Output Schema (`v0.9`)

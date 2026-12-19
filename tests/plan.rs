@@ -1,0 +1,256 @@
+mod common;
+
+use common::{TempRepo, run_git, write_files};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn plan(root: &Path, args: &[&str], code: i32) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", root.join(".git"))
+        .env("CLAUDE_CODE_EXECUTABLE", root.join(".git/claude"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["plan", "--repo"])
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    out
+}
+
+fn json_plan(root: &Path, args: &[&str], code: i32) -> Value {
+    let out = plan(root, &[args, &["--format", "json"]].concat(), code);
+    assert!(out.stderr.is_empty(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_plan_uses_head_markers_and_config_without_executing_checks() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = TempRepo::new("pinned");
+    let root = repo.path();
+    let marker = root.join(".git/invoked");
+    let provider = root.join(".git/claude");
+    let sentinel = format!("touch '{}'", marker.display());
+    fs::write(&provider, format!("#!/bin/sh\n{sentinel}\nexit 1\n")).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_files(root, &[("tools/api/old.rs", "old\n")]);
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    run_git(root, &["checkout", "-b", "topic"]);
+    run_git(root, &["rm", "tools/api/old.rs"]);
+    let config = format!(
+        r#"
+[inference]
+backend = "claude"
+[diff]
+exclude_globs = ["skip/**", "tools/api/package.json", ".kantei.toml"]
+[[static_gates.checks]]
+name = "sentinel"
+command = "{sentinel}"
+[ui]
+command = "{sentinel}"
+ready_url = "http://127.0.0.1:5173"
+routes = ["/"]
+"#
+    );
+    write_files(
+        root,
+        &[
+            (".kantei.toml", &config),
+            ("tools/api/package.json", "{}\n"),
+            ("tools/api/page.tsx", "private patch text\n"),
+            ("skip/example.rs", "skip\n"),
+            ("Cargo.lock", "generated\n"),
+            ("tests/page.tsx", "test\n"),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "head"]);
+    let head = run_git(root, &["rev-parse", "HEAD"]);
+    run_git(root, &["checkout", "main"]);
+    let report = json_plan(root, &["--base", "main", "--head", "topic"], 0);
+    assert_eq!(report["target"]["head_sha"], head);
+    assert_eq!(report["files_changed"], 7);
+    assert_eq!(report["deleted_files"], json!(["tools/api/old.rs"]));
+    assert_eq!(
+        report["excluded_generated_files"],
+        json!([
+            ".kantei.toml",
+            "Cargo.lock",
+            "skip/example.rs",
+            "tools/api/package.json"
+        ])
+    );
+    assert_eq!(report["test_files"], json!(["tests/page.tsx"]));
+    assert_eq!(report["prod_files_included"], 2);
+    let shard = &report["shards"][0];
+    assert_eq!(shard["label"], "tools/api");
+    assert!(
+        shard["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tools/api/old.rs"))
+    );
+    assert!(shard["bytes"].as_u64().unwrap() > 0);
+    assert!(!report.to_string().contains("private patch text"));
+    assert!(!marker.exists());
+    assert_eq!(run_git(root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn plans_follow_snapshot_content_and_leave_index_and_checkout_untouched() {
+    let repo = TempRepo::new("snapshots");
+    let root = repo.path();
+    write_files(root, &[(".gitignore", "ignored\n")]);
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    let head = run_git(root, &["rev-parse", "HEAD"]);
+    let staged_config = "[diff]\nmax_shard_bytes = 100\nmax_truncated_prod_files = 0\nexclude_globs = ['.kantei.toml']\n";
+    write_files(
+        root,
+        &[
+            (".kantei.toml", staged_config),
+            ("large.rs", &"x".repeat(2048)),
+        ],
+    );
+    run_git(root, &["add", "."]);
+    let disk_config = "[diff]\nmax_shard_bytes = 4096\nexclude_globs = ['.kantei.toml']\n";
+    write_files(
+        root,
+        &[
+            (".kantei.toml", disk_config),
+            ("untracked.rs", "new\n"),
+            ("ignored", "ignored\n"),
+        ],
+    );
+    let index = root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+
+    let empty = json_plan(root, &["--base", "HEAD"], 0);
+    assert_eq!(empty["files_changed"], 0);
+    assert_eq!(empty["shards"], json!([]));
+    assert_eq!(empty["max_shard_bytes"], 4096);
+
+    let staged = json_plan(root, &["--staged"], 2);
+    assert_eq!(staged["target"]["base_sha"], head);
+    assert_eq!(staged["target"]["head_ref"], "STAGED");
+    assert_eq!(staged["max_shard_bytes"], 1024);
+    assert_eq!(staged["shards"][0]["bytes"], 1024);
+    assert_eq!(staged["files_changed"], 2);
+    assert_eq!(staged["truncated_prod_files"], json!(["large.rs"]));
+    assert_eq!(staged["guard"]["status"], "blocked");
+    let md = plan(root, &["--staged", "--max-truncated-files", "1"], 0);
+    let text = String::from_utf8(md.stdout).unwrap();
+    assert!(text.contains("2 files · 1 shard · 1 truncated file"));
+    assert!(text.contains("large.rs"));
+    assert!(text.contains("(truncated)"));
+    assert_eq!(fs::read(&index).unwrap(), before);
+
+    let working = json_plan(root, &["--working-tree"], 0);
+    assert_eq!(working["target"]["base_sha"], head);
+    assert_eq!(working["target"]["head_ref"], "WORKTREE");
+    assert_eq!(working["files_changed"], 3);
+    assert_eq!(
+        working["shards"][0]["files"],
+        json!(["large.rs", "untracked.rs"])
+    );
+    assert_eq!(working["truncated_prod_files"], json!([]));
+    assert_eq!(working["guard"]["status"], "pass");
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert_eq!(run_git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(root.join(".kantei.toml")).unwrap(),
+        disk_config
+    );
+}
+
+#[test]
+fn overflow_still_leaves_unassigned_files_when_the_guard_is_bypassed() {
+    let repo = TempRepo::new("overflow");
+    let root = repo.path();
+    write_files(
+        root,
+        &[(".kantei.toml", "[diff]\nmax_shard_bytes = 1024\n")],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    for i in 0..7 {
+        fs::write(root.join(format!("file{i}.rs")), "x".repeat(2000)).unwrap();
+    }
+    let blocked = json_plan(root, &["--working-tree"], 2);
+    assert_eq!(blocked["guard"]["status"], "blocked");
+    assert_eq!(blocked["shards"].as_array().unwrap().len(), 6);
+    assert_eq!(blocked["prod_files_included"], 6);
+    assert_eq!(blocked["truncated_prod_files"].as_array().unwrap().len(), 7);
+    assert_eq!(blocked["overflow_prod_files"].as_array().unwrap().len(), 1);
+
+    let args = ["--working-tree", "--allow-oversized-diff"];
+    let allowed = json_plan(root, &args, 0);
+    assert_eq!(allowed["guard"]["status"], "warning");
+    assert!(
+        allowed["guard"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("7 of 7")
+    );
+    assert_eq!(
+        allowed["overflow_prod_files"],
+        blocked["overflow_prod_files"]
+    );
+    let md = String::from_utf8(plan(root, &args, 0).stdout).unwrap();
+    assert!(md.contains("Incomplete coverage"));
+    assert!(md.contains("Unassigned production files"));
+
+    // A file that fits individually can still exceed total shard capacity.
+    for i in 0..7 {
+        fs::write(root.join(format!("file{i}.rs")), "y".repeat(700)).unwrap();
+    }
+    let overflow_only = json_plan(root, &args, 0);
+    assert_eq!(overflow_only["guard"]["status"], "pass");
+    assert_eq!(overflow_only["coverage_incomplete"], true);
+    assert_eq!(
+        overflow_only["overflow_prod_files"],
+        overflow_only["truncated_prod_files"]
+    );
+}
+
+#[test]
+fn missing_git_is_a_runtime_failure() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
+        .env_clear()
+        .env("PATH", "/dev/null")
+        .args(["plan", "--base", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("run git"));
+}
+
+#[test]
+fn invalid_inputs_do_not_emit_a_plan() {
+    let repo = TempRepo::new("invalid");
+    let root = repo.path();
+    run_git(root, &["commit", "--allow-empty", "-m", "base"]);
+    write_files(root, &[(".kantei.toml", "[diff]\nmax_shard_bytes = 0\n")]);
+    for (args, reason) in [
+        (["--staged", "--working-tree"], "cannot be used with"),
+        (["--base", "missing"], "resolve base ref"),
+        (["--base", "HEAD"], "max_shard_bytes"),
+    ] {
+        let out = plan(root, &args, 2);
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+}
