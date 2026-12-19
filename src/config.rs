@@ -379,24 +379,23 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
 }
 
 pub fn load_kantei_config(repo: &Path, head_sha: &str) -> Result<KanteiConfig> {
-    if git::file_exists_at_ref(repo, head_sha, ".kantei.toml") {
-        let raw = git::git_stdout(repo, &["show", &format!("{head_sha}:.kantei.toml")])
-            .context("read .kantei.toml from head_sha")?;
-        return parse_kantei_config(&raw);
-    }
-    // Fall back to working-tree .kantei.toml only when reviewing the checked-out HEAD commit
-    let head_is_checked_out = git::rev_parse(repo, "HEAD")
-        .map(|h| h == head_sha)
-        .unwrap_or(false);
-    if head_is_checked_out {
-        let disk_path = repo.join(".kantei.toml");
-        if disk_path.exists() {
-            let raw = std::fs::read_to_string(&disk_path)
-                .with_context(|| format!("read {}", disk_path.display()))?;
-            return parse_kantei_config(&raw);
+    let raw = if !git::tree_entry(repo, head_sha, ".kantei.toml")?.is_empty() {
+        git::git_bytes(repo, &["cat-file", "blob", &format!("{head_sha}:.kantei.toml")])
+            .context("read committed .kantei.toml")?
+    } else if git::rev_parse(repo, "HEAD")?.as_deref() == Some(head_sha) {
+        let path = repo.join(".kantei.toml");
+        match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(KanteiConfig::default()),
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         }
-    }
-    Ok(KanteiConfig::default())
+    } else {
+        return Ok(KanteiConfig::default());
+    };
+    std::str::from_utf8(&raw)
+        .context(".kantei.toml must be UTF-8")
+        .and_then(parse_kantei_config)
+        .map_err(|err| crate::pipeline::PreflightError(format!("kantei config error: {err:#}")).into())
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use crate::git::{self, EphemeralHeadMode};
 use crate::runner;
 use crate::shard::{self, ShardPlan};
 use crate::types::TargetInfo;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -38,22 +38,16 @@ pub struct DiffOptions {
 
 impl DiffOptions {
     pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
-        let base_ref = self.base.clone().unwrap_or_else(|| {
-            if self.staged || self.working_tree {
-                "HEAD".to_string()
-            } else {
-                git::default_base_ref(&self.repo)
-            }
-        });
-        let resolve_ref = |kind: &str, name: &str| {
-            git::rev_parse(&self.repo, name).map_err(|err| {
-                let err = err.context(format!("resolve {kind} ref {name}"));
-                if err.is::<std::io::Error>() {
-                    err
-                } else {
-                    PreflightError(format!("{err:#}")).into()
-                }
-            })
+        let base_ref = match &self.base {
+            Some(base) => base.clone(),
+            None if self.staged || self.working_tree => "HEAD".to_string(),
+            None => git::default_base_ref(&self.repo)?,
+        };
+        let resolve_ref = |kind: &str, name: &str| -> Result<String> {
+            let message = || format!("resolve {kind} ref {name}");
+            git::rev_parse(&self.repo, name)
+                .with_context(message)?
+                .ok_or_else(|| PreflightError(format!("{}: invalid commit", message())).into())
         };
         let base_sha = resolve_ref("base", &base_ref)?;
         let (head_ref, head_sha) = if self.staged {
@@ -69,8 +63,7 @@ impl DiffOptions {
         } else {
             (self.head.clone(), resolve_ref("head", &self.head)?)
         };
-        let mut config = config::load_kantei_config(&self.repo, &head_sha)
-            .map_err(|err| PreflightError(format!("kantei config error: {err:#}")))?;
+        let mut config = config::load_kantei_config(&self.repo, &head_sha)?;
         config.diff.max_truncated_prod_files = self
             .max_truncated_files
             .or(config.diff.max_truncated_prod_files);

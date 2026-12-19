@@ -1,5 +1,5 @@
 use crate::config::KagamiConfig as KanteiKagamiConfig;
-use crate::git::ChangedFile;
+use crate::git::{self, ChangedFile};
 use crate::types::StageDiagnostic;
 use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -82,9 +82,7 @@ fn non_markdown_langs() -> HashSet<Language> {
 }
 
 fn resolve_git_toplevel(repo: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let out = git::local_command(repo)
         .args(["rev-parse", "--show-toplevel"])
         .stdin(Stdio::null())
         .output()
@@ -908,10 +906,7 @@ fn run_git_output_cancellable(
     if cancel.is_cancelled() {
         return Err(CancelledError.into());
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .env("GIT_NO_LAZY_FETCH", "1")
+    let mut child = git::local_command(repo)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1014,10 +1009,7 @@ fn read_git_blobs_batch(
         return Err(CancelledError.into());
     }
 
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .env("GIT_NO_LAZY_FETCH", "1")
+    let mut child = git::local_command(repo)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3621,9 +3613,7 @@ fn is_valid_symbol_token(raw: &str) -> bool {
 }
 
 fn git_blob_line_count(repo: &Path, git_ref: &str, rel_path: &str) -> Option<usize> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let out = git::local_command(repo)
         .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
         .output()
         .ok()?;
@@ -3661,9 +3651,7 @@ fn git_span_tokens(
     start_line: usize,
     end_line: usize,
 ) -> Option<HashSet<String>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let out = git::local_command(repo)
         .args(["cat-file", "-p", &format!("{git_ref}:{rel_path}")])
         .output()
         .ok()?;
@@ -4027,6 +4015,7 @@ fn resolve_hop_file_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use std::sync::atomic::AtomicUsize;
 
     static TEST_REPO_COUNTER: AtomicUsize = AtomicUsize::new(0);

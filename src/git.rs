@@ -19,18 +19,33 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn run_git_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
+// Partial clones otherwise fetch missing objects even during read-only probes.
+pub fn local_command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().with_context(|| format!("run git {:?}", args))?;
+    cmd.arg("-C")
+        .arg(repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Git before 2.45 ignores GIT_NO_LAZY_FETCH. Deny transport too.
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
+fn checked_output(args: &[&str], out: std::process::Output) -> Result<Vec<u8>> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("git {:?} failed: {}", args, stderr.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(out.stdout)
+}
+
+fn run_git_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
+    let out = local_command(repo)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .envs(envs.iter().copied())
+        .output()
+        .with_context(|| format!("run git {:?}", args))?;
+    Ok(String::from_utf8(checked_output(args, out)?)?)
 }
 
 /// Materializes an unreferenced ephemeral git commit representing either the current
@@ -38,7 +53,7 @@ fn run_git_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
 /// (WorkingTree), without mutating the repository's index, refs, or checkout.
 pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Result<String> {
     static TEMP_INDEX_SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent_sha = rev_parse(repo, "HEAD").context("resolve HEAD parent for ephemeral snapshot")?;
+    let parent_sha = rev_parse(repo, "HEAD")?.context("resolve HEAD parent for ephemeral snapshot")?;
 
     // Even write-tree can refresh the index's cache-tree extension.
     let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -98,44 +113,48 @@ pub struct ChangedFile {
     pub deleted: usize,
 }
 
-pub fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+pub fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = local_command(repo)
         .args(args)
         .output()
         .with_context(|| format!("run git {:?}", args))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git {:?} failed: {}", args, stderr.trim());
+    checked_output(args, out)
+}
+
+pub fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(repo, args)?).into_owned())
+}
+
+pub fn rev_parse(repo: &Path, rev: &str) -> Result<Option<String>> {
+    let spec = format!("{rev}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", &spec];
+    let out = local_command(repo).args(args).output().context("run git rev-parse")?;
+    // --quiet distinguishes invalid revisions from Git infrastructure failures.
+    if out.status.code() == Some(1) {
+        return Ok(None);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    let sha = String::from_utf8(checked_output(&args, out)?)?;
+    Ok(Some(sha.trim().to_string()))
 }
 
-pub fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
-    Ok(git_stdout(repo, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?
-        .trim()
-        .to_string())
-}
-
-pub fn default_base_ref(repo: &Path) -> String {
+pub fn default_base_ref(repo: &Path) -> Result<String> {
     if let Ok(s) = git_stdout(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"])
         && let Some(branch) = s.trim().strip_prefix("refs/remotes/origin/")
     {
-        if rev_parse(repo, branch).is_ok() {
-            return branch.to_string();
+        if rev_parse(repo, branch)?.is_some() {
+            return Ok(branch.to_string());
         }
         let remote = format!("origin/{branch}");
-        if rev_parse(repo, &remote).is_ok() {
-            return remote;
+        if rev_parse(repo, &remote)?.is_some() {
+            return Ok(remote);
         }
     }
     for cand in ["main", "origin/main", "master", "origin/master"] {
-        if rev_parse(repo, cand).is_ok() {
-            return cand.to_string();
+        if rev_parse(repo, cand)?.is_some() {
+            return Ok(cand.to_string());
         }
     }
-    "HEAD~1".to_string()
+    Ok("HEAD~1".to_string())
 }
 
 pub fn is_test_path(path: &str) -> bool {
@@ -455,14 +474,14 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
     Ok(files)
 }
 
+// Tree metadata remains available even when a partial clone lacks the blob.
+pub fn tree_entry(repo: &Path, git_ref: &str, path: &str) -> Result<String> {
+    git_stdout(repo, &["--literal-pathspecs", "ls-tree", "--full-tree", git_ref, "--", path])
+}
+
 pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["cat-file", "-t", &format!("{git_ref}:{path}")])
-        .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "blob")
-        .unwrap_or(false)
+    tree_entry(repo, git_ref, path)
+        .is_ok_and(|entry| entry.split_ascii_whitespace().nth(1) == Some("blob"))
 }
 
 pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>, max_bytes: usize) -> Result<String> {
@@ -567,10 +586,8 @@ pub fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usiz
 }
 
 pub fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glob: Option<&str>, max_matches: usize) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args(["grep", "-n", "-I", "--max-count=20", "-E", pattern, git_ref]);
+    let mut cmd = local_command(repo);
+    cmd.args(["grep", "-n", "-I", "--max-count=20", "-E", pattern, git_ref]);
     if let Some(glob) = path_glob
         && !glob.trim().is_empty()
     {
@@ -702,7 +719,7 @@ mod tests {
         std::fs::write(dir.join("src/z_test.rs"), "if ok {}\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
-        let head_before = rev_parse(&dir, "HEAD").unwrap();
+        let head_before = rev_parse(&dir, "HEAD").unwrap().unwrap();
 
         // Stage one change, leave another unstaged + add an untracked file
         std::fs::write(dir.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
@@ -740,7 +757,7 @@ mod tests {
         assert!(wt_content.contains("{ 3 }"), "working-tree snapshot must have working-tree version");
 
         // Verify HEAD and git status (index + working tree) were NOT mutated
-        assert_eq!(rev_parse(&dir, "HEAD").unwrap(), head_before);
+        assert_eq!(rev_parse(&dir, "HEAD").unwrap(), Some(head_before));
         assert_eq!(git(&["status", "--porcelain"]), status_before);
 
         let _ = std::fs::remove_dir_all(&dir);

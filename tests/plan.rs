@@ -14,6 +14,7 @@ fn plan(root: &Path, args: &[&str], code: i32) -> Output {
         .env("CLAUDE_CODE_EXECUTABLE", root.join(".git/claude"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
         .args(["plan", "--repo"])
         .arg(root)
         .args(args)
@@ -265,6 +266,71 @@ fn rename_settings_do_not_change_review_coverage() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn partial_clone_uses_local_objects_and_never_fetches_to_plan() {
+    let source = TempRepo::new("source");
+    let config = "[diff]\nmax_shard_bytes = 2048\n";
+    let path = "tools/api/src/lib.rs";
+    let code = "pub fn example() {}\n";
+    write_files(
+        source.path(),
+        &[(".kantei.toml", config), ("tools/api/Cargo.toml", "[package]\n")],
+    );
+    run_git(source.path(), &["add", "."]);
+    run_git(source.path(), &["commit", "-m", "base"]);
+    write_files(source.path(), &[(path, code)]);
+    run_git(source.path(), &["add", "."]);
+    run_git(source.path(), &["commit", "-m", "head"]);
+    run_git(source.path(), &["config", "uploadpack.allowFilter", "true"]);
+
+    let repo = TempRepo::new("partial");
+    let root = repo.path();
+    let marker = root.join(".git/fetched");
+    let url = format!("file://{}", source.path().display());
+    let upload = format!("touch '{}'; git-upload-pack", marker.display());
+    run_git(root, &["remote", "add", "origin", &url]);
+    run_git(root, &["config", "remote.origin.promisor", "true"]);
+    run_git(root, &["config", "remote.origin.uploadpack", &upload]);
+    run_git(root, &["fetch", "--filter=blob:none", "origin", "main"]);
+    run_git(root, &["update-ref", "HEAD", "FETCH_HEAD"]);
+    fs::remove_file(&marker).expect("initial fetch invoked the local upload service");
+
+    // Even an empty diff needs the committed config. The disk version is unrelated.
+    write_files(root, &[(".kantei.toml", "[diff]\nmax_shard_bytes = 8192\n")]);
+    let out = plan(root, &["--base", "HEAD"], 3);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(".kantei.toml"));
+    assert!(!marker.exists());
+
+    // Supply the config, then the changed blob. Leave the manifest unavailable.
+    write_files(root, &[(".kantei.toml", config)]);
+    run_git(root, &["hash-object", "-w", ".kantei.toml"]);
+    let out = plan(root, &["--base", "HEAD~1"], 3);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("diff"), "{out:?}");
+    assert!(!marker.exists());
+
+    write_files(root, &[(path, code)]);
+    run_git(root, &["hash-object", "-w", path]);
+    let report = json_plan(root, &["--base", "HEAD~1"], 0);
+    assert_eq!(report["max_shard_bytes"], 2048);
+    assert_eq!(report["shards"][0]["label"], "tools/api");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn malformed_committed_config_is_invalid_input() {
+    let repo = TempRepo::new("malformed");
+    let root = repo.path();
+    fs::write(root.join(".kantei.toml"), b"# \xff\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "invalid config encoding"]);
+    let out = plan(root, &["--base", "HEAD"], 2);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UTF-8"));
+}
+
 #[test]
 fn missing_git_is_a_runtime_failure() {
     let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
@@ -276,6 +342,17 @@ fn missing_git_is_a_runtime_failure() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("run git"));
+}
+
+#[test]
+fn git_repository_errors_are_runtime_failures() {
+    let repo = TempRepo::new("broken-repository");
+    let root = repo.path();
+    run_git(root, &["commit", "--allow-empty", "-m", "base"]);
+    fs::write(root.join(".git/config"), "[invalid\n").unwrap();
+    let out = plan(root, &["--base", "HEAD"], 3);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("resolve base ref"));
 }
 
 #[test]

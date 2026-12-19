@@ -25,6 +25,12 @@ UI audits, static gates, indexing, and review stages.
   settings enable copy detection or disable rename detection.
 - Both commands use the reviewed snapshot's `[diff]` config. Only a
   checked-out `HEAD` without a committed config can use the file on disk.
+  Config files must use UTF-8.
+- Git input resolution uses local objects and disables Git transport.
+  In a partial clone, download any missing objects before planning or
+  reviewing. An unavailable committed config or a missing blob needed
+  for the diff stops planning with exit code `3`. Invalid refs and
+  malformed config use exit code `2`.
 - `--max-truncated-files N` overrides `[diff].max_truncated_prod_files`.
   `--allow-oversized-diff` previews how bypassing the guard affects
   coverage. Neither option changes shard assignments.
