@@ -136,11 +136,11 @@ Check `diagnostic.status` and the process exit code together.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
-- `--model <model>`: Reviewer model for Critic and default for other stages (default: `gpt-6.1-terra` on `openai`, `opus` on `claude`).
+- `--model <model>`: Reviewer model for Critic and default for other stages (defaults to `${CODEX_HOME:-~/.codex}/config.toml` `.model` or `gpt-6.3-astra` on `openai`; `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` or `opus` on `claude`).
 - `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to the primary model).
 - `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to the primary model).
 - `--thinking-effort <effort>`: Reasoning effort level, validated per backend.
-  - On `openai`: defaults to `xhigh` on Terra / `gpt-5.2+` / `gpt-6*` (`medium` otherwise); allowed: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+  - On `openai`: defaults to `medium`; allowed: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
   - On `claude`: defaults to `high`; allowed: `low`, `medium`, `high`, `xhigh`, `max`.
 - `--service-tier <fast|default|flex>`: Provider service tier.
   - On `openai`: defaults to `fast` (mapped to OpenAI `priority`), supports `fast`, `default`, and `flex`.
@@ -212,12 +212,12 @@ This schema and its verdict rules apply to `kantei run`.
   },
   "routing": {
     "backend": "openai",
-    "critic_model": "gpt-6.1-terra",
-    "critic_effort": "xhigh",
-    "falsifier_model": "gpt-6.1-terra",
-    "falsifier_effort": "xhigh",
-    "auditor_model": "gpt-6.1-terra",
-    "auditor_effort": "xhigh",
+    "critic_model": "gpt-6.3-astra",
+    "critic_effort": "medium",
+    "falsifier_model": "gpt-6.3-astra",
+    "falsifier_effort": "medium",
+    "auditor_model": "gpt-6.3-astra",
+    "auditor_effort": "medium",
     "service_tier": "fast"
   },
   "verdict": "clean | blocking | circuit_breaker | incomplete",

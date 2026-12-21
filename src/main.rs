@@ -115,7 +115,7 @@ struct RunArgs {
     /// Fallback inference backend when the primary backend hits a 429 rate/usage limit before any shard completes (overrides [inference].fallback_backend)
     #[arg(long, value_enum)]
     fallback_backend: Option<Backend>,
-    /// Primary model (overrides [inference].model; built-in fallback: gpt-6.1-terra or opus)
+    /// Primary model (overrides [inference].model; defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
     #[arg(long)]
     model: Option<String>,
     /// Falsifier model (overrides [inference].falsifier_model; falls back to the primary model)
@@ -124,7 +124,7 @@ struct RunArgs {
     /// Subtractive Auditor model (overrides [inference].auditor_model; falls back to the primary model)
     #[arg(long)]
     auditor_model: Option<String>,
-    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: xhigh/medium on openai, high on claude)
+    /// Reasoning effort (overrides [inference].thinking_effort; built-in fallback: medium on openai, high on claude)
     #[arg(long)]
     thinking_effort: Option<String>,
     /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
@@ -702,8 +702,15 @@ mod tests {
             Commands::Run(args) => {
                 assert_eq!(args.backend, None);
                 let backend = args.backend.unwrap_or(Backend::Openai);
-                let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
-                assert_eq!(model, "gpt-6.1-terra");
+                let (model, effort, tier) = backend::resolve_run_settings_with_default(
+                    backend,
+                    args.model,
+                    args.thinking_effort,
+                    args.service_tier,
+                    || backend.default_model().to_string(),
+                )
+                .unwrap();
+                assert_eq!(model, "gpt-6.3-astra");
                 assert_eq!(effort, None);
                 assert_eq!(tier, ServiceTier::Fast);
                 let routing = pipeline::build_routing_info(
@@ -715,9 +722,9 @@ mod tests {
                     tier,
                 );
                 assert_eq!(routing.backend, "openai");
-                assert_eq!(routing.critic_effort, "xhigh");
-                assert_eq!(routing.falsifier_effort, "xhigh");
-                assert_eq!(routing.auditor_effort, "xhigh");
+                assert_eq!(routing.critic_effort, "medium");
+                assert_eq!(routing.falsifier_effort, "medium");
+                assert_eq!(routing.auditor_effort, "medium");
                 assert_eq!(routing.service_tier, "fast");
             }
             _ => panic!("expected Run command"),
@@ -728,7 +735,14 @@ mod tests {
             Commands::Run(args) => {
                 assert_eq!(args.backend, Some(Backend::Claude));
                 let backend = args.backend.unwrap_or(Backend::Openai);
-                let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
+                let (model, effort, tier) = backend::resolve_run_settings_with_default(
+                    backend,
+                    args.model,
+                    args.thinking_effort,
+                    args.service_tier,
+                    || backend.default_model().to_string(),
+                )
+                .unwrap();
                 assert_eq!(model, "opus");
                 assert_eq!(effort, None);
                 assert_eq!(tier, ServiceTier::Default);
@@ -798,17 +812,11 @@ mod tests {
 
     #[test]
     fn test_implicit_effort_respects_model_overrides_and_explicit_effort() {
-        // Critic override to gpt-5 without --thinking-effort falls back to medium
-        let r_gpt5 = pipeline::build_routing_info(Backend::Openai, "gpt-5", "gpt-5", "gpt-5", None, ServiceTier::Default);
-        assert_eq!(r_gpt5.critic_effort, "medium");
-        assert_eq!(r_gpt5.falsifier_effort, "medium");
-        assert_eq!(r_gpt5.auditor_effort, "medium");
-
-        // Falsifier-only override to gpt-5 keeps Terra at xhigh and gpt-5 at medium
-        let r_mixed = pipeline::build_routing_info(Backend::Openai, "gpt-6.1-terra", "gpt-5", "gpt-6.1-terra", None, ServiceTier::Fast);
-        assert_eq!(r_mixed.critic_effort, "xhigh");
-        assert_eq!(r_mixed.falsifier_effort, "medium");
-        assert_eq!(r_mixed.auditor_effort, "xhigh");
+        // Default OpenAI reasoning effort is medium across models when --thinking-effort is omitted
+        let r_default = pipeline::build_routing_info(Backend::Openai, "gpt-6.3-astra", "gpt-5", "gpt-6.3-astra", None, ServiceTier::Fast);
+        assert_eq!(r_default.critic_effort, "medium");
+        assert_eq!(r_default.falsifier_effort, "medium");
+        assert_eq!(r_default.auditor_effort, "medium");
 
         // Explicit --thinking-effort overrides Critic, Falsifier, and Auditor uniformly
         let r_explicit = pipeline::build_routing_info(Backend::Openai, "gpt-5", "gpt-5", "gpt-5", Some("high"), ServiceTier::Flex);

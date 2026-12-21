@@ -1,11 +1,11 @@
-use crate::auth::ServiceTier;
+use crate::auth::{self, ServiceTier};
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
+use std::path::Path;
 
-pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6.1-terra";
-pub const OPENAI_DEFAULT_THINKING_EFFORT: &str = "xhigh";
-pub const OPENAI_FALLBACK_THINKING_EFFORT: &str = "medium";
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6.3-astra";
+pub const OPENAI_DEFAULT_THINKING_EFFORT: &str = "medium";
 pub const OPENAI_ALLOWED_THINKING_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -16,10 +16,33 @@ pub const CLAUDE_ALLOWED_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    /// OpenAI Agents SDK (defaults to gpt-6.1-terra, xhigh effort, fast tier)
+    /// OpenAI Agents SDK (defaults to ${CODEX_HOME:-~/.codex}/config.toml .model or gpt-6.3-astra, medium effort, fast tier)
     Openai,
-    /// Anthropic Claude Agent SDK (defaults to opus, high effort, default tier)
+    /// Anthropic Claude Agent SDK (defaults to ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json .model or opus, high effort, default tier)
     Claude,
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessModelConfig {
+    model: Option<String>,
+}
+
+fn read_codex_default_model(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: HarnessModelConfig = toml::from_str(&raw).ok()?;
+    parsed
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+fn read_claude_default_model(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: HarnessModelConfig = serde_json::from_str(&raw).ok()?;
+    parsed
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
 }
 
 impl Backend {
@@ -37,25 +60,31 @@ impl Backend {
         }
     }
 
-    /// Returns the default reasoning effort for a model when --thinking-effort is omitted.
-    /// On OpenAI, Terra and newer GPT-5.2+/GPT-6 models support xhigh; older models fall back to medium.
-    /// On Claude, defaults to high across models.
-    pub fn default_effort_for_model(self, model: &str) -> &'static str {
+    /// Reads the default model from the corresponding CLI harness config
+    /// (`${CODEX_HOME:-~/.codex}/config.toml` `.model` for OpenAI,
+    /// `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` for Claude).
+    pub fn harness_default_model(self) -> Option<String> {
         match self {
-            Backend::Openai => {
-                let m = model.trim().to_ascii_lowercase();
-                if m == OPENAI_DEFAULT_MODEL
-                    || m.contains("terra")
-                    || m.starts_with("gpt-6")
-                    || m.starts_with("gpt-5.2")
-                    || m.starts_with("gpt-5.3")
-                    || m.starts_with("gpt-5.4")
-                {
-                    OPENAI_DEFAULT_THINKING_EFFORT
-                } else {
-                    OPENAI_FALLBACK_THINKING_EFFORT
-                }
-            }
+            Backend::Openai => auth::codex_config_path()
+                .as_deref()
+                .and_then(read_codex_default_model),
+            Backend::Claude => auth::claude_settings_path()
+                .as_deref()
+                .and_then(read_claude_default_model),
+        }
+    }
+
+    /// Returns the harness-configured default model, falling back to the built-in default.
+    pub fn resolved_default_model(self) -> String {
+        self.harness_default_model()
+            .unwrap_or_else(|| self.default_model().to_string())
+    }
+
+    /// Returns the default reasoning effort for a model when --thinking-effort is omitted.
+    /// On OpenAI, defaults to medium; on Claude, defaults to high.
+    pub fn default_effort_for_model(self, _model: &str) -> &'static str {
+        match self {
+            Backend::Openai => OPENAI_DEFAULT_THINKING_EFFORT,
             Backend::Claude => CLAUDE_DEFAULT_THINKING_EFFORT,
         }
     }
@@ -105,10 +134,25 @@ pub fn resolve_run_settings(
     thinking_effort: Option<String>,
     service_tier: Option<ServiceTier>,
 ) -> anyhow::Result<(String, Option<String>, ServiceTier)> {
+    resolve_run_settings_with_default(backend, model, thinking_effort, service_tier, || {
+        backend.resolved_default_model()
+    })
+}
+
+pub(crate) fn resolve_run_settings_with_default<F>(
+    backend: Backend,
+    model: Option<String>,
+    thinking_effort: Option<String>,
+    service_tier: Option<ServiceTier>,
+    default_model_fn: F,
+) -> anyhow::Result<(String, Option<String>, ServiceTier)>
+where
+    F: FnOnce() -> String,
+{
     let resolved_model = model
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| backend.default_model().to_string());
+        .unwrap_or_else(default_model_fn);
     let resolved_effort = match thinking_effort {
         Some(eff) => Some(backend.validate_thinking_effort(&eff)?),
         None => None,
@@ -122,11 +166,25 @@ pub fn resolve_run_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "kantei-backend-test-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            name
+        ))
+    }
 
     #[test]
     fn test_backend_defaults_table() {
-        assert_eq!(Backend::Openai.default_model(), "gpt-6.1-terra");
-        assert_eq!(Backend::Openai.default_effort_for_model("gpt-6.1-terra"), "xhigh");
+        assert_eq!(Backend::Openai.default_model(), "gpt-6.3-astra");
+        assert_eq!(Backend::Openai.default_effort_for_model("gpt-6.3-astra"), "medium");
         assert_eq!(Backend::Openai.default_effort_for_model("gpt-5"), "medium");
         assert_eq!(Backend::Openai.default_service_tier(), ServiceTier::Fast);
 
@@ -134,6 +192,74 @@ mod tests {
         assert_eq!(Backend::Claude.default_effort_for_model("opus"), "high");
         assert_eq!(Backend::Claude.default_effort_for_model("sonnet"), "high");
         assert_eq!(Backend::Claude.default_service_tier(), ServiceTier::Default);
+    }
+
+    #[test]
+    fn test_read_codex_default_model() {
+        let path = unique_temp_path("codex-config.toml");
+        assert_eq!(read_codex_default_model(&path), None);
+
+        std::fs::write(&path, "model = \" gpt-6.4-custom \"\nother = true\n").unwrap();
+        assert_eq!(
+            read_codex_default_model(&path).as_deref(),
+            Some("gpt-6.4-custom")
+        );
+
+        std::fs::write(&path, "model = \"   \"\n").unwrap();
+        assert_eq!(read_codex_default_model(&path), None);
+
+        std::fs::write(&path, "other = \"value\"\n").unwrap();
+        assert_eq!(read_codex_default_model(&path), None);
+
+        std::fs::write(&path, "not valid toml = [[[\n").unwrap();
+        assert_eq!(read_codex_default_model(&path), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_claude_default_model() {
+        let path = unique_temp_path("claude-settings.json");
+        assert_eq!(read_claude_default_model(&path), None);
+
+        std::fs::write(&path, r#"{"model": " sonnet ", "effortLevel": "high"}"#).unwrap();
+        assert_eq!(read_claude_default_model(&path).as_deref(), Some("sonnet"));
+
+        std::fs::write(&path, r#"{"model": "   "}"#).unwrap();
+        assert_eq!(read_claude_default_model(&path), None);
+
+        std::fs::write(&path, r#"{"effortLevel": "high"}"#).unwrap();
+        assert_eq!(read_claude_default_model(&path), None);
+
+        std::fs::write(&path, "{not valid json").unwrap();
+        assert_eq!(read_claude_default_model(&path), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_resolve_run_settings_falls_back_to_default_fn() {
+        let (model, effort, tier) = resolve_run_settings_with_default(
+            Backend::Openai,
+            None,
+            None,
+            None,
+            || "gpt-6.4-harness".to_string(),
+        )
+        .unwrap();
+        assert_eq!(model, "gpt-6.4-harness");
+        assert_eq!(effort, None);
+        assert_eq!(tier, ServiceTier::Fast);
+
+        let (explicit_model, _, _) = resolve_run_settings_with_default(
+            Backend::Openai,
+            Some("gpt-6.3-astra".to_string()),
+            None,
+            None,
+            || "gpt-6.4-harness".to_string(),
+        )
+        .unwrap();
+        assert_eq!(explicit_model, "gpt-6.3-astra");
     }
 
     #[test]

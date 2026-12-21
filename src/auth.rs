@@ -435,20 +435,61 @@ fn check_claude_oauth_status(claude_executable: &Path) -> Result<()> {
     Ok(())
 }
 
-fn codex_auth_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+pub(crate) fn codex_config_dir() -> Option<PathBuf> {
+    codex_config_dir_from(
+        std::env::var_os("CODEX_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
-fn claude_settings_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir).join("settings.json"));
+pub(crate) fn codex_config_path() -> Option<PathBuf> {
+    codex_config_dir().map(|d| d.join("config.toml"))
+}
+
+fn codex_auth_path() -> Option<PathBuf> {
+    codex_config_dir().map(|d| d.join("auth.json"))
+}
+
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    claude_config_dir_from(
+        std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub(crate) fn claude_settings_path() -> Option<PathBuf> {
+    claude_config_dir().map(|d| d.join("settings.json"))
+}
+
+fn non_empty_os_dir(dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    dir.filter(|d| !d.is_empty() && d.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+}
+
+fn codex_config_dir_from(
+    codex_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_os_dir(codex_home) {
+        return Some(dir);
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("settings.json"))
+    non_empty_os_dir(home).map(|h| h.join(".codex"))
+}
+
+fn claude_config_dir_from(
+    claude_config_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_os_dir(claude_config_dir) {
+        return Some(dir);
+    }
+    non_empty_os_dir(home).map(|h| h.join(".claude"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn test_absolutize_preserve_symlinks_resolves_relative_paths() {
@@ -459,5 +500,41 @@ mod tests {
 
         let already = Path::new("/usr/local/bin/claude");
         assert_eq!(absolutize_preserve_symlinks(already).unwrap(), already);
+    }
+
+    #[test]
+    fn test_harness_config_dir_resolution() {
+        let home = Some(OsStr::new("/home/alice"));
+        assert_eq!(
+            codex_config_dir_from(Some(OsStr::new("/custom/codex")), home),
+            Some(PathBuf::from("/custom/codex"))
+        );
+        assert_eq!(
+            codex_config_dir_from(Some(OsStr::new("")), home),
+            Some(PathBuf::from("/home/alice/.codex"))
+        );
+        assert_eq!(
+            codex_config_dir_from(Some(OsStr::new("   ")), home),
+            Some(PathBuf::from("/home/alice/.codex"))
+        );
+        assert_eq!(
+            codex_config_dir_from(None, home),
+            Some(PathBuf::from("/home/alice/.codex"))
+        );
+        assert_eq!(codex_config_dir_from(None, None), None);
+
+        assert_eq!(
+            claude_config_dir_from(Some(OsStr::new("/custom/claude")), home),
+            Some(PathBuf::from("/custom/claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(Some(OsStr::new("")), home),
+            Some(PathBuf::from("/home/alice/.claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(None, home),
+            Some(PathBuf::from("/home/alice/.claude"))
+        );
+        assert_eq!(claude_config_dir_from(None, None), None);
     }
 }
