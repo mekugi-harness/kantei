@@ -45,11 +45,16 @@ credentials, project checks, or browser startup.
 kantei plan --base main --head HEAD
 kantei plan --staged
 kantei plan --working-tree --format json
+mchanges amber1..amber3 | kantei plan --patch -
 ```
 
-The last two commands compare against `HEAD` by default. Only
-`--working-tree` includes untracked, non-ignored files. To review the
-same changes, pass the same target options to `kantei run`.
+`--staged`, `--working-tree`, and `--patch <path|->` compare against
+`HEAD` by default. Only `--working-tree` includes untracked,
+non-ignored files. When `--base` is omitted and a patch cannot apply
+directly onto `HEAD` (for example, a mid-session `mchanges` range on top
+of earlier uncommitted edits), Kantei reverse-applies the patch onto an
+ephemeral working-tree snapshot to recover its exact base. To review
+the same changes, pass the same target options to `kantei run`.
 
 Use `kantei evidence` to find newly unused code, see which callers a
 change affects, and spot broken documentation links before review.

@@ -509,7 +509,12 @@ mod tests {
     fn test_staged_and_working_tree_flags_mutually_exclusive() {
         assert!(Cli::try_parse_from(["kantei", "run", "--staged"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--working-tree"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "run", "--patch", "-"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "plan", "--patch", "changes.diff"]).is_ok());
+        assert!(Cli::try_parse_from(["kantei", "evidence", "--patch", "-"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--staged", "--working-tree"]).is_err());
+        assert!(Cli::try_parse_from(["kantei", "run", "--staged", "--patch", "-"]).is_err());
+        assert!(Cli::try_parse_from(["kantei", "run", "--working-tree", "--patch", "-"]).is_err());
     }
 
     #[test]

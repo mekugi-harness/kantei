@@ -543,3 +543,22 @@ fn optional_orphan_pass_distinguishes_empty_skipped_limited_and_suppressed() {
     assert_eq!(suppressed["unchanged_dead"]["raw_count"], 26);
     assert!(markdown(root, &args, 0).contains("Suppressed"));
 }
+
+#[test]
+fn patch_stdin_produces_kagami_evidence() {
+    let repo = TempRepo::new("evidence-patch");
+    let root = repo.path();
+    write_files(
+        root,
+        &[("src/lib.rs", "fn helper() -> i32 { 1 }\npub fn entry() -> i32 { helper() }\n")],
+    );
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn helper() -> i32 { 1 }\n-pub fn entry() -> i32 { helper() }\n+pub fn entry() -> i32 { 2 }\n";
+    let report = offline::json_with_stdin("evidence", root, &["--patch", "-"], patch.as_bytes(), 0);
+    assert_eq!(report["target"]["head_ref"], "PATCH");
+    assert_eq!(report["files_changed"], 1);
+    assert_eq!(report["boundaries"]["symbols"][0]["symbol"], "entry");
+    assert_eq!(report["diagnostic"]["status"], "ok", "{report}");
+}

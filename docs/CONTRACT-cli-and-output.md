@@ -128,8 +128,9 @@ Check `diagnostic.status` and the process exit code together.
 
 ### Core Options (Planned)
 - `--repo <path>`: Path to the target git repository (default: current working directory).
-- `--base <ref>`: Base git ref for comparison (default: repository default branch).
+- `--base <ref>`: Base git ref for comparison (default: repository default branch, or `HEAD` for `--staged`, `--working-tree`, and `--patch`).
 - `--head <ref>`: Head git ref for comparison (default: `HEAD`).
+- `--patch <path|->`: Apply a unified diff/patch file (or `-` to read from stdin, e.g. `mchanges amber1..amber3 | kantei run --patch -`) into an unreferenced ephemeral git commit without modifying the index or working tree. Conflicts with `--staged` and `--working-tree`. When `--base` is omitted and forward application onto `HEAD` fails on a dirty working tree, Kantei reverse-applies the patch onto an ephemeral working-tree snapshot to preserve the exact diff range and surrounding context.
 - `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
 - `--decision-log <path>`: Optional path to persist and read prior-round accepted trade-offs and resolved/dismissed findings (prevents multi-push self-contradiction).
 - `--format <json|markdown>`: Output format (default: `json`).

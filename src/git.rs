@@ -1,8 +1,9 @@
 use crate::types::DiffMetrics;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,23 +49,122 @@ fn run_git_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Stri
     Ok(String::from_utf8(checked_output(args, out)?)?)
 }
 
-/// Materializes an unreferenced ephemeral git commit representing either the current
-/// staged index (Staged) or the full working tree including untracked non-ignored files
-/// (WorkingTree), without mutating the repository's index, refs, or checkout.
-pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Result<String> {
-    static TEMP_INDEX_SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent_sha = rev_parse(repo, "HEAD")?.context("resolve HEAD parent for ephemeral snapshot")?;
+fn run_git_env_stdin(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    input: &[u8],
+) -> Result<String> {
+    let mut child = local_command(repo)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .envs(envs.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn git {:?}", args))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Ignore BrokenPipe if git exits early (e.g. invalid input); wait_with_output reports stderr.
+        if let Err(err) = stdin.write_all(input)
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err).with_context(|| format!("write stdin to git {:?}", args));
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("wait for git {:?}", args))?;
+    Ok(String::from_utf8(checked_output(args, out)?)?)
+}
 
-    // Even write-tree can refresh the index's cache-tree extension.
+fn next_temp_index_path(prefix: &str) -> std::path::PathBuf {
+    static TEMP_INDEX_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_index = std::env::temp_dir().join(format!(
-        "kantei-wt-index-{}-{nanos}-{seq}",
+    std::env::temp_dir().join(format!(
+        "{prefix}-{}-{nanos}-{seq}",
         std::process::id()
-    ));
+    ))
+}
+
+/// Returns true when patch input contains no diff (empty/whitespace or mchanges empty-result text).
+pub fn is_empty_patch_input(patch: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(patch) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    trimmed.is_empty()
+        || trimmed == "No captured changes."
+        || trimmed == "No matching changes."
+}
+
+/// Applies a unified diff/patch onto `commit_sha` in a temporary git index without
+/// mutating the repository's index, refs, or working tree, returning an unreferenced
+/// ephemeral commit SHA. When `reverse` is true, applies the patch in reverse (`-R`).
+pub fn apply_patch_to_commit(
+    repo: &Path,
+    commit_sha: &str,
+    patch: &[u8],
+    reverse: bool,
+) -> Result<String> {
+    let temp_index = next_temp_index_path("kantei-patch-index");
+    let _guard = TempFileGuard(temp_index.clone());
+    let temp_path = temp_index.to_string_lossy();
+    let env = [("GIT_INDEX_FILE", temp_path.as_ref())];
+
+    run_git_env(repo, &["read-tree", commit_sha], &env)
+        .with_context(|| format!("initialize temp index from {commit_sha}"))?;
+
+    let apply_args: &[&str] = if reverse {
+        &["apply", "--cached", "--unidiff-zero", "--reverse"]
+    } else {
+        &["apply", "--cached", "--unidiff-zero"]
+    };
+    // git apply rejects patches missing a trailing newline as corrupt.
+    let mut normalized;
+    let payload: &[u8] = if patch.ends_with(b"\n") {
+        patch
+    } else {
+        normalized = Vec::with_capacity(patch.len() + 1);
+        normalized.extend_from_slice(patch);
+        normalized.push(b'\n');
+        &normalized
+    };
+    run_git_env_stdin(repo, apply_args, &env, payload)?;
+
+    let tree_oid = run_git_env(repo, &["write-tree"], &env)
+        .context("write-tree from temporary patch index")?;
+    let msg = if reverse {
+        "kantei ephemeral reverse-patch base snapshot"
+    } else {
+        "kantei ephemeral patch snapshot"
+    };
+    let out_sha = run_git_env(
+        repo,
+        &["commit-tree", tree_oid.trim(), "-p", commit_sha, "-m", msg],
+        &[
+            ("GIT_AUTHOR_NAME", "kantei"),
+            ("GIT_AUTHOR_EMAIL", "kantei@local"),
+            ("GIT_COMMITTER_NAME", "kantei"),
+            ("GIT_COMMITTER_EMAIL", "kantei@local"),
+        ],
+    )
+    .context("create ephemeral commit-tree patch snapshot")?;
+    Ok(out_sha.trim().to_string())
+}
+
+/// Materializes an unreferenced ephemeral git commit representing either the current
+/// staged index (Staged) or the full working tree including untracked non-ignored files
+/// (WorkingTree), without mutating the repository's index, refs, or checkout.
+pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Result<String> {
+    let parent_sha = rev_parse(repo, "HEAD")?.context("resolve HEAD parent for ephemeral snapshot")?;
+
+    // Even write-tree can refresh the index's cache-tree extension.
+    let temp_index = next_temp_index_path("kantei-wt-index");
     let _guard = TempFileGuard(temp_index.clone());
     let index_path = git_stdout(repo, &["rev-parse", "--git-path", "index"])
         .context("locate git index path")?;
