@@ -83,6 +83,8 @@ pub struct InferenceConfig {
     pub backend: Option<Backend>,
     #[serde(default)]
     pub fallback_backend: Option<Backend>,
+    #[serde(default)]
+    pub profile: Option<String>,
     pub model: Option<String>,
     pub falsifier_model: Option<String>,
     pub auditor_model: Option<String>,
@@ -448,6 +450,7 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert_eq!(cfg.inference, InferenceConfig {
             backend: Some(Backend::Claude),
             fallback_backend: Some(Backend::Openai),
+            profile: None,
             model: Some("opus".to_string()),
             falsifier_model: Some("sonnet".to_string()),
             auditor_model: Some("haiku".to_string()),

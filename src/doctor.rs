@@ -31,23 +31,28 @@ pub fn compute_doctor_ok(checks: &[DoctorCheck], backend: Option<Backend>) -> bo
     }
 }
 
-pub fn run_doctor(repo: &Path, backend: Option<Backend>, claude_bin: Option<&str>) -> DoctorReport {
+pub fn run_doctor(
+    repo: &Path,
+    backend: Option<Backend>,
+    profile: Option<&str>,
+    claude_bin: Option<&str>,
+) -> DoctorReport {
     let mut checks = vec![check_git(), check_bun()];
 
     match backend {
         Some(Backend::Openai) => {
-            checks.push(check_auth_openai());
+            checks.push(check_auth_openai(profile));
         }
         Some(Backend::Claude) => {
             let (bin_check, exe) = check_claude_bin(claude_bin);
-            let auth_check = check_auth_claude(exe.as_deref());
+            let auth_check = check_auth_claude(exe.as_deref(), profile);
             checks.push(bin_check);
             checks.push(auth_check);
         }
         None => {
-            let openai_check = check_auth_openai();
+            let openai_check = check_auth_openai(profile);
             let (claude_bin_check, exe) = check_claude_bin(claude_bin);
-            let claude_auth_check = check_auth_claude(exe.as_deref());
+            let claude_auth_check = check_auth_claude(exe.as_deref(), profile);
 
             let openai_ready = openai_check.passed;
             let claude_ready = claude_bin_check.passed && claude_auth_check.passed;
@@ -207,21 +212,23 @@ fn sanitize_url_for_display(url: &str) -> String {
     without_query.to_string()
 }
 
-fn check_auth_openai() -> DoctorCheck {
-    match auth::resolve_openai_auth(None) {
+fn check_auth_openai(profile: Option<&str>) -> DoctorCheck {
+    match auth::resolve_openai_auth_with_profile(None, profile) {
         Ok(ResolvedAuth::Openai {
             auth_account_id,
             base_url,
             ..
         }) => {
-            let source = if !auth_account_id.is_empty()
+            let source = if let Some(name) = profile {
+                format!("~/.codex/{name}.config.toml")
+            } else if !auth_account_id.is_empty()
                 || base_url == auth::DEFAULT_CHATGPT_BASE_URL
             {
-                "~/.codex/auth.json (OAuth)"
+                "~/.codex/auth.json (OAuth)".to_string()
             } else if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
-                "OPENAI_API_KEY env"
+                "OPENAI_API_KEY env".to_string()
             } else {
-                "~/.codex/auth.json (API key)"
+                "~/.codex/auth.json (API key)".to_string()
             };
             DoctorCheck {
                 name: "auth_openai".to_string(),
@@ -233,12 +240,16 @@ fn check_auth_openai() -> DoctorCheck {
                 remediation: None,
             }
         }
-        _ => DoctorCheck {
+        Err(e) => DoctorCheck {
             name: "auth_openai".to_string(),
             passed: false,
-            detail: "missing ~/.codex/auth.json tokens and OPENAI_API_KEY".to_string(),
-            remediation: Some("Run 'codex login' or export OPENAI_API_KEY".to_string()),
+            detail: e.to_string(),
+            remediation: Some(match profile {
+                Some(name) => format!("Check ~/.codex/{name}.config.toml credentials and provider settings"),
+                None => "Run 'codex login' or export OPENAI_API_KEY".to_string(),
+            }),
         },
+        Ok(ResolvedAuth::Claude { .. }) => unreachable!(),
     }
 }
 
@@ -299,7 +310,7 @@ fn check_claude_bin(claude_bin: Option<&str>) -> (DoctorCheck, Option<PathBuf>) 
     }
 }
 
-fn check_auth_claude(exe: Option<&Path>) -> DoctorCheck {
+fn check_auth_claude(exe: Option<&Path>, profile: Option<&str>) -> DoctorCheck {
     let Some(path) = exe else {
         return DoctorCheck {
             name: "auth_claude".to_string(),
@@ -312,19 +323,23 @@ fn check_auth_claude(exe: Option<&Path>) -> DoctorCheck {
         };
     };
 
-    match auth::detect_claude_auth_for_executable(path.to_path_buf(), None) {
+    match auth::detect_claude_auth_for_executable(path.to_path_buf(), None, profile) {
         Ok(ResolvedAuth::Claude {
             base_url,
             auth_source,
             ..
         }) => {
-            let source_label = match auth_source.as_str() {
-                "ANTHROPIC_API_KEY" => "ANTHROPIC_API_KEY env",
-                "ANTHROPIC_AUTH_TOKEN" => "ANTHROPIC_AUTH_TOKEN env",
-                "claude_settings" => "~/.claude/settings.json",
-                "cloud_provider" => "cloud provider env",
-                "claude_oauth" => "Claude Code OAuth",
-                other => other,
+            let source_label = if let Some(name) = auth_source.strip_prefix("claude_profile:") {
+                format!("~/.claude/{name}.settings.json")
+            } else {
+                match auth_source.as_str() {
+                    "ANTHROPIC_API_KEY" => "ANTHROPIC_API_KEY env".to_string(),
+                    "ANTHROPIC_AUTH_TOKEN" => "ANTHROPIC_AUTH_TOKEN env".to_string(),
+                    "claude_settings" => "~/.claude/settings.json".to_string(),
+                    "cloud_provider" => "cloud provider env".to_string(),
+                    "claude_oauth" => "Claude Code OAuth".to_string(),
+                    other => other.to_string(),
+                }
             };
             let detail = match base_url {
                 Some(url) => format!(
@@ -525,7 +540,7 @@ mod tests {
 
     #[test]
     fn test_doctor_report_json_roundtrip_and_secret_redaction() {
-        let report = run_doctor(Path::new("."), None, None);
+        let report = run_doctor(Path::new("."), None, None, None);
         let json = serde_json::to_string_pretty(&report).expect("serialize doctor report");
         let decoded: DoctorReport = serde_json::from_str(&json).expect("deserialize doctor report");
         assert!(decoded.checks.iter().any(|c| c.name == "git"));
@@ -551,12 +566,12 @@ mod tests {
 
     #[test]
     fn test_doctor_filtered_by_backend() {
-        let openai_report = run_doctor(Path::new("."), Some(Backend::Openai), None);
+        let openai_report = run_doctor(Path::new("."), Some(Backend::Openai), None, None);
         assert!(openai_report.checks.iter().any(|c| c.name == "auth_openai"));
         assert!(!openai_report.checks.iter().any(|c| c.name == "claude_bin"));
         assert!(!openai_report.checks.iter().any(|c| c.name == "auth_claude"));
 
-        let claude_report = run_doctor(Path::new("."), Some(Backend::Claude), None);
+        let claude_report = run_doctor(Path::new("."), Some(Backend::Claude), None, None);
         assert!(claude_report.checks.iter().any(|c| c.name == "claude_bin"));
         assert!(claude_report.checks.iter().any(|c| c.name == "auth_claude"));
         assert!(!claude_report.checks.iter().any(|c| c.name == "auth_openai"));

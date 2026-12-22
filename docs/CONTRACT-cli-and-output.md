@@ -136,6 +136,7 @@ Check `diagnostic.status` and the process exit code together.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
+- `-p, --profile <name>`: Harness profile name. Loads `${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai` (model, reasoning effort, service tier, and `[model_providers.<provider>]` endpoint/credentials) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude` (model, effort, `ANTHROPIC_BASE_URL`, credentials, and allowlisted provider env). Also supported on `kantei doctor` and via `.kantei.toml` `[inference].profile`.
 - `--model <model>`: Reviewer model for Critic and default for other stages (defaults to `${CODEX_HOME:-~/.codex}/config.toml` `.model` or `gpt-6.3-astra` on `openai`; `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` or `opus` on `claude`).
 - `--falsifier-model <model>`: Optional override model for the Falsifier stage (defaults to the primary model).
 - `--auditor-model <model>`: Optional override model for the Subtractive Auditor stage (defaults to the primary model).
@@ -161,6 +162,7 @@ uncommitted `.kantei.toml` from the repository root.
 | --- | --- |
 | `backend` | `--backend` |
 | `fallback_backend` | `--fallback-backend` |
+| `profile` | `-p` / `--profile` |
 | `model` | `--model` |
 | `falsifier_model` | `--falsifier-model` |
 | `auditor_model` | `--auditor-model` |

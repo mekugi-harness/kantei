@@ -69,6 +69,9 @@ enum Commands {
         /// Restrict backend readiness checks to a single inference backend (defaults to checking both)
         #[arg(long, value_enum)]
         backend: Option<Backend>,
+        /// Harness profile name to validate (<profile>.config.toml on openai or <profile>.settings.json on claude)
+        #[arg(short = 'p', long)]
+        profile: Option<String>,
         /// Explicit path to the claude CLI executable for Claude backend diagnostics
         #[arg(long)]
         claude_bin: Option<String>,
@@ -115,6 +118,9 @@ struct RunArgs {
     /// Fallback inference backend when the primary backend hits a 429 rate/usage limit before any shard completes (overrides [inference].fallback_backend)
     #[arg(long, value_enum)]
     fallback_backend: Option<Backend>,
+    /// Harness profile name (reads ${CODEX_HOME:-~/.codex}/<profile>.config.toml on openai or ${CLAUDE_CONFIG_DIR:-~/.claude}/<profile>.settings.json on claude)
+    #[arg(short = 'p', long)]
+    profile: Option<String>,
     /// Primary model (overrides [inference].model; defaults to harness config or built-in fallback: gpt-6.3-astra or opus)
     #[arg(long)]
     model: Option<String>,
@@ -188,8 +194,8 @@ enum SandboxArg {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Doctor { format, repo, backend, claude_bin } => {
-            let report = doctor::run_doctor(&repo, backend, claude_bin.as_deref());
+        Commands::Doctor { format, repo, backend, profile, claude_bin } => {
+            let report = doctor::run_doctor(&repo, backend, profile.as_deref(), claude_bin.as_deref());
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -219,7 +225,7 @@ async fn main() -> ExitCode {
             Err(e) => report_error(e),
         },
         Commands::Run(args) => {
-            let RunArgs { diff, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
+            let RunArgs { diff, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
             } else if no_approach {
@@ -234,7 +240,7 @@ async fn main() -> ExitCode {
                 sandbox_image,
                 no_static_gates, skip_browser, approach_mode, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache,
                 inference: InferenceConfig {
-                    backend, fallback_backend, model, falsifier_model, auditor_model, thinking_effort, service_tier,
+                    backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier,
                 },
                 base_url, claude_bin,
             };
@@ -503,6 +509,20 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--no-approach"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--approach", "--no-approach"]).is_err());
+    }
+
+    #[test]
+    fn test_profile_short_and_long_flags() {
+        let cli = Cli::try_parse_from(["kantei", "run", "-p", "gemini-web"]).unwrap();
+        match cli.command {
+            Commands::Run(args) => assert_eq!(args.profile.as_deref(), Some("gemini-web")),
+            _ => panic!("expected run command"),
+        }
+        let doc = Cli::try_parse_from(["kantei", "doctor", "--profile", "gemini-web"]).unwrap();
+        match doc.command {
+            Commands::Doctor { profile, .. } => assert_eq!(profile.as_deref(), Some("gemini-web")),
+            _ => panic!("expected doctor command"),
+        }
     }
 
     #[test]

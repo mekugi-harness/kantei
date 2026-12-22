@@ -1201,13 +1201,46 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     } else {
         InferenceConfig::default()
     };
-    let (mut model, thinking_effort, mut service_tier) = resolve_run_settings(
-        backend,
-        opts.inference.model.or(configured.model),
-        opts.inference.thinking_effort.or(configured.thinking_effort),
-        opts.inference.service_tier.or(configured.service_tier),
-    )
-    .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
+    let cli_profile = opts.inference.profile.clone();
+    let effective_profile = cli_profile.clone().or(configured.profile);
+    let profile_defaults = match effective_profile.as_deref() {
+        Some(name) => auth::load_harness_profile_defaults(backend, name)
+            .map_err(|err| PreflightError(format!("kantei config error: {err}")))?,
+        None => auth::HarnessProfileDefaults::default(),
+    };
+    let (raw_model, raw_effort, raw_tier) = if cli_profile.is_some() {
+        (
+            opts.inference.model.or(profile_defaults.model).or(configured.model),
+            opts.inference
+                .thinking_effort
+                .or(profile_defaults.thinking_effort)
+                .or(configured.thinking_effort),
+            opts.inference
+                .service_tier
+                .or(profile_defaults.service_tier)
+                .or(configured.service_tier),
+        )
+    } else {
+        (
+            opts.inference.model.or(configured.model).or(profile_defaults.model),
+            opts.inference
+                .thinking_effort
+                .or(configured.thinking_effort)
+                .or(profile_defaults.thinking_effort),
+            opts.inference
+                .service_tier
+                .or(configured.service_tier)
+                .or(profile_defaults.service_tier),
+        )
+    };
+    let effective_tier = raw_tier.or(
+        profile_defaults
+            .uses_custom_provider
+            .then_some(crate::auth::ServiceTier::Default),
+    );
+    let (mut model, thinking_effort, mut service_tier) =
+        resolve_run_settings(backend, raw_model, raw_effort, effective_tier)
+            .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
     let mut falsifier_model = opts
         .inference
         .falsifier_model
@@ -1218,8 +1251,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         .auditor_model
         .or(configured.auditor_model)
         .unwrap_or_else(|| model.clone());
-    let mut auth = auth::resolve_auth(backend, opts.base_url.as_deref(), opts.claude_bin.as_deref())
-        .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
+    let mut auth = auth::resolve_auth(
+        backend,
+        opts.base_url.as_deref(),
+        opts.claude_bin.as_deref(),
+        effective_profile.as_deref(),
+    )
+    .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
     let mut routing = build_routing_info(
         auth.backend(),
         &model,
@@ -2373,7 +2411,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         adv_handle.abort();
         aud_handle.abort();
         approach_handle.abort();
-        match auth::resolve_auth(fb, None, opts.claude_bin.as_deref()) {
+        match auth::resolve_auth(fb, None, opts.claude_bin.as_deref(), None) {
             Ok(fb_auth) => {
                 match resolve_run_settings(fb, None, None, None) {
                     Ok((fb_model, fb_effort, fb_tier)) => {

@@ -93,18 +93,328 @@ struct CodexTokens {
 #[derive(Debug, Default, Deserialize)]
 struct ClaudeUserSettings {
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default, rename = "effortLevel")]
+    effort_level: Option<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CodexProfileConfig {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    model_reasoning_effort: Option<String>,
+    #[serde(default)]
+    service_tier: Option<ServiceTier>,
+    #[serde(default)]
+    model_provider: Option<String>,
+    #[serde(default)]
+    model_providers: BTreeMap<String, CodexModelProvider>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CodexModelProvider {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    experimental_bearer_token: Option<String>,
+    #[serde(default)]
+    env_key: Option<String>,
+    #[serde(default)]
+    auth: Option<CodexProviderAuth>,
+    #[serde(default)]
+    requires_openai_auth: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexProviderAuth {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarnessProfileDefaults {
+    pub model: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+    pub uses_custom_provider: bool,
+}
+
+pub fn validate_profile_name(profile: &str) -> Result<&str> {
+    if profile.is_empty()
+        || profile == "."
+        || profile == ".."
+        || profile.starts_with('-')
+        || profile.contains('/')
+        || profile.contains('\\')
+        || profile.chars().any(char::is_whitespace)
+    {
+        bail!("invalid profile name '{profile}'");
+    }
+    Ok(profile)
+}
+
+fn trim_non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_codex_profile_file(path: &Path, profile: &str) -> Result<CodexProfileConfig> {
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "unknown openai profile '{}' (expected {})",
+            profile,
+            path.display()
+        )
+    })?;
+    toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+fn read_claude_profile_file(path: &Path, profile: &str) -> Result<ClaudeUserSettings> {
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "unknown claude profile '{}' (expected {})",
+            profile,
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn load_harness_profile_defaults(
+    backend: Backend,
+    profile: &str,
+) -> Result<HarnessProfileDefaults> {
+    let profile = validate_profile_name(profile)?;
+    match backend {
+        Backend::Openai => {
+            let path = codex_profile_config_path(profile)?;
+            load_codex_profile_defaults_from(&path, profile)
+        }
+        Backend::Claude => {
+            let path = claude_profile_settings_path(profile)?;
+            load_claude_profile_defaults_from(&path, profile)
+        }
+    }
+}
+
+fn load_codex_profile_defaults_from(path: &Path, profile: &str) -> Result<HarnessProfileDefaults> {
+    let parsed = read_codex_profile_file(path, profile)?;
+    let uses_custom_provider = parsed
+        .model_provider
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && p != "openai");
+    Ok(HarnessProfileDefaults {
+        model: trim_non_empty(parsed.model.as_deref()),
+        thinking_effort: trim_non_empty(parsed.model_reasoning_effort.as_deref()),
+        service_tier: parsed.service_tier,
+        uses_custom_provider,
+    })
+}
+
+fn load_claude_profile_defaults_from(path: &Path, profile: &str) -> Result<HarnessProfileDefaults> {
+    let parsed = read_claude_profile_file(path, profile)?;
+    let model = trim_non_empty(parsed.model.as_deref())
+        .or_else(|| trim_non_empty(parsed.env.get("ANTHROPIC_MODEL").map(String::as_str)));
+    let thinking_effort = trim_non_empty(parsed.effort_level.as_deref());
+    let uses_custom_provider = parsed
+        .env
+        .get("ANTHROPIC_BASE_URL")
+        .is_some_and(|s| !s.trim().is_empty());
+    Ok(HarnessProfileDefaults {
+        model,
+        thinking_effort,
+        service_tier: None,
+        uses_custom_provider,
+    })
+}
+
+fn run_provider_auth_command(auth: &CodexProviderAuth, profile: &str, provider: &str) -> Result<String> {
+    let timeout = Duration::from_millis(auth.timeout_ms.unwrap_or(15_000).max(100));
+    let mut child = Command::new(&auth.command)
+        .args(&auth.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "spawn auth command '{}' for profile '{}' provider '{}'",
+                auth.command, profile, provider
+            )
+        })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(pipe, &mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(pipe, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    bail!(
+                        "auth command '{}' timed out after {}ms for profile '{}' provider '{}'",
+                        auth.command,
+                        timeout.as_millis(),
+                        profile,
+                        provider
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(e).context("wait for provider auth command");
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "auth command '{}' exited with {} for profile '{}' provider '{}': {}",
+            auth.command,
+            status,
+            profile,
+            provider,
+            stderr.trim()
+        );
+    }
+    let token = stdout.trim().to_string();
+    if token.is_empty() {
+        bail!(
+            "auth command '{}' returned empty token for profile '{}' provider '{}'",
+            auth.command,
+            profile,
+            provider
+        );
+    }
+    Ok(token)
 }
 
 pub fn resolve_auth(
     backend: Backend,
     base_url_override: Option<&str>,
     claude_bin_override: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<ResolvedAuth> {
     match backend {
-        Backend::Openai => resolve_openai_auth(base_url_override),
-        Backend::Claude => resolve_claude_auth(base_url_override, claude_bin_override),
+        Backend::Openai => resolve_openai_auth_with_profile(base_url_override, profile),
+        Backend::Claude => resolve_claude_auth_with_profile(base_url_override, claude_bin_override, profile),
     }
+}
+
+pub fn resolve_openai_auth_with_profile(
+    base_url_override: Option<&str>,
+    profile: Option<&str>,
+) -> Result<ResolvedAuth> {
+    let Some(profile) = profile else {
+        return resolve_openai_auth(base_url_override);
+    };
+    let profile = validate_profile_name(profile)?;
+    let path = codex_profile_config_path(profile)?;
+    resolve_openai_auth_from_profile_path(&path, profile, base_url_override)
+}
+
+fn resolve_openai_auth_from_profile_path(
+    path: &Path,
+    profile: &str,
+    base_url_override: Option<&str>,
+) -> Result<ResolvedAuth> {
+    let parsed = read_codex_profile_file(path, profile)?;
+    let Some(provider_name) = trim_non_empty(parsed.model_provider.as_deref())
+        .filter(|p| p != "openai")
+    else {
+        return resolve_openai_auth(base_url_override);
+    };
+
+    let provider = parsed.model_providers.get(&provider_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "openai profile '{}' selects model_provider '{}', but [model_providers.{}] is missing in {}",
+            profile,
+            provider_name,
+            provider_name,
+            path.display()
+        )
+    })?;
+
+    let base_url = trim_non_empty(base_url_override)
+        .or_else(|| trim_non_empty(provider.base_url.as_deref()))
+        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string());
+
+    if let Some(token) = trim_non_empty(provider.experimental_bearer_token.as_deref()) {
+        return Ok(ResolvedAuth::Openai {
+            api_key: token,
+            auth_account_id: String::new(),
+            base_url,
+        });
+    }
+
+    if let Some(auth_cmd) = &provider.auth {
+        let token = run_provider_auth_command(auth_cmd, profile, &provider_name)?;
+        return Ok(ResolvedAuth::Openai {
+            api_key: token,
+            auth_account_id: String::new(),
+            base_url,
+        });
+    }
+
+    if let Some(env_key) = trim_non_empty(provider.env_key.as_deref()) {
+        if let Some(token) = non_empty_env(&env_key) {
+            return Ok(ResolvedAuth::Openai {
+                api_key: token,
+                auth_account_id: String::new(),
+                base_url,
+            });
+        }
+        bail!(
+            "openai profile '{}' provider '{}' requires env var '{}'",
+            profile,
+            provider_name,
+            env_key
+        );
+    }
+
+    if provider.requires_openai_auth {
+        return resolve_openai_auth(Some(&base_url));
+    }
+
+    bail!(
+        "openai profile '{}' provider '{}' has no credentials (set experimental_bearer_token, auth.command, or env_key in {})",
+        profile,
+        provider_name,
+        path.display()
+    )
 }
 
 pub fn resolve_openai_auth(base_url_override: Option<&str>) -> Result<ResolvedAuth> {
@@ -227,12 +537,13 @@ pub fn resolve_claude_executable(claude_bin_override: Option<&str>) -> Result<Pa
     )
 }
 
-pub fn resolve_claude_auth(
+pub fn resolve_claude_auth_with_profile(
     base_url_override: Option<&str>,
     claude_bin_override: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<ResolvedAuth> {
     let claude_executable = resolve_claude_executable(claude_bin_override)?;
-    detect_claude_auth_for_executable(claude_executable, base_url_override)
+    detect_claude_auth_for_executable(claude_executable, base_url_override, profile)
 }
 
 fn read_claude_user_settings_env() -> BTreeMap<String, String> {
@@ -257,29 +568,72 @@ fn non_empty_env(name: &str) -> Option<String> {
 pub fn detect_claude_auth_for_executable(
     claude_executable: PathBuf,
     base_url_override: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<ResolvedAuth> {
-    let settings_env = read_claude_user_settings_env();
+    let (settings_env, profile_name) = match profile {
+        Some(name) => {
+            let name = validate_profile_name(name)?;
+            let path = claude_profile_settings_path(name)?;
+            let parsed = read_claude_profile_file(&path, name)?;
+            (parsed.env, Some(name))
+        }
+        None => (read_claude_user_settings_env(), None),
+    };
+    detect_claude_auth_with_settings(claude_executable, base_url_override, &settings_env, profile_name)
+}
 
+fn detect_claude_auth_with_settings(
+    claude_executable: PathBuf,
+    base_url_override: Option<&str>,
+    settings_env: &BTreeMap<String, String>,
+    profile_name: Option<&str>,
+) -> Result<ResolvedAuth> {
     let mut provider_env = BTreeMap::new();
     for key in CLAUDE_SETTINGS_EXTRA_ENV_ALLOWLIST {
-        if non_empty_env(key).is_none()
-            && let Some(val) = settings_env.get(*key).map(|s| s.trim()).filter(|s| !s.is_empty())
+        if let Some(val) = settings_env.get(*key).map(|s| s.trim()).filter(|s| !s.is_empty())
+            && (profile_name.is_some() || non_empty_env(key).is_none())
         {
             provider_env.insert((*key).to_string(), val.to_string());
         }
     }
 
-    let base_url = base_url_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
-        .or_else(|| {
-            settings_env
-                .get("ANTHROPIC_BASE_URL")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let settings_base_url = settings_env
+        .get("ANTHROPIC_BASE_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_url = if profile_name.is_some() {
+        trim_non_empty(base_url_override)
+            .or(settings_base_url)
+            .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
+    } else {
+        trim_non_empty(base_url_override)
+            .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
+            .or(settings_base_url)
+    };
+
+    // Explicit profile credentials take precedence over ambient environment variables.
+    if let Some(name) = profile_name {
+        if let Some(key) = trim_non_empty(settings_env.get("ANTHROPIC_API_KEY").map(String::as_str)) {
+            return Ok(ResolvedAuth::Claude {
+                claude_executable,
+                api_key: Some(key),
+                auth_token: None,
+                base_url,
+                provider_env,
+                auth_source: format!("claude_profile:{name}"),
+            });
+        }
+        if let Some(token) = trim_non_empty(settings_env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str)) {
+            return Ok(ResolvedAuth::Claude {
+                claude_executable,
+                api_key: None,
+                auth_token: Some(token),
+                base_url,
+                provider_env,
+                auth_source: format!("claude_profile:{name}"),
+            });
+        }
+    }
 
     if let Some(key) = non_empty_env("ANTHROPIC_API_KEY") {
         return Ok(ResolvedAuth::Claude {
@@ -320,11 +674,7 @@ pub fn detect_claude_auth_for_executable(
         });
     }
 
-    if let Some(key) = settings_env
-        .get("ANTHROPIC_API_KEY")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(key) = trim_non_empty(settings_env.get("ANTHROPIC_API_KEY").map(String::as_str)) {
         return Ok(ResolvedAuth::Claude {
             claude_executable,
             api_key: Some(key),
@@ -335,11 +685,7 @@ pub fn detect_claude_auth_for_executable(
         });
     }
 
-    if let Some(token) = settings_env
-        .get("ANTHROPIC_AUTH_TOKEN")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(token) = trim_non_empty(settings_env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str)) {
         return Ok(ResolvedAuth::Claude {
             claude_executable,
             api_key: None,
@@ -446,6 +792,12 @@ pub(crate) fn codex_config_path() -> Option<PathBuf> {
     codex_config_dir().map(|d| d.join("config.toml"))
 }
 
+pub(crate) fn codex_profile_config_path(profile: &str) -> Result<PathBuf> {
+    let dir = codex_config_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate Codex config directory (CODEX_HOME and HOME unset)"))?;
+    Ok(dir.join(format!("{profile}.config.toml")))
+}
+
 fn codex_auth_path() -> Option<PathBuf> {
     codex_config_dir().map(|d| d.join("auth.json"))
 }
@@ -459,6 +811,12 @@ pub(crate) fn claude_config_dir() -> Option<PathBuf> {
 
 pub(crate) fn claude_settings_path() -> Option<PathBuf> {
     claude_config_dir().map(|d| d.join("settings.json"))
+}
+
+pub(crate) fn claude_profile_settings_path(profile: &str) -> Result<PathBuf> {
+    let dir = claude_config_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate Claude config directory (CLAUDE_CONFIG_DIR and HOME unset)"))?;
+    Ok(dir.join(format!("{profile}.settings.json")))
 }
 
 fn non_empty_os_dir(dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -536,5 +894,184 @@ mod tests {
             Some(PathBuf::from("/home/alice/.claude"))
         );
         assert_eq!(claude_config_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn test_validate_profile_name() {
+        for valid in ["gemini-web", "packyapi", "rightcode-ds", "work_2"] {
+            assert_eq!(validate_profile_name(valid).unwrap(), valid);
+        }
+        for invalid in ["", ".", "..", "../evil", "a/b", "a\\b", "-flag", "bad name"] {
+            assert!(validate_profile_name(invalid).is_err(), "should reject {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_codex_profile_defaults_and_auth_resolution() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-profile-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bearer_path = dir.join("gemini-web.config.toml");
+        std::fs::write(
+            &bearer_path,
+            r#"
+model_provider = "gemini-web"
+model = "gemini-4-neon-task"
+model_reasoning_effort = "high"
+
+[model_providers.gemini-web]
+name = "gemini-web"
+base_url = "http://127.0.0.1:8007/v1"
+wire_api = "responses"
+requires_openai_auth = false
+experimental_bearer_token = "tok-bearer-123"
+"#,
+        )
+        .unwrap();
+
+        let defaults = load_codex_profile_defaults_from(&bearer_path, "gemini-web").unwrap();
+        assert_eq!(defaults.model.as_deref(), Some("gemini-4-neon-task"));
+        assert_eq!(defaults.thinking_effort.as_deref(), Some("high"));
+        assert_eq!(defaults.service_tier, None);
+        assert!(defaults.uses_custom_provider);
+
+        let auth = resolve_openai_auth_from_profile_path(&bearer_path, "gemini-web", None).unwrap();
+        match auth {
+            ResolvedAuth::Openai {
+                api_key,
+                auth_account_id,
+                base_url,
+            } => {
+                assert_eq!(api_key, "tok-bearer-123");
+                assert!(auth_account_id.is_empty());
+                assert_eq!(base_url, "http://127.0.0.1:8007/v1");
+            }
+            _ => panic!("expected openai auth"),
+        }
+
+        // Explicit --base-url overrides profile base_url
+        let overridden = resolve_openai_auth_from_profile_path(
+            &bearer_path,
+            "gemini-web",
+            Some("http://override.local/v1"),
+        )
+        .unwrap();
+        match overridden {
+            ResolvedAuth::Openai { base_url, .. } => {
+                assert_eq!(base_url, "http://override.local/v1");
+            }
+            _ => panic!("expected openai auth"),
+        }
+
+        // Command-backed auth
+        #[cfg(unix)]
+        {
+            let cmd_path = dir.join("cmd.config.toml");
+            std::fs::write(
+                &cmd_path,
+                r#"
+model_provider = "cmdprov"
+[model_providers.cmdprov]
+base_url = "https://gateway.example/v1"
+requires_openai_auth = false
+auth = { command = "/bin/sh", args = ["-c", "printf '  cmd-secret-token\n'"], timeout_ms = 5000 }
+"#,
+            )
+            .unwrap();
+            let auth = resolve_openai_auth_from_profile_path(&cmd_path, "cmd", None).unwrap();
+            match auth {
+                ResolvedAuth::Openai { api_key, base_url, .. } => {
+                    assert_eq!(api_key, "cmd-secret-token");
+                    assert_eq!(base_url, "https://gateway.example/v1");
+                }
+                _ => panic!("expected openai auth"),
+            }
+        }
+
+        // Missing provider table fails clearly
+        let broken_path = dir.join("broken.config.toml");
+        std::fs::write(&broken_path, "model_provider = \"missing\"\n").unwrap();
+        assert!(resolve_openai_auth_from_profile_path(&broken_path, "broken", None).is_err());
+
+        // Missing file fails clearly
+        assert!(load_codex_profile_defaults_from(&dir.join("nope.config.toml"), "nope").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_claude_profile_defaults_and_auth_resolution() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-claude-profile-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("gemini-web.settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "effortLevel": "high",
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8007",
+    "ANTHROPIC_AUTH_TOKEN": "gemini-web2api",
+    "ANTHROPIC_MODEL": "gemini-4-neon-task",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-auto",
+    "API_TIMEOUT_MS": "3000000"
+  }
+}"#,
+        )
+        .unwrap();
+
+        let defaults = load_claude_profile_defaults_from(&path, "gemini-web").unwrap();
+        assert_eq!(defaults.model.as_deref(), Some("gemini-4-neon-task"));
+        assert_eq!(defaults.thinking_effort.as_deref(), Some("high"));
+        assert!(defaults.uses_custom_provider);
+
+        let parsed = read_claude_profile_file(&path, "gemini-web").unwrap();
+        let auth = detect_claude_auth_with_settings(
+            PathBuf::from("/usr/bin/claude"),
+            None,
+            &parsed.env,
+            Some("gemini-web"),
+        )
+        .unwrap();
+        match auth {
+            ResolvedAuth::Claude {
+                api_key,
+                auth_token,
+                base_url,
+                provider_env,
+                auth_source,
+                ..
+            } => {
+                assert_eq!(api_key, None);
+                assert_eq!(auth_token.as_deref(), Some("gemini-web2api"));
+                assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:8007"));
+                assert_eq!(
+                    provider_env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").map(String::as_str),
+                    Some("gemini-auto")
+                );
+                assert_eq!(
+                    provider_env.get("API_TIMEOUT_MS").map(String::as_str),
+                    Some("3000000")
+                );
+                assert_eq!(auth_source, "claude_profile:gemini-web");
+            }
+            _ => panic!("expected claude auth"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
