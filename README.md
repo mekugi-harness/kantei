@@ -135,8 +135,14 @@ alternate provider with its default model/effort/tier if the primary backend
 returns a `429` rate/usage-limit error before any shard completes.
 CLI flags override config values. If `--backend` switches providers, Kantei
 uses the new backend's defaults for any model settings not passed on the CLI.
-Without a configured backend, Kantei defaults to OpenAI. When no model is set
-by CLI or `.kantei.toml`, Kantei reads `.model` from
+Without a configured backend, Kantei defaults to OpenAI. Pass `-p <name>` / `--profile <name>` (or set `[inference].profile`) to
+select a harness profile: `${CODEX_HOME:-~/.codex}/<name>.config.toml` on
+OpenAI (including custom `[model_providers.<provider>]` `base_url`,
+`experimental_bearer_token`, `auth` command, `env_key`, `model`, and
+`model_reasoning_effort`) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json`
+on Claude (`env` credentials, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
+`model`, and `effortLevel`). When no profile or model is set by CLI or
+`.kantei.toml`, Kantei reads `.model` from
 `${CODEX_HOME:-~/.codex}/config.toml` (OpenAI) or
 `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` (Claude), falling back to
 `gpt-6.3-astra` (`medium` effort) on OpenAI or `opus` (`high` effort) on Claude.
