@@ -9,7 +9,8 @@ use clap::Args;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug, Clone)]
 pub struct TargetOptions {
@@ -23,11 +24,14 @@ pub struct TargetOptions {
     #[arg(long, default_value = "HEAD")]
     head: String,
     /// Snapshot staged changes against the base
-    #[arg(long, conflicts_with = "working_tree")]
+    #[arg(long, conflicts_with_all = ["working_tree", "patch"])]
     staged: bool,
     /// Snapshot working-tree changes including untracked, non-ignored files
-    #[arg(long, conflicts_with = "staged")]
+    #[arg(long, conflicts_with_all = ["staged", "patch"])]
     working_tree: bool,
+    /// Apply a unified diff/patch file (or '-' to read from stdin) as the review range
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["staged", "working_tree"])]
+    patch: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -52,32 +56,96 @@ impl DiffOptions {
     }
 }
 
+fn read_patch_bytes(path: &Path) -> Result<Vec<u8>> {
+    if path == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|e| PreflightError(format!("read patch from stdin: {e}")))?;
+        Ok(buf)
+    } else {
+        std::fs::read(path)
+            .map_err(|e| PreflightError(format!("read patch file {}: {e}", path.display())).into())
+    }
+}
+
 impl TargetOptions {
     pub(super) fn resolve(&self) -> Result<(TargetInfo, KanteiConfig)> {
-        let base_ref = match &self.base {
-            Some(base) => base.clone(),
-            None if self.staged || self.working_tree => "HEAD".to_string(),
-            None => git::default_base_ref(&self.repo)?,
-        };
         let resolve_ref = |kind: &str, name: &str| -> Result<String> {
             let message = || format!("resolve {kind} ref {name}");
             git::rev_parse(&self.repo, name)
                 .with_context(message)?
                 .ok_or_else(|| PreflightError(format!("{}: invalid commit", message())).into())
         };
-        let base_sha = resolve_ref("base", &base_ref)?;
-        let (head_ref, head_sha) = if self.staged {
-            (
-                "STAGED".to_string(),
-                git::materialize_ephemeral_commit(&self.repo, EphemeralHeadMode::Staged)?,
-            )
-        } else if self.working_tree {
-            (
-                "WORKTREE".to_string(),
-                git::materialize_ephemeral_commit(&self.repo, EphemeralHeadMode::WorkingTree)?,
-            )
+        let (base_ref, base_sha, head_ref, head_sha) = if let Some(patch_path) = &self.patch {
+            let patch_bytes = read_patch_bytes(patch_path)?;
+            if git::is_empty_patch_input(&patch_bytes) {
+                let base_ref = self.base.clone().unwrap_or_else(|| "HEAD".to_string());
+                let base_sha = resolve_ref("base", &base_ref)?;
+                (base_ref, base_sha.clone(), "PATCH".to_string(), base_sha)
+            } else if let Some(explicit_base) = &self.base {
+                let base_sha = resolve_ref("base", explicit_base)?;
+                let head_sha =
+                    git::apply_patch_to_commit(&self.repo, &base_sha, &patch_bytes, false)
+                        .map_err(|e| PreflightError(format!("apply patch onto {explicit_base}: {e}")))?;
+                (explicit_base.clone(), base_sha, "PATCH".to_string(), head_sha)
+            } else {
+                let head_commit = resolve_ref("base", "HEAD")?;
+                match git::apply_patch_to_commit(&self.repo, &head_commit, &patch_bytes, false) {
+                    Ok(patched_sha) => {
+                        ("HEAD".to_string(), head_commit, "PATCH".to_string(), patched_sha)
+                    }
+                    Err(forward_err) => {
+                        let wt_sha = git::materialize_ephemeral_commit(
+                            &self.repo,
+                            EphemeralHeadMode::WorkingTree,
+                        )?;
+                        if wt_sha != head_commit {
+                            match git::apply_patch_to_commit(&self.repo, &wt_sha, &patch_bytes, true)
+                            {
+                                Ok(reverse_base_sha) => (
+                                    "PATCH_BASE".to_string(),
+                                    reverse_base_sha,
+                                    "WORKTREE".to_string(),
+                                    wt_sha,
+                                ),
+                                Err(reverse_err) => {
+                                    return Err(PreflightError(format!(
+                                        "apply patch onto HEAD ({forward_err}) or reverse-apply onto working tree ({reverse_err})"
+                                    ))
+                                    .into());
+                                }
+                            }
+                        } else {
+                            return Err(PreflightError(format!(
+                                "apply patch onto HEAD: {forward_err}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
         } else {
-            (self.head.clone(), resolve_ref("head", &self.head)?)
+            let base_ref = match &self.base {
+                Some(base) => base.clone(),
+                None if self.staged || self.working_tree => "HEAD".to_string(),
+                None => git::default_base_ref(&self.repo)?,
+            };
+            let base_sha = resolve_ref("base", &base_ref)?;
+            let (head_ref, head_sha) = if self.staged {
+                (
+                    "STAGED".to_string(),
+                    git::materialize_ephemeral_commit(&self.repo, EphemeralHeadMode::Staged)?,
+                )
+            } else if self.working_tree {
+                (
+                    "WORKTREE".to_string(),
+                    git::materialize_ephemeral_commit(&self.repo, EphemeralHeadMode::WorkingTree)?,
+                )
+            } else {
+                (self.head.clone(), resolve_ref("head", &self.head)?)
+            };
+            (base_ref, base_sha, head_ref, head_sha)
         };
         let config = config::load_kantei_config(&self.repo, &head_sha)?;
         let target = TargetInfo {

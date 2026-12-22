@@ -360,3 +360,94 @@ fn invalid_inputs_do_not_emit_a_plan() {
         );
     }
 }
+
+#[test]
+fn patch_stdin_and_file_plan_clean_head_and_dirty_worktree_reverse() {
+    let repo = TempRepo::new("patch-input");
+    let root = repo.path();
+    write_files(root, &[("src/lib.rs", "pub fn a() -> i32 { 1 }
+pub fn b() -> i32 { 2 }
+")]);
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    let head = run_git(root, &["rev-parse", "HEAD"]);
+
+    // Produce a patch against HEAD (e.g. mchanges amber1) without mutating HEAD
+    write_files(root, &[("src/lib.rs", "pub fn a() -> i32 { 10 }
+pub fn b() -> i32 { 2 }
+")]);
+    let patch_amber1 = run_git(root, &["diff"]);
+    let patch_file = root.join(".git/amber1.patch");
+    fs::write(&patch_file, &patch_amber1).unwrap();
+
+    // Reset working tree to HEAD and test --patch - (stdin) and --patch <file>
+    run_git(root, &["checkout", "--", "src/lib.rs"]);
+    let from_stdin = offline::json_with_stdin(
+        "plan",
+        root,
+        &["--patch", "-"],
+        patch_amber1.as_bytes(),
+        0,
+    );
+    assert_eq!(from_stdin["target"]["base_ref"], "HEAD");
+    assert_eq!(from_stdin["target"]["head_ref"], "PATCH");
+    assert_eq!(from_stdin["target"]["base_sha"], head);
+    assert_eq!(from_stdin["files_changed"], 1);
+    assert_eq!(from_stdin["prod_files_included"], 1);
+    assert_eq!(run_git(root, &["status", "--porcelain"]), "");
+
+    let from_file = json_plan(root, &["--patch", patch_file.to_str().unwrap()], 0);
+    assert_eq!(from_file["target"]["head_ref"], "PATCH");
+    assert_eq!(from_file["files_changed"], 1);
+
+    // Simulate mid-session mchanges amber2 on top of uncommitted amber1 in the working tree:
+    // amber1 edited line 1, then amber2 edits line 1 again so amber2 cannot apply directly to HEAD.
+    write_files(root, &[("src/lib.rs", "pub fn a() -> i32 { 10 }
+pub fn b() -> i32 { 2 }
+")]);
+    let before_amber2 = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    write_files(root, &[("src/lib.rs", "pub fn a() -> i32 { 20 }
+pub fn b() -> i32 { 2 }
+")]);
+    let patch_amber2 = "diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,2 @@
+-pub fn a() -> i32 { 10 }
++pub fn a() -> i32 { 20 }
+ pub fn b() -> i32 { 2 }
+";
+    assert!(before_amber2.contains("10"));
+
+    let from_dirty = offline::json_with_stdin(
+        "plan",
+        root,
+        &["--patch", "-"],
+        patch_amber2.as_bytes(),
+        0,
+    );
+    assert_eq!(from_dirty["target"]["base_ref"], "PATCH_BASE");
+    assert_eq!(from_dirty["target"]["head_ref"], "WORKTREE");
+    assert_eq!(from_dirty["files_changed"], 1);
+    assert_eq!(from_dirty["prod_files_included"], 1);
+    let reverse_base = from_dirty["target"]["base_sha"].as_str().unwrap();
+    let reverse_head = from_dirty["target"]["head_sha"].as_str().unwrap();
+    let actual_diff = run_git(root, &["diff", reverse_base, reverse_head]);
+    assert!(actual_diff.contains("-pub fn a() -> i32 { 10 }"), "{actual_diff}");
+    assert!(actual_diff.contains("+pub fn a() -> i32 { 20 }"), "{actual_diff}");
+
+    // Empty patch and mchanges empty sentinel succeed with 0 files
+    for empty in ["", "   
+", "No matching changes.
+", "No captured changes.
+"] {
+        let res = offline::json_with_stdin("plan", root, &["--patch", "-"], empty.as_bytes(), 0);
+        assert_eq!(res["files_changed"], 0);
+    }
+
+    // Invalid patch exits with preflight code 2
+    let bad = offline::run_with_stdin("plan", root, &["--patch", "-"], b"not a valid patch
+", 2);
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("apply patch"));
+}
