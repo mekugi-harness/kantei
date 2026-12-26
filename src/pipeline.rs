@@ -2790,7 +2790,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }
                     }
                     VerifyReproMode::Auto | VerifyReproMode::Always => {
-                        let _r_permit = match r_sem.acquire_owned().await {
+                        // Concurrent Cargo runs take separate slots and rebuild
+                        // the same dependencies. Reuse the first slot instead.
+                        let slots = if cand.file.ends_with(".rs") { REPRO_CONCURRENCY } else { 1 };
+                        let _r_permit = match r_sem.acquire_many_owned(slots as u32).await {
                             Ok(p) => p,
                             Err(e) => {
                                 task_diags.push(StageDiagnostic::new(

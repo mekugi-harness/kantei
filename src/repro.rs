@@ -691,15 +691,23 @@ fn discover_targeted_test_cmd_for_patch(
             } else {
                 format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy()))
             };
-            let pkg_flag = parse_cargo_pkg_name(&cur.join("Cargo.toml"))
-                .map(|pkg| format!(" -p {pkg}"))
+            let manifest = std::fs::read_to_string(cur.join("Cargo.toml")).ok()?
+                .parse::<toml::Table>().ok()?;
+            let pkg_flag = manifest.get("package")
+                .and_then(|p| p.get("name")?.as_str())
+                .map(|pkg| format!(" -p {}", shell_quote(pkg)))
                 .unwrap_or_default();
             // A function filter alone still builds every test target in the package.
             let mut selector = String::new();
             if let [file] = targets.rust_files.as_slice()
                 && let Ok(rel) = worktree.join(file).strip_prefix(cur)
             {
-                if rel == Path::new("src/lib.rs") {
+                let library_module = rel.starts_with("src")
+                    && cur.join("src/lib.rs").is_file()
+                    && !cur.join("src/main.rs").exists()
+                    && !cur.join("src/bin").exists()
+                    && !manifest.contains_key("bin");
+                if rel == Path::new("src/lib.rs") || library_module {
                     selector = " --lib".into();
                 } else if let Ok(test) = rel.strip_prefix("tests") {
                     let name = match (test.parent(), test.file_name()?.to_str()?) {
@@ -814,19 +822,6 @@ fn discover_targeted_test_cmd_for_patch(
         }
         if cur == worktree { break; }
         cur = cur.parent()?;
-    }
-    None
-}
-
-fn parse_cargo_pkg_name(cargo_toml: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(cargo_toml).ok()?;
-    let mut in_pkg = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') { in_pkg = t == "[package]"; continue; }
-        if in_pkg && let Some(rest) = t.strip_prefix("name") && let Some((_, val)) = rest.split_once('=') {
-            return Some(val.trim().trim_matches('"').to_string());
-        }
     }
     None
 }
@@ -1398,7 +1393,7 @@ new file mode 100644
         assert!(narrowed);
         assert_eq!(
             cmd,
-            "cd 'codex-rs/core' && cargo test -p codex-core --lib repro_oversized_line -- --nocapture"
+            "cd 'codex-rs/core' && cargo test -p 'codex-core' --lib repro_oversized_line -- --nocapture"
         );
 
         for (path, selector) in [
@@ -1406,13 +1401,17 @@ new file mode 100644
             ("tests/suite/main.rs", "--test suite "),
             ("tests/suite/helper.rs", ""),
             ("src/helper.rs", ""),
+            ("src/parser/tests.rs", "--lib "),
         ] {
+            if path == "src/parser/tests.rs" {
+                std::fs::write(dir.join("codex-rs/core/src/lib.rs"), "mod parser;").unwrap();
+            }
             let patch = format!("--- /dev/null\n+++ b/codex-rs/core/{path}\n+#[test]\n+fn repro() {{}}\n");
             let (cmd, targeted) = discover_targeted_test_cmd_for_patch(
                 &dir, "codex-rs/core/src/lib.rs", &extract_patch_test_targets(&patch),
             ).unwrap();
             assert!(targeted);
-            assert_eq!(cmd, format!("cd 'codex-rs/core' && cargo test -p codex-core {selector}repro -- --nocapture"));
+            assert_eq!(cmd, format!("cd 'codex-rs/core' && cargo test -p 'codex-core' {selector}repro -- --nocapture"));
         }
 
         let _ = std::fs::remove_dir_all(&dir);
