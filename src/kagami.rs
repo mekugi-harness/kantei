@@ -2905,6 +2905,10 @@ impl KagamiIndex {
         }
     }
 
+    pub fn head_error(&self) -> Option<&str> {
+        self.inner.head.as_ref().err().map(String::as_str)
+    }
+
     pub fn corroborate_reachability_trace(
         &self,
         evidence: &str,
@@ -2921,7 +2925,7 @@ impl KagamiIndex {
             };
         };
 
-        let hops = extract_trace_hops(evidence);
+        let hops = extract_trace_hops(evidence, &head_idx.known_paths);
         if hops.is_empty() {
             let norm_primary = normalize_path(primary_file);
             if !norm_primary.is_empty()
@@ -3593,7 +3597,7 @@ fn find_enclosing_quote_start(evidence: &str, pos: usize) -> Option<(usize, u8)>
     None
 }
 
-pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
+fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<TraceHopCitation> {
     let bytes = evidence.as_bytes();
     let mut hops: Vec<TraceHopCitation> = Vec::new();
     let mut seen: HashSet<(String, Option<usize>, Option<String>)> = HashSet::new();
@@ -3654,7 +3658,7 @@ pub fn extract_trace_hops(evidence: &str) -> Vec<TraceHopCitation> {
                 num_end += 1;
             }
             if num_end > num_start
-                && is_plausible_repo_path(raw_path, false)
+                && (is_plausible_repo_path(raw_path, false) || known_paths.contains(raw_path))
                 && let Ok(line_num) = evidence[num_start..num_end].parse::<usize>()
             {
                 // Parse optional -end_line range (e.g. file.rs:10-24)
@@ -4323,6 +4327,7 @@ mod tests {
             "msg={}",
             timed_out_pf.diagnostic.message
         );
+        assert!(timed_out_index.head_error().unwrap().contains("timed out"));
         assert!(timed_out_pf.dead.is_none());
         assert!(timed_out_pf.similar.is_none());
         let br_err = timed_out_index
@@ -5246,6 +5251,8 @@ struct PreexistingDeadType {
     #[test]
     fn test_corroborate_reachability_trace_accepts_real_hops_and_rejects_hallucinated_hops() {
         let repo = TempGitRepo::new("trace-corroboration");
+        repo.write("go.mod", "module demo\n\ngo 1.22\ngo 1.23\n");
+        repo.write("Jenkinsfile", "pipeline {}\n");
         repo.write(
             "Cargo.toml",
             "[package]\nname = \"tracedemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -5277,6 +5284,12 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
+
+        let config = idx.corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod");
+        assert!(config.valid && config.hops_checked == 2, "{config:?}");
+        assert!(!idx.corroborate_reachability_trace("go.mod:42", "go.mod").valid);
+        let ci = idx.corroborate_reachability_trace("Jenkinsfile:1", "Jenkinsfile");
+        assert!(ci.valid && ci.hops_checked == 1, "{ci:?}");
 
         // 1. Valid multi-hop trace with real files, module-qualified symbol, and real symbols
         let ok = idx.corroborate_reachability_trace(
@@ -6150,7 +6163,7 @@ struct PreexistingDeadType {
 
         // Prose words before (file:line) must NOT be extracted as symbol citations
         let prose_trace = "drops active connection (pkg/net/server_control.go:3) during background (pkg/net/server_control.go:3) replacement (pkg/net/server_control.go:3)";
-        let parsed_hops = extract_trace_hops(prose_trace);
+        let parsed_hops = extract_trace_hops(prose_trace, &HashSet::new());
         assert!(
             parsed_hops.iter().all(|h| h.symbol.is_none()),
             "prose words must not be parsed as symbols: {parsed_hops:?}"

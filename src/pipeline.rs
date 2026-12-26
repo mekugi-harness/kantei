@@ -162,6 +162,8 @@ struct FalsifierResponse {
     rejection_reason: String,
     notes: String,
     proof_type: String,
+    #[serde(default)]
+    repro_infeasible_reason: String,
     evidence: String,
     test_patch: String,
 }
@@ -646,6 +648,7 @@ fn verify_reachability_trace(
     channel: &str,
     cand_file: &str,
     raw_evidence: &str,
+    infeasible_reason: &str,
     verify_repro: VerifyReproMode,
     kagami: &KagamiIndex,
 ) -> (String, bool, String, Option<String>) {
@@ -661,6 +664,16 @@ fn verify_reachability_trace(
             )),
         );
     }
+    if verify_repro == VerifyReproMode::Auto
+        && (infeasible_reason.is_empty() || !prompts::REPRO_INFEASIBLE_REASONS.contains(&infeasible_reason))
+    {
+        return (
+            "reachability_trace".to_string(),
+            false,
+            raw_evidence.to_string(),
+            Some("trace requires a valid repro_infeasible_reason".to_string()),
+        );
+    }
     if !git::file_exists_at_ref(repo, head_sha, cand_file)
         && !git::file_exists_at_ref(repo, base_sha, cand_file)
     {
@@ -672,14 +685,14 @@ fn verify_reachability_trace(
         );
     }
     let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
-    if !corr.valid {
+    if !corr.valid || (verify_repro == VerifyReproMode::Auto && corr.hops_checked == 0) {
         return (
             "reachability_trace".to_string(),
             false,
             raw_evidence.to_string(),
             Some(
                 corr.rejection_reason
-                    .unwrap_or_else(|| "reachability_trace failed CodeGraph corroboration".to_string()),
+                    .unwrap_or_else(|| "reachability_trace has no corroborated source citations".to_string()),
             ),
         );
     }
@@ -687,6 +700,11 @@ fn verify_reachability_trace(
         raw_evidence.to_string()
     } else {
         format!("{}\n{}", raw_evidence.trim_end(), corr.summary)
+    };
+    let evidence = if verify_repro == VerifyReproMode::Auto {
+        format!("Repro infeasible: {infeasible_reason}\n{evidence}")
+    } else {
+        evidence
     };
     ("reachability_trace".to_string(), false, evidence, None)
 }
@@ -2992,6 +3010,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }
                 }
             } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
+                if verify_repro == VerifyReproMode::Auto
+                    && let Some(err) = rctx.kagami.head_error()
+                {
+                    task_err = true;
+                    task_diags.push(StageDiagnostic::new(
+                        format!("repro_{cand_idx}"), "error",
+                        format!("cannot corroborate trace: {err}"),
+                    ));
+                }
                 verify_reachability_trace(
                     &repo_c,
                     &base_sha_c,
@@ -2999,6 +3026,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     &cand.channel,
                     &cand.file,
                     &parsed.evidence,
+                    &parsed.repro_infeasible_reason,
                     verify_repro,
                     &rctx.kagami,
                 )
@@ -3874,11 +3902,26 @@ mod tests {
             "security",
             "src/auth.rs",
             "src/main.rs:2 (main) -> src/auth.rs:1 (check_req) -> auth bypassed",
+            "missing_local_toolchain",
             VerifyReproMode::Auto,
             &kagami,
         );
         assert!(demote_ok.is_none(), "expected valid trace, got {demote_ok:?}");
         assert!(ev.contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head"));
+        assert!(ev.contains("missing_local_toolchain"));
+        for reason in ["", "too_much_work"] {
+            let (_, _, _, rejection) = verify_reachability_trace(
+                &dir, &head_sha, &head_sha, "cross_file_contract", "src/main.rs",
+                "src/main.rs:2 (main)", reason, VerifyReproMode::Auto, &kagami,
+            );
+            assert!(rejection.is_some(), "a citation alone is insufficient");
+        }
+
+        let (_, _, _, unsupported) = verify_reachability_trace(
+            &dir, &head_sha, &head_sha, "cross_file_contract", "src/auth.rs",
+            "The client will call the wrong endpoint.", "cross_runtime_boundary", VerifyReproMode::Auto, &kagami,
+        );
+        assert!(unsupported.is_some(), "uncited prose is not a reachability trace");
 
         let (_pt, _v, _ev, demote_hallucinated) = verify_reachability_trace(
             &dir,
@@ -3887,6 +3930,7 @@ mod tests {
             "security",
             "src/auth.rs",
             "src/main.rs:2 (main) -> src/auth.rs:1 (nonexistent_guard) -> auth bypassed",
+            "missing_local_toolchain",
             VerifyReproMode::Auto,
             &kagami,
         );
