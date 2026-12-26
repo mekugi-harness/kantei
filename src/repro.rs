@@ -512,12 +512,24 @@ fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<Workt
 }
 
 fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
-    let mut child = Command::new("git").arg("-C").arg(worktree).args(["apply", "--whitespace=nowarn", "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("spawn git apply")?;
     use std::io::Write;
-    if let Some(mut stdin) = child.stdin.take() { stdin.write_all(patch.as_bytes())?; }
+    let mut git = Command::new("git");
+    git.arg("-C").arg(worktree).args(["apply", "--whitespace=nowarn"]);
+    // Count generated hunk lines locally. For multi-file unified diffs without
+    // diff --git headers, --recount can swallow the next file's ---/+++ lines.
+    if patch.lines().filter(|line| line.starts_with("+++ ")).count() == 1 {
+        git.arg("--recount");
+    }
+    let mut child = git.arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn().context("spawn git apply")?;
+    let stdin = child.stdin.as_mut().context("pipe repro patch to git apply")?;
+    let sent = writeln!(stdin, "{}", patch.strip_suffix('\n').unwrap_or(patch));
     let out = child.wait_with_output()?;
     if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
-    Ok(())
+    sent.context("write repro patch")
 }
 
 #[derive(Debug, Default)]
@@ -1146,7 +1158,8 @@ new file mode 100644
             target_file: "src/math.js".to_string(),
             target_lines: [5, 7],
             base_target_file: Some("src/math.js".to_string()),
-            test_patch: patch.to_string(),
+            // Model-generated patches may miscount lines and omit the last LF.
+            test_patch: patch.trim_end().replace("+1,6 @@", "+1,5 @@"),
         };
         let outcome = verify_repro(
             &dir,
