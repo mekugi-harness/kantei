@@ -76,6 +76,31 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
 }
 
 #[test]
+fn repeated_reports_stop_before_inference_but_not_after_a_gap_or_repro() {
+    let repo = fixture(20);
+    let path = repo.path().join("log.json");
+    for (rounds, last_repro, exit) in [(3, false, 1), (4, false, 0), (3, true, 0)] {
+        let log = serde_json::json!({
+            "schema_version": "kantei.decision-log.v1", "rounds": rounds,
+            "entries": (1..=3).map(|round| serde_json::json!({
+                "round": round, "file": "one.rs", "summary": "wrong result",
+                "outcome": "reported", "had_repro": last_repro && round == 3,
+                "prod_loc_added": 40, "recorded_at": "2026-11-27T00:00:00Z"
+            })).collect::<Vec<_>>()
+        });
+        fs::write(&path, log.to_string()).unwrap();
+        let report = review(&repo, &["--decision-log", "log.json"], exit);
+        if exit == 1 {
+            assert_eq!(report["verdict"], "circuit_breaker");
+            assert_eq!(report["usage"]["stage_calls"], 0);
+            assert_eq!(fs::read_to_string(&path).unwrap(), log.to_string());
+        } else {
+            assert_eq!(report["verdict"], "clean");
+        }
+    }
+}
+
+#[test]
 fn critic_turn_limits_reach_the_right_sidecars() {
     for (args, shard, cross) in [
         (vec![], 24, 36),

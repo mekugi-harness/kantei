@@ -132,7 +132,10 @@ Check `diagnostic.status` and the process exit code together.
 - `--head <ref>`: Head git ref for comparison (default: `HEAD`).
 - `--patch <path|->`: Apply a unified diff/patch file (or `-` to read from stdin, e.g. `mchanges amber1..amber3 | kantei run --patch -`) into an unreferenced ephemeral git commit without modifying the index or working tree. Conflicts with `--staged` and `--working-tree`. When `--base` is omitted and forward application onto `HEAD` fails on a dirty working tree, Kantei reverse-applies the patch onto an ephemeral working-tree snapshot to preserve the exact diff range and surrounding context.
 - `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
-- `--decision-log <path>`: Optional path to persist and read prior-round accepted trade-offs and resolved/dismissed findings (prevents multi-push self-contradiction).
+- `--decision-log <path>`: Reuse one log per change across rounds.
+  If each of the last three rounds reported the same file without an
+  executable repro, the next review stops before inference. On
+  `circuit_breaker`, stop automatic edits and reassess the evidence.
 - `--format <json|markdown>`: Output format (default: `json`).
 - `--repro-timeout <seconds>`: Limit each differential attempt, including
   setup, head and base (default 90, minimum 10). For cold builds, increase

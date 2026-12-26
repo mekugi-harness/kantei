@@ -124,9 +124,16 @@ To eliminate multi-push self-contradiction and feed the spiral circuit breaker, 
 
 ### Decision-Log Invariants
 
-1. **Allowed `outcome` values:** `fixed`, `accepted_tradeoff`, `intentional_scope`, `dismissed_fp`, `superseded`.
+1. **Correctness outcomes:** `reported` (written by Kantei), `fixed`,
+   `accepted_tradeoff`, `intentional_scope`, `dismissed_fp`, `superseded`.
 2. **Anti-ping-pong enforcement:** If a Round $N+1$ candidate finding targets the same `file` + `symbol` (or behavioral invariant) and reverses a prior `fixed`, `accepted_tradeoff`, or `intentional_scope` entry, the Falsifier MUST reject it with `rejection_reason: "contradicts_prior_round"` unless `--pr-context` explicitly cites a requirement change superseding `decision_id`.
-3. **Circuit-breaker accounting:** The harness derives per-file edge-case round counts and cumulative review-fix production LoC expansion directly from `rounds[]`. When a file hits $\ge 3$ edge-case rounds or $>15\%$ production LoC inflation during review fixes without repro tests, `verdict` flips to `circuit_breaker` and halts incremental patching.
+3. **Circuit-breaker accounting:** Count distinct rounds per file without
+   an executable repro. Three rounds marked `fixed` anywhere in the log
+   or a `reported` entry in each of the last three rounds stops the next
+   review before inference. A gap resets the report streak. The growth
+   guard also stops review when added production lines grow by more
+   than 15% from a baseline of at least 20 and the previous round
+   had a blocker but no executable repro.
 
 ## 6. Recommended v0.1 Default Routing Profile & Offline Calibration Plan
 

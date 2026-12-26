@@ -28,20 +28,25 @@ pub fn save(path: &Path, log: &DecisionLog) -> Result<()> {
 
 /// Evaluates the heuristic/parser spiral circuit breaker from prior rounds.
 /// Triggers when:
-/// - Any file has >= 3 prior non-repro fix rounds, OR
+/// - Any file has 3 non-repro fixes or non-repro reports in all of the last 3 rounds, OR
 /// - Production LoC grew > 15% over baseline_prod_loc_added during review fixes without repro tests.
 pub fn check_circuit_breaker(log: &DecisionLog, metrics: &DiffMetrics) -> Vec<String> {
-    let mut non_repro_fix_rounds: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut non_repro: HashMap<_, HashSet<usize>> = HashMap::new();
     for entry in &log.entries {
-        if entry.outcome == "fixed" && !entry.had_repro {
-            non_repro_fix_rounds.entry(entry.file.clone()).or_default().insert(entry.round);
+        // Kantei records reports, not fixes. A round without a new report
+        // breaks that streak; old reports must not poison future reviews.
+        let recent_report = entry.outcome == "reported"
+            && entry.round > log.rounds.saturating_sub(3)
+            && entry.round <= log.rounds;
+        if !entry.had_repro && (entry.outcome == "fixed" || recent_report) {
+            non_repro.entry((&entry.file, &entry.outcome)).or_default().insert(entry.round);
         }
     }
 
-    let mut flagged: Vec<String> = non_repro_fix_rounds
+    let mut flagged: Vec<String> = non_repro
         .into_iter()
         .filter(|(_, rounds)| rounds.len() >= 3)
-        .map(|(file, _)| file)
+        .map(|((file, _), _)| file.clone())
         .collect();
 
     if let Some(baseline) = log.baseline_prod_loc_added

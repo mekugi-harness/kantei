@@ -384,7 +384,7 @@ pub struct DecisionEntry {
     pub round: usize,
     pub file: String,
     pub summary: String,
-    pub outcome: String, // "fixed" | "accepted_tradeoff" | "intentional_scope" | "dismissed_fp" | "superseded"
+    pub outcome: String, // "reported" | "fixed" | "accepted_tradeoff" | "intentional_scope" | "dismissed_fp" | "superseded"
     pub had_repro: bool,
     pub prod_loc_added: usize,
     pub recorded_at: String,

@@ -344,7 +344,7 @@ fn render_markdown(r: &ReviewReport) -> String {
     }
     out.push('\n');
     if r.diff_metrics.circuit_breaker_triggered {
-        out.push_str("### Circuit Breaker Triggered\n\n");
+        out.push_str("### Circuit Breaker Triggered\n\nStop automatic fixes. Reassess the requirement and evidence before another review.\n\n");
         if r.diff_metrics.circuit_breaker_files.is_empty() {
             out.push_str("- Triggered by prior decision-log spiral heuristic.\n\n");
         } else {
