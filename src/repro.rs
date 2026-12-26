@@ -281,31 +281,23 @@ pub fn verify_repro(
         let base_res = run_test_command(base_guard.path(), base_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
         if base_res.exit_code == 0 && !base_res.infra_or_compile_error {
             "passed on base".to_string()
-        } else if base_res.infra_or_compile_error && !base_res.infra_error {
-            if let Some(status) = classify_base_inapplicability(
+        } else if base_res.failure_kind == ReproFailureKind::CompileError
+            && let Some(status) = classify_base_inapplicability(
                 repo,
                 base_sha,
                 proposal,
                 kagami,
                 "standalone repro failed to compile on base",
-            ) {
-                used_inapplicable_new_code = true;
-                status
-            } else {
-                return ReproOutcome {
-                    verified: false,
-                    infra_error: base_res.infra_error,
-                    failure_kind: base_res.failure_kind,
-                    evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
-                    failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
-                };
-            }
+            )
+        {
+            used_inapplicable_new_code = true;
+            status
         } else {
             return ReproOutcome {
                 verified: false,
                 infra_error: base_res.infra_error,
                 failure_kind: base_res.failure_kind,
-                evidence: format!("HEAD:\n{}\nBASE:\n{}", head_res.excerpt, base_res.excerpt),
+                evidence: base_res.excerpt,
                 failure_reason: Some("repro test also failed on base (pre-existing or invalid test)".into()),
             };
         }
@@ -351,7 +343,7 @@ pub fn verify_repro(
                 verified: false,
                 infra_error: unpatched_res.infra_error,
                 failure_kind: unpatched_res.failure_kind,
-                evidence: format!("PATCHED HEAD:\n{}\nUNPATCHED HEAD:\n{}", head_res.excerpt, unpatched_res.excerpt),
+                evidence: unpatched_res.excerpt,
                 failure_reason: Some(
                     "suite already failed on unpatched head; cannot confirm repro test caused the failure".into(),
                 ),
@@ -971,6 +963,7 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
                 || lower.contains("build failed")
                 || lower.contains("syntaxerror:")
                 || lower.contains("cannot find module")
+                || lower.contains("error: cannot find package")
                 || lower.contains("importerror:")
                 || lower.contains("modulenotfounderror:");
             let is_pytest = cmd_str.contains("pytest");
@@ -1177,6 +1170,17 @@ new file mode 100644
             outcome.evidence
         );
 
+        let missing_package = ReproProposal {
+            test_patch: patch.replace("./math.js", "missing-fixture-dependency"),
+            ..new_sym_proposal
+        };
+        let setup = verify_repro(
+            &dir, &base_sha, &head_sha, &missing_package,
+            SandboxMode::Worktree, "", Duration::from_secs(30), Some(&kagami),
+        );
+        assert!(!setup.verified, "{setup:?}");
+        assert_eq!(setup.failure_kind, ReproFailureKind::CompileError, "{setup:?}");
+
         // Contrast: targeting an EXISTING symbol (lines 1-3: existingAdd) must NOT bypass base check
         let existing_sym_proposal = ReproProposal {
             finding_id: "C-002".to_string(),
@@ -1200,6 +1204,12 @@ new file mode 100644
             "existing symbol must NOT qualify as inapplicable_new_code: {:?}",
             existing_outcome
         );
+
+        // The import fails on base, before the assertion. The repair turn and
+        // rejection note need this diagnostic, not the expected head failure.
+        assert_eq!(existing_outcome.failure_kind, ReproFailureKind::CompileError);
+        assert!(existing_outcome.evidence.contains("newSub"));
+        assert!(!existing_outcome.evidence.contains("newSub subtracts"));
 
         // Passing repro test for newSub must NOT be verified even when an unrelated test fails
         let passing_patch = r#"diff --git a/src/repro_passing.test.js b/src/repro_passing.test.js

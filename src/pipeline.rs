@@ -710,22 +710,16 @@ fn verify_reachability_trace(
 }
 
 fn format_repro_failure_note(reason: &str, evidence: &str) -> String {
-    let tail_lines: Vec<&str> = evidence
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if tail_lines.is_empty() {
+    let lines: Vec<_> = evidence.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if lines.is_empty() {
         return reason.to_string();
     }
-    let joined = tail_lines.join(" | ");
+    // A runner's final lines can be just test counts. Keep the diagnostic first.
+    let start = lines.iter().position(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error:") || lower.starts_with("error[") || lower.contains("panicked at")
+    }).unwrap_or_else(|| lines.len().saturating_sub(4));
+    let joined = lines[start..(start + 4).min(lines.len())].join(" | ");
     const MAX_LEN: usize = 320;
     let snippet = match joined.char_indices().nth(MAX_LEN) {
         Some((idx, _)) => format!("{}...", &joined[..idx]),
@@ -4256,6 +4250,11 @@ mod tests {
             ),
             "repro timed out after 90s on head (exit 124); output: l3 | l4 | l5 | l6"
         );
+        let loader = format_repro_failure_note(
+            "repro failed to compile on head",
+            "error: Cannot find module './lib.ts'\n\n0 pass\n1 fail\n1 error\nRan 1 test\n",
+        );
+        assert!(loader.contains("Cannot find module './lib.ts'"), "{loader}");
         let long_utf8 = "é".repeat(400);
         let formatted = format_repro_failure_note("repro compile error", &long_utf8);
         assert!(formatted.starts_with("repro compile error; output: "));
