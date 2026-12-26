@@ -76,6 +76,8 @@ fn non_markdown_langs() -> HashSet<Language> {
         Language::Just,
         Language::Bash,
         Language::JsonSchema,
+        Language::Php,
+        Language::Swift,
     ]
     .into_iter()
     .collect()
@@ -2150,9 +2152,12 @@ impl KagamiIndex {
         // still calls an orphaned helper (and became dead itself), BFS traverses through the
         // wrapper to cite the actual deleted call site rather than stopping at the wrapper.
         let head_id_mod_scopes = symbol_id_mod_scopes(&head_idx.graph);
+        // InterfaceCall is a possible blast caller, not unconditional liveness.
+        // Conditional dispatch is attributed through interface_impls below.
+        let skip_edge = |kind| matches!(kind, EdgeKind::EnvRef | EdgeKind::DocRef | EdgeKind::InterfaceCall);
         let mut head_live_edges: HashSet<(DeadKey, DeadKey)> = HashSet::new();
         for edge in &head_idx.graph.edges {
-            if edge.kind == EdgeKind::EnvRef || edge.kind == EdgeKind::DocRef {
+            if skip_edge(edge.kind) {
                 continue;
             }
             let (Some(src), Some(dst)) = (
@@ -2211,7 +2216,7 @@ impl KagamiIndex {
         // plus interface_impls reverse hops (method_id -> {receiver_type_id, interface_id}).
         let mut rev_adj: HashMap<&str, Vec<(&str, Option<&'static str>)>> = HashMap::new();
         for edge in &base_idx.graph.edges {
-            if edge.kind == EdgeKind::EnvRef || edge.kind == EdgeKind::DocRef {
+            if skip_edge(edge.kind) {
                 continue;
             }
             let Some(src) = base_idx.graph.symbols.get(&edge.from) else {
@@ -3312,6 +3317,7 @@ fn symbol_kind_str(kind: SymbolKind) -> &'static str {
 fn edge_kind_str(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Calls => "calls",
+        EdgeKind::InterfaceCall => "interface_call",
         EdgeKind::Imports => "imports",
         EdgeKind::TypeRef => "type_ref",
         EdgeKind::FieldRead => "field_read",
@@ -4122,11 +4128,14 @@ mod tests {
             "other/pkg.ts",
             "export function otherSiblingDead(): number { return 3; }\n",
         );
+        repo.write("other/lib.php", "<?php\nfunction unusedPhp() {}\n");
+        repo.write("other/lib.swift", "func unusedSwift() {}\n");
         let head_sha = repo.commit_all("init");
 
         // Invoke from a subdirectory (src/) while passing repo-root-relative focus paths
         let subdir = repo.path().join("src");
-        let focus = vec!["src/helper.rs".to_string(), "other/pkg.ts".to_string()];
+        let focus = ["src/helper.rs", "other/pkg.ts", "other/lib.php", "other/lib.swift"]
+            .map(String::from);
         let (index, preflight) = KagamiIndex::build(
             subdir,
             head_sha.clone(),
@@ -4141,7 +4150,9 @@ mod tests {
         let dead_names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
             .collect();
         assert!(dead_names.contains(&"dead_in_helper"), "dead={dead_names:?}");
-        assert!(dead_names.contains(&"otherSiblingDead"), "dead={dead_names:?}");
+        for name in ["otherSiblingDead", "unusedPhp", "unusedSwift"] {
+            assert!(dead_names.contains(&name), "dead={dead_names:?}");
+        }
         assert!(!dead_names.contains(&"used_from_main"), "dead={dead_names:?}");
 
         let br = index
@@ -5647,6 +5658,43 @@ struct PreexistingDeadType {
             "backticked multi-hop chain must tokenize each hop; got {quoted_chain_ok:?}"
         );
         assert_eq!(quoted_chain_ok.hops_checked, 2);
+    }
+
+    #[test]
+    fn inline_go_dispatch_is_a_blast_caller_but_not_a_direct_liveness_edge() {
+        let repo = TempGitRepo::new("inline-dispatch");
+        repo.write("go.mod", "module example.org/app\n\ngo 1.22\n");
+        // A private method meets the resolved-only threshold for unchanged files.
+        repo.write("worker.go", "package main\ntype Worker struct{}\nfunc (Worker) run() {}\n");
+        repo.write(
+            "main.go",
+            "package main\nfunc main() {\n    var x any = Worker{}\n    if w, ok := x.(interface{ run() }); ok { w.run() }\n}\n",
+        );
+        let base = repo.commit_all("dispatch");
+        repo.write("main.go", "package main\nfunc main() { _ = Worker{} }\n");
+        let head = repo.commit_all("remove dispatch");
+        let scope = repo.diff_scope(&base, &head);
+        let (index, preflight) = KagamiIndex::build(
+            repo.path().to_path_buf(),
+            head,
+            base,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
+        );
+
+        let mut query = BlastQuery::new("worker.go", Some("Worker.run".into()));
+        query.use_base = true;
+        let blast = index.blast_radius(&query).unwrap();
+        assert!(blast["impacts"].as_array().unwrap().iter().any(|impact| {
+            impact["symbol"] == "main" && impact["edge_kind"] == "interface_call"
+        }), "{blast}");
+
+        let report = preflight.unchanged_dead.into_report().expect("orphaned method");
+        let method = report.symbols.iter().find(|s| s.dead.symbol == "Worker.run").unwrap();
+        assert!(method.former_callers_in_diff.iter().any(|caller| {
+            caller.symbol == "main" && caller.via.as_deref() == Some("interface_impl")
+        }), "{method:?}");
     }
 
     #[test]
