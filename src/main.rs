@@ -274,8 +274,11 @@ fn report_error(e: anyhow::Error) -> ExitCode {
 
 fn render_markdown(r: &ReviewReport) -> String {
     let mut out = String::new();
-    let overall_cache_str = match crate::types::calc_cache_hit_pct(r.usage.input_tokens, r.usage.cached_input_tokens) {
+    let overall_cache_str = match r.usage.cache_hit_pct() {
         Some(pct) => format!("{} cached ({pct:.1}%)", r.usage.cached_input_tokens),
+        None if r.usage.cache_unreported_input_tokens > 0 => format!(
+            "cache unknown for {} input tokens", r.usage.cache_unreported_input_tokens
+        ),
         None => format!("{} cached", r.usage.cached_input_tokens),
     };
     out.push_str(&format!(
@@ -310,6 +313,12 @@ fn render_markdown(r: &ReviewReport) -> String {
         r.usage.stage_calls,
         r.usage.code_mode_calls,
     ));
+    if r.usage.interrupted_calls > 0 {
+        out.push_str(&format!(
+            "- Partial usage: {} interrupted calls; only reported tokens included.\n",
+            r.usage.interrupted_calls
+        ));
+    }
     let stage_telemetry: Vec<_> = r
         .coverage
         .stage_diagnostics
@@ -320,7 +329,7 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("- Stage Cache:\n");
         for d in stage_telemetry {
             let inp = d.input_tokens.unwrap_or(0);
-            let cached = d.cached_input_tokens.unwrap_or(0);
+            let cached = d.cached_input_tokens.map_or_else(|| "unknown".to_string(), |n| n.to_string());
             let out_tok = d.output_tokens.unwrap_or(0);
             let pct_str = d.cache_hit_pct.map(|p| format!(" ({p:.1}%)")).unwrap_or_default();
             out.push_str(&format!(
@@ -893,6 +902,7 @@ mod tests {
                             total_tokens: 10_500,
                             stage_calls: 1,
                             code_mode_calls: 2,
+                            ..Default::default()
                         },
                     ),
                     crate::types::StageDiagnostic::new("advisory_critic", "error", "timeout"),
@@ -905,10 +915,11 @@ mod tests {
                 total_tokens: 10_500,
                 stage_calls: 1,
                 code_mode_calls: 2,
+                ..Default::default()
             },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.9");
+        assert_eq!(json["schema_version"], "0.10");
         assert_eq!(json["routing"]["backend"], "claude");
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");

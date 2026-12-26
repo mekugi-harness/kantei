@@ -1,7 +1,7 @@
 use crate::auth::{ResolvedAuth, ServiceTier};
 use crate::git;
 use crate::kagami::{BlastQuery, KagamiIndex};
-use crate::types::UsageSummary;
+use crate::types::{StageDiagnostic, UsageSummary};
 use anyhow::{Context, Result, bail};
 use kagami::graph::blast::Direction;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ const EMBEDDED_RUNTIME: &str = include_str!("dist/runtime.mjs");
 
 #[derive(Debug, Clone)]
 pub struct StageConfig {
+    pub stage: String,
     pub auth: ResolvedAuth,
     pub model: String,
     pub service_tier: ServiceTier,
@@ -27,8 +28,48 @@ pub struct StageConfig {
     pub initial_turn_state: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+// The report owns these counters, not the stage futures. A deadline can
+// cancel a whole group (including approach B) before it returns a result.
+#[derive(Debug, Default)]
+pub struct UsageLedger(std::sync::Mutex<Vec<(String, UsageSummary)>>);
+
+impl UsageLedger {
+    fn start(&self, stage: &str) -> usize {
+        let mut calls = self.0.lock().unwrap();
+        let index = calls.len();
+        calls.push((stage.to_owned(), UsageSummary {
+            stage_calls: 1, interrupted_calls: 1, ..Default::default()
+        }));
+        index
+    }
+
+    pub fn summarize(&self, diagnostics: &mut [StageDiagnostic]) -> UsageSummary {
+        let mut stages = BTreeMap::<&str, UsageSummary>::new();
+        let mut total = UsageSummary::default();
+        let calls = self.0.lock().unwrap();
+        for (stage, usage) in calls.iter() {
+            total.merge(usage);
+            stages.entry(stage).or_default().merge(usage);
+        }
+        for diag in diagnostics {
+            if let Some(usage) = stages.get(diag.stage.as_str())
+                && usage.total_tokens > 0
+            {
+                *diag = StageDiagnostic::with_usage(
+                    std::mem::take(&mut diag.stage),
+                    std::mem::take(&mut diag.status),
+                    std::mem::take(&mut diag.message),
+                    usage,
+                );
+            }
+        }
+        total
+    }
+}
+
+#[derive(Debug)]
 pub struct RepoReadContext {
+    pub usage: UsageLedger,
     pub repo: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
@@ -38,7 +79,6 @@ pub struct RepoReadContext {
 #[derive(Debug, Clone)]
 pub struct StageOutput {
     pub text: String,
-    pub usage: UsageSummary,
     pub budget_exhausted: bool,
     pub turn_state: Option<String>,
 }
@@ -84,7 +124,7 @@ struct StartPayload {
 #[serde(tag = "type")]
 enum RuntimeEvent {
     #[serde(rename = "tool")] Tool { id: u64, name: String, args: Value },
-    #[serde(rename = "usage")] Usage { usage: Value },
+    #[serde(rename = "usage")] Usage { usage: Value, #[serde(default)] cumulative: bool },
     #[serde(rename = "result")] Result {
         text: String,
         tool_calls: usize,
@@ -293,7 +333,7 @@ pub async fn run_stage_with_profile(
         }
     });
     let mut reader = BufReader::new(stdout).lines();
-    let mut usage = UsageSummary { stage_calls: 1, ..Default::default() };
+    let call = ctx.usage.start(&cfg.stage);
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
     let mut turn_state: Option<String> = None;
@@ -304,6 +344,7 @@ pub async fn run_stage_with_profile(
             let Ok(event) = serde_json::from_str::<RuntimeEvent>(&line) else { continue; };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
+                    ctx.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
                     let ctx_clone = Arc::clone(&ctx);
                     let tx_clone = tx.clone();
                     tokio::spawn(async move {
@@ -316,17 +357,36 @@ pub async fn run_stage_with_profile(
                         }
                     });
                 }
-                RuntimeEvent::Usage { usage: u } => {
+                RuntimeEvent::Usage { usage: u, cumulative } => {
                     let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
                     let out = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
                     let tot = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(inp + out);
                     let cached = u.get("inputTokensDetails").or_else(|| u.get("input_tokens_details"))
                         .and_then(|d| d.get("cachedTokens").or_else(|| d.get("cached_tokens")))
-                        .and_then(Value::as_u64).unwrap_or(0);
-                    usage.input_tokens += inp; usage.cached_input_tokens += cached; usage.output_tokens += out; usage.total_tokens += tot;
+                        .and_then(Value::as_u64);
+                    let mut calls = ctx.usage.0.lock().unwrap();
+                    let usage = &mut calls[call].1;
+                    // Claude's final SDK totals replace provisional per-message usage.
+                    if cumulative {
+                        usage.input_tokens = 0;
+                        usage.cached_input_tokens = 0;
+                        usage.cache_unreported_input_tokens = 0;
+                        usage.output_tokens = 0;
+                        usage.total_tokens = 0;
+                    }
+                    usage.input_tokens += inp;
+                    if let Some(n) = cached {
+                        usage.cached_input_tokens += n;
+                    } else {
+                        usage.cache_unreported_input_tokens += inp;
+                    }
+                    usage.output_tokens += out;
+                    usage.total_tokens += tot;
                 }
                 RuntimeEvent::Result { text, tool_calls, budget_exhausted: exhausted, turn_state: ts } => {
-                    usage.code_mode_calls += tool_calls;
+                    let mut calls = ctx.usage.0.lock().unwrap();
+                    calls[call].1.code_mode_calls = tool_calls;
+                    calls[call].1.interrupted_calls = 0;
                     budget_exhausted = exhausted;
                     turn_state = ts.filter(|s| !s.is_empty());
                     final_text = Some(text);
@@ -353,7 +413,7 @@ pub async fn run_stage_with_profile(
         Ok(Ok(())) => {}
     }
     let text = final_text.ok_or_else(|| anyhow::anyhow!("runtime exited without result (stderr: {})", stderr_buf.trim()))?;
-    Ok(StageOutput { text, usage, budget_exhausted, turn_state })
+    Ok(StageOutput { text, budget_exhausted, turn_state })
 }
 
 fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
@@ -479,6 +539,7 @@ mod tests {
     #[test]
     fn test_runtime_provider_config_serialization_openai_vs_claude() {
         let openai_cfg = StageConfig {
+            stage: "fixture".to_string(),
             auth: ResolvedAuth::Openai {
                 api_key: "sk-test".to_string(),
                 auth_account_id: "acct-1".to_string(),
@@ -498,6 +559,7 @@ mod tests {
         assert!(openai_json.get("claude_executable").is_none());
 
         let claude_cfg = StageConfig {
+            stage: "fixture".to_string(),
             auth: ResolvedAuth::Claude {
                 claude_executable: PathBuf::from("/usr/local/bin/claude"),
                 api_key: None,
@@ -635,6 +697,7 @@ mod tests {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let ctx = RepoReadContext {
+            usage: UsageLedger::default(),
             repo: dir.clone(),
             base_sha,
             head_sha,

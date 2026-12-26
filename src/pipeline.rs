@@ -36,7 +36,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "0.9";
+pub const SCHEMA_VERSION: &str = "0.10";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
 const REPRO_CONCURRENCY: usize = 2;
@@ -981,7 +981,6 @@ struct Stage1aOutcome {
     shards_completed: usize,
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
-    usage: UsageSummary,
     shard_turn_states: HashMap<usize, String>,
 }
 
@@ -990,7 +989,6 @@ struct Stage1bOutcome {
     had_stage_error: bool,
     budget_exhausted_only: bool,
     diagnostics: Vec<StageDiagnostic>,
-    usage: UsageSummary,
     turn_state: Option<String>,
 }
 
@@ -1132,13 +1130,11 @@ struct AdvisoryOutcome {
     perf_findings: Vec<PerfFinding>,
     test_quality_findings: Vec<TestQualityFinding>,
     diagnostics: Vec<StageDiagnostic>,
-    usage: UsageSummary,
 }
 
 struct AuditorOutcome {
     bloat_candidates: Vec<BloatCandidate>,
     diagnostics: Vec<StageDiagnostic>,
-    usage: UsageSummary,
 }
 
 enum Stage23Result {
@@ -1155,7 +1151,6 @@ struct Stage23TaskOutput {
     result: Stage23Result,
     had_stage_error: bool,
     diagnostics: Vec<StageDiagnostic>,
-    usage: UsageSummary,
 }
 
 fn analyze_diff(
@@ -1182,6 +1177,18 @@ fn analyze_diff(
         options,
         timeout,
     )
+}
+
+async fn finish_by<T>(
+    deadline: tokio::time::Instant,
+    mut task: tokio::task::JoinHandle<T>,
+) -> Result<Result<T, tokio::task::JoinError>, tokio::time::error::Elapsed> {
+    let result = tokio::time::timeout_at(deadline, &mut task).await;
+    if result.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+    result
 }
 
 pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
@@ -1544,12 +1551,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         None => String::new(),
     };
     let read_ctx = Arc::new(RepoReadContext {
+        usage: runner::UsageLedger::default(),
         repo: repo.clone(),
         base_sha: base_sha.clone(),
         head_sha: head_sha.clone(),
         kagami: kagami.clone(),
     });
-    let mut total_usage = UsageSummary::default();
+
     if !shard_plan.overflow_prod_files.is_empty() {
         had_stage_error = true;
         stage_diagnostics.push(StageDiagnostic::new(
@@ -1712,7 +1720,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             true,
                             Ok(runner::StageOutput {
                                 text: cached_text,
-                                usage: UsageSummary::default(),
                                 budget_exhausted: false,
                                 turn_state: None,
                             }),
@@ -1733,6 +1740,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         .as_millis()
                         .max(5_000) as u64;
                     let cfg = StageConfig {
+                        stage: stage_name,
                         auth,
                         model,
                         service_tier,
@@ -1765,7 +1773,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 shards_completed: 0,
                 had_stage_error: false,
                 diagnostics: Vec::new(),
-                usage: UsageSummary::default(),
                 shard_turn_states: HashMap::new(),
             };
             while let Some(joined) = set.join_next().await {
@@ -1787,7 +1794,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         ));
                     }
                     Ok((shard_id, cache_key, from_cache, Ok(stage_out))) => {
-                        add_usage(&mut out.usage, &stage_out.usage);
                         if let Some(ts) = stage_out.turn_state {
                             out.shard_turn_states.insert(shard_id, ts);
                         }
@@ -1795,11 +1801,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             Ok(parsed) => {
                                 if stage_out.budget_exhausted {
                                     out.had_stage_error = true;
-                                    out.diagnostics.push(StageDiagnostic::with_usage(
+                                    out.diagnostics.push(StageDiagnostic::new(
                                         format!("shard_critic_{shard_id}"),
                                         "error",
                                         "step budget exhausted",
-                                        &stage_out.usage,
                                     ));
                                 } else {
                                     if !from_cache {
@@ -1810,20 +1815,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                         );
                                     }
                                     out.shards_completed += 1;
-                                    if from_cache {
-                                        out.diagnostics.push(StageDiagnostic::new(
-                                            format!("shard_critic_{shard_id}"),
-                                            "ok",
-                                            "reused from stage cache",
-                                        ));
-                                    } else {
-                                        out.diagnostics.push(StageDiagnostic::with_usage(
-                                            format!("shard_critic_{shard_id}"),
-                                            "ok",
-                                            "",
-                                            &stage_out.usage,
-                                        ));
-                                    }
+                                    out.diagnostics.push(StageDiagnostic::new(
+                                        format!("shard_critic_{shard_id}"),
+                                        "ok",
+                                        if from_cache { "reused from stage cache" } else { "" },
+                                    ));
                                 }
                                 for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                     out.candidates.push(ShardCandidate {
@@ -1847,11 +1843,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 } else {
                                     format!("invalid JSON: {e}")
                                 };
-                                out.diagnostics.push(StageDiagnostic::with_usage(
+                                out.diagnostics.push(StageDiagnostic::new(
                                     format!("shard_critic_{shard_id}"),
                                     "error",
                                     msg,
-                                    &stage_out.usage,
                                 ));
                             }
                         }
@@ -1886,7 +1881,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 had_stage_error: false,
                 budget_exhausted_only: false,
                 diagnostics: Vec::new(),
-                usage: UsageSummary::default(),
                 turn_state: None,
             };
             if !xbound_needed {
@@ -1908,7 +1902,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     true,
                     Ok(runner::StageOutput {
                         text: cached_text,
-                        usage: UsageSummary::default(),
                         budget_exhausted: false,
                         turn_state: None,
                     }),
@@ -1943,6 +1936,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     .as_millis()
                     .max(5_000) as u64;
                 let cfg = StageConfig {
+                    stage: "xbound_critic".into(),
                     auth,
                     model,
                     service_tier,
@@ -1972,37 +1966,26 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             };
             match stage_res {
                 Ok(stage_out) => {
-                    add_usage(&mut out.usage, &stage_out.usage);
                     out.turn_state = stage_out.turn_state;
                     match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
                             if stage_out.budget_exhausted {
                                 out.had_stage_error = true;
                                 out.budget_exhausted_only = true;
-                                out.diagnostics.push(StageDiagnostic::with_usage(
+                                out.diagnostics.push(StageDiagnostic::new(
                                     "xbound_critic",
                                     "error",
                                     "step budget exhausted",
-                                    &stage_out.usage,
                                 ));
                             } else {
                                 if !from_cache {
                                     stage_cache.put(&cache_key, "xbound_critic", &stage_out.text);
                                 }
-                                if from_cache {
-                                    out.diagnostics.push(StageDiagnostic::new(
-                                        "xbound_critic",
-                                        "ok",
-                                        "reused from stage cache",
-                                    ));
-                                } else {
-                                    out.diagnostics.push(StageDiagnostic::with_usage(
-                                        "xbound_critic",
-                                        "ok",
-                                        "",
-                                        &stage_out.usage,
-                                    ));
-                                }
+                                out.diagnostics.push(StageDiagnostic::new(
+                                    "xbound_critic",
+                                    "ok",
+                                    if from_cache { "reused from stage cache" } else { "" },
+                                ));
                             }
                             for (idx, c) in parsed.candidates.into_iter().enumerate() {
                                 let norm_f = shard::normalize_repo_path(&c.file);
@@ -2029,11 +2012,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             } else {
                                 format!("invalid JSON: {e}")
                             };
-                            out.diagnostics.push(StageDiagnostic::with_usage(
+                            out.diagnostics.push(StageDiagnostic::new(
                                 "xbound_critic",
                                 "error",
                                 msg,
-                                &stage_out.usage,
                             ));
                         }
                     }
@@ -2068,7 +2050,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 perf_findings: Vec::new(),
                 test_quality_findings: Vec::new(),
                 diagnostics: Vec::new(),
-                usage: UsageSummary::default(),
             };
             let rem_ms = run_deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -2097,6 +2078,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .as_millis()
                 .max(5_000) as u64;
             let cfg = StageConfig {
+                stage: "advisory_critic".into(),
                 auth,
                 model,
                 service_tier,
@@ -2118,14 +2100,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             .await
             {
                 Ok(stage_out) => {
-                    add_usage(&mut out.usage, &stage_out.usage);
                     match serde_json::from_str::<AdvisoryCriticResponse>(extract_json_object(&stage_out.text)) {
                         Ok(parsed) => {
-                            out.diagnostics.push(StageDiagnostic::with_usage(
+                            out.diagnostics.push(StageDiagnostic::new(
                                 "advisory_critic",
                                 "ok",
                                 "",
-                                &stage_out.usage,
                             ));
                             out.doc_findings = parsed
                                 .doc_and_wording_findings
@@ -2149,11 +2129,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 });
                         }
                         Err(e) => {
-                            out.diagnostics.push(StageDiagnostic::with_usage(
+                            out.diagnostics.push(StageDiagnostic::new(
                                 "advisory_critic",
                                 "error",
                                 format!("invalid JSON (fail-open): {e}"),
-                                &stage_out.usage,
                             ));
                         }
                     }
@@ -2182,7 +2161,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let mut out = AuditorOutcome {
                 bloat_candidates: Vec::new(),
                 diagnostics: Vec::new(),
-                usage: UsageSummary::default(),
             };
             let rem_ms = run_deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -2211,6 +2189,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .as_millis()
                 .max(5_000) as u64;
             let cfg = StageConfig {
+                stage: "subtractive_auditor".into(),
                 auth,
                 model,
                 service_tier,
@@ -2232,14 +2211,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             .await
             {
                 Ok(aud_out) => {
-                    add_usage(&mut out.usage, &aud_out.usage);
                     match serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
                         Ok(parsed) => {
-                            out.diagnostics.push(StageDiagnostic::with_usage(
+                            out.diagnostics.push(StageDiagnostic::new(
                                 "subtractive_auditor",
                                 "ok",
                                 "",
-                                &aud_out.usage,
                             ));
                             out.bloat_candidates = parsed
                                 .bloat_candidates
@@ -2257,11 +2234,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 .collect();
                         }
                         Err(e) => {
-                            out.diagnostics.push(StageDiagnostic::with_usage(
+                            out.diagnostics.push(StageDiagnostic::new(
                                 "subtractive_auditor",
                                 "error",
                                 format!("invalid JSON (fail-open): {e}"),
-                                &aud_out.usage,
                             ));
                         }
                     }
@@ -2318,19 +2294,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         .error
                         .clone()
                         .unwrap_or_else(|| "approach challenger error".to_string());
-                    if outcome.usage.stage_calls > 0 {
-                        Some(StageDiagnostic::with_usage("approach", "error", msg, &outcome.usage))
-                    } else {
-                        Some(StageDiagnostic::new("approach", "error", msg))
-                    }
+                    Some(StageDiagnostic::new("approach", "error", msg))
                 } else {
-                    Some(StageDiagnostic::with_usage("approach", "ok", "", &outcome.usage))
+                    Some(StageDiagnostic::new("approach", "ok", ""))
                 };
                 (
                     outcome.findings,
                     outcome.meta,
                     outcome.dropped_log_entries,
-                    outcome.usage,
                     outcome.had_error && approach_mode == ApproachMode::ForceOn,
                     diag,
                 )
@@ -2347,7 +2318,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         ..Default::default()
                     },
                     Vec::new(),
-                    UsageSummary::default(),
                     false,
                     None,
                 )
@@ -2390,7 +2360,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     "error",
                     format!("xbound task join error: {e}"),
                 )],
-                usage: UsageSummary::default(),
                 turn_state: None,
             },
         };
@@ -2402,8 +2371,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         (adv_handle, aud_handle, s1a, s1b)
     };
 
-    add_usage(&mut total_usage, &s1a.usage);
-    add_usage(&mut total_usage, &s1b.usage);
+
 
     if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
         let fb = fallback_backend.take().unwrap();
@@ -2458,7 +2426,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             format!(
                                 "primary backend '{primary_name}' hit 429 rate/usage limit; failed to resolve fallback backend '{}' defaults: {err}",
                                 fb.as_str()
-                            ),
+                        ),
                         ));
                     }
                 }
@@ -2470,7 +2438,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     format!(
                         "primary backend '{primary_name}' hit 429 rate/usage limit; fallback backend '{}' auth unavailable: {err}",
                         fb.as_str()
-                    ),
+                ),
                 ));
             }
         }
@@ -2555,7 +2523,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let prod_added = metrics.prod_lines_added;
 
         stage23_set.spawn(async move {
-            let mut task_usage = UsageSummary::default();
 
             let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
                 Some(sid) if sid < prefixes.len() => (
@@ -2589,7 +2556,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 "error",
                                 format!("falsifier semaphore closed: {e}"),
                             )],
-                            usage: task_usage,
                         };
                     }
                 };
@@ -2611,7 +2577,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 "error",
                                 format!("llm semaphore closed: {e}"),
                             )],
-                            usage: task_usage,
                         };
                     }
                 };
@@ -2628,10 +2593,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             "error",
                             "review deadline exhausted before falsifier",
                         )],
-                        usage: task_usage,
                     };
                 }
                 let fcfg = StageConfig {
+                    stage: format!("falsifier_{cand_idx}"),
                     auth: auth.clone(),
                     model: f_model.clone(),
                     service_tier,
@@ -2688,11 +2653,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             "error",
                             format!("{e:#}"),
                         )],
-                        usage: task_usage,
                     };
                 }
             };
-            add_usage(&mut task_usage, &out.usage);
+
             let mut task_err = out.budget_exhausted;
             let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
                 Ok(p) => p,
@@ -2712,26 +2676,23 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: format!("Invalid falsifier JSON: {e}"),
                         }),
                         had_stage_error: true,
-                        diagnostics: vec![StageDiagnostic::with_usage(
+                        diagnostics: vec![StageDiagnostic::new(
                             format!("falsifier_{cand_idx}"),
                             "error",
                             msg,
-                            &out.usage,
                         )],
-                        usage: task_usage,
                     };
                 }
             };
 
             let mut task_diags = vec![if out.budget_exhausted {
-                StageDiagnostic::with_usage(
+                StageDiagnostic::new(
                     format!("falsifier_{cand_idx}"),
                     "error",
                     "falsifier step budget exhausted",
-                    &out.usage,
                 )
             } else {
-                StageDiagnostic::with_usage(format!("falsifier_{cand_idx}"), "ok", "", &out.usage)
+                StageDiagnostic::new(format!("falsifier_{cand_idx}"), "ok", "")
             }];
 
             match parsed.decision.as_str() {
@@ -2753,7 +2714,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }),
                         had_stage_error: task_err,
                         diagnostics: task_diags,
-                        usage: task_usage,
                     };
                 }
                 other => {
@@ -2772,13 +2732,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             notes: format!("Invalid falsifier decision: {other}"),
                         }),
                         had_stage_error: true,
-                        diagnostics: vec![StageDiagnostic::with_usage(
+                        diagnostics: vec![StageDiagnostic::new(
                             format!("falsifier_{cand_idx}"),
                             "error",
                             msg,
-                            &out.usage,
                         )],
-                        usage: task_usage,
                     };
                 }
             }
@@ -2817,7 +2775,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     }),
                                     had_stage_error: true,
                                     diagnostics: task_diags,
-                                    usage: task_usage,
                                 };
                             }
                         };
@@ -2891,6 +2848,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 && let Ok(_repair_permit) = l_sem.clone().acquire_owned().await
                             {
                                 let repair_cfg = StageConfig {
+                                    stage: format!("falsifier_{cand_idx}"),
                                     auth: auth.clone(),
                                     model: f_model.clone(),
                                     service_tier,
@@ -2929,46 +2887,43 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
                                 )
                                 .await
+                                && let Ok(rep_parsed) = serde_json::from_str::<FalsifierResponse>(
+                                    extract_json_object(&rep_out.text),
+                                ) && rep_parsed.decision == "survived"
+                                    && !rep_parsed.test_patch.trim().is_empty()
                                 {
-                                    add_usage(&mut task_usage, &rep_out.usage);
-                                    if let Ok(rep_parsed) = serde_json::from_str::<FalsifierResponse>(
-                                        extract_json_object(&rep_out.text),
-                                    ) && rep_parsed.decision == "survived"
-                                        && !rep_parsed.test_patch.trim().is_empty()
-                                    {
-                                        let repro_budget2 = run_deadline
-                                            .saturating_duration_since(std::time::Instant::now())
-                                            .saturating_sub(Duration::from_secs(5))
-                                            .min(Duration::from_secs(90));
-                                        if repro_budget2 >= Duration::from_secs(10) {
-                                            let rep_proposal = ReproProposal {
-                                                finding_id: format!("C-{:03}", cand_idx + 1),
-                                                target_file: cand.file.clone(),
-                                                target_lines: cand.lines,
-                                                base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                                test_patch: rep_parsed.test_patch,
-                                            };
-                                            let repo_r2 = repo_c.clone();
-                                            let bsha2 = base_sha_c.clone();
-                                            let hsha2 = head_sha_c.clone();
-                                            let sb_img2 = sandbox_image.clone();
-                                            let kagami_r2 = rctx.kagami.clone();
-                                            if let Ok(o2) = tokio::task::spawn_blocking(move || {
-                                                repro::verify_repro(
-                                                    &repo_r2,
-                                                    &bsha2,
-                                                    &hsha2,
-                                                    &rep_proposal,
-                                                    sandbox,
-                                                    &sb_img2,
-                                                    repro_budget2,
-                                                    Some(&kagami_r2),
-                                                )
-                                            })
-                                            .await
-                                            {
-                                                outcome = o2;
-                                            }
+                                    let repro_budget2 = run_deadline
+                                        .saturating_duration_since(std::time::Instant::now())
+                                        .saturating_sub(Duration::from_secs(5))
+                                        .min(Duration::from_secs(90));
+                                    if repro_budget2 >= Duration::from_secs(10) {
+                                        let rep_proposal = ReproProposal {
+                                            finding_id: format!("C-{:03}", cand_idx + 1),
+                                            target_file: cand.file.clone(),
+                                            target_lines: cand.lines,
+                                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                            test_patch: rep_parsed.test_patch,
+                                        };
+                                        let repo_r2 = repo_c.clone();
+                                        let bsha2 = base_sha_c.clone();
+                                        let hsha2 = head_sha_c.clone();
+                                        let sb_img2 = sandbox_image.clone();
+                                        let kagami_r2 = rctx.kagami.clone();
+                                        if let Ok(o2) = tokio::task::spawn_blocking(move || {
+                                            repro::verify_repro(
+                                                &repo_r2,
+                                                &bsha2,
+                                                &hsha2,
+                                                &rep_proposal,
+                                                sandbox,
+                                                &sb_img2,
+                                                repro_budget2,
+                                                Some(&kagami_r2),
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            outcome = o2;
                                         }
                                     }
                                 }
@@ -3031,7 +2986,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }),
                     had_stage_error: task_err,
                     diagnostics: task_diags,
-                    usage: task_usage,
                 };
             }
 
@@ -3068,7 +3022,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 },
                 had_stage_error: task_err,
                 diagnostics: task_diags,
-                usage: task_usage,
             }
         });
     }
@@ -3099,7 +3052,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let mut new_log_entries = Vec::new();
     for item in stage23_results {
-        add_usage(&mut total_usage, &item.usage);
+
         if item.had_stage_error {
             had_stage_error = true;
         }
@@ -3122,9 +3075,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // so a slow advisory/auditor task never discards a completed Approach Challenger result.
     let opt_deadline = tokio::time::Instant::from_std(run_deadline);
     let (adv_res, aud_res, app_res) = tokio::join!(
-        tokio::time::timeout_at(opt_deadline, adv_handle),
-        tokio::time::timeout_at(opt_deadline, aud_handle),
-        tokio::time::timeout_at(opt_deadline, approach_handle),
+        finish_by(opt_deadline, adv_handle),
+        finish_by(opt_deadline, aud_handle),
+        finish_by(opt_deadline, approach_handle),
     );
     let adv = match adv_res {
         Ok(Ok(v)) => v,
@@ -3137,7 +3090,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 "error",
                 format!("task join error (fail-open): {e}"),
             )],
-            usage: UsageSummary::default(),
         },
         Err(_) => AdvisoryOutcome {
             doc_findings: Vec::new(),
@@ -3148,7 +3100,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 "skipped",
                 "advisory stage did not finish before deadline (fail-open)",
             )],
-            usage: UsageSummary::default(),
         },
     };
     let aud = match aud_res {
@@ -3160,7 +3111,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 "error",
                 format!("task join error (fail-open): {e}"),
             )],
-            usage: UsageSummary::default(),
         },
         Err(_) => AuditorOutcome {
             bloat_candidates: Vec::new(),
@@ -3169,10 +3119,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 "skipped",
                 "auditor stage did not finish before deadline (fail-open)",
             )],
-            usage: UsageSummary::default(),
         },
     };
-    let (approach_findings, approach_meta, approach_dropped_entries, approach_usage, approach_fatal, approach_diag) =
+    let (approach_findings, approach_meta, approach_dropped_entries, approach_fatal, approach_diag) =
         match app_res {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => (
@@ -3183,7 +3132,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     ..Default::default()
                 },
                 Vec::new(),
-                UsageSummary::default(),
                 opts.approach_mode == ApproachMode::ForceOn,
                 Some(StageDiagnostic::new(
                     "approach",
@@ -3199,7 +3147,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     ..Default::default()
                 },
                 Vec::new(),
-                UsageSummary::default(),
                 opts.approach_mode == ApproachMode::ForceOn,
                 Some(StageDiagnostic::new(
                     "approach",
@@ -3209,9 +3156,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             ),
         };
 
-    add_usage(&mut total_usage, &adv.usage);
-    add_usage(&mut total_usage, &aud.usage);
-    add_usage(&mut total_usage, &approach_usage);
+
+
     if approach_fatal {
         had_stage_error = true;
     }
@@ -3220,6 +3166,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if let Some(d) = approach_diag {
         stage_diagnostics.push(d);
     }
+    let total_usage = read_ctx.usage.summarize(&mut stage_diagnostics);
     sort_stage_diagnostics(&mut stage_diagnostics);
     new_log_entries.extend(approach_dropped_entries);
 
@@ -3269,15 +3216,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         coverage,
         usage: total_usage,
     })
-}
-
-fn add_usage(total: &mut UsageSummary, delta: &UsageSummary) {
-    total.input_tokens += delta.input_tokens;
-    total.cached_input_tokens += delta.cached_input_tokens;
-    total.output_tokens += delta.output_tokens;
-    total.total_tokens += delta.total_tokens;
-    total.stage_calls += delta.stage_calls;
-    total.code_mode_calls += delta.code_mode_calls;
 }
 
 #[cfg(test)]
@@ -3668,6 +3606,7 @@ mod tests {
                 total_tokens: 15_750,
                 stage_calls: 1,
                 code_mode_calls: 3,
+                ..Default::default()
             },
         );
         assert_eq!(ok_diag.input_tokens, Some(15_000));
@@ -3979,7 +3918,6 @@ mod tests {
             shards_completed: completed,
             had_stage_error: true,
             diagnostics: vec![StageDiagnostic::new("shard_critic_0", "error", diag_msg)],
-            usage: UsageSummary::default(),
             shard_turn_states: HashMap::new(),
         };
         let empty_s1b = Stage1bOutcome {
@@ -3987,7 +3925,6 @@ mod tests {
             had_stage_error: false,
             budget_exhausted_only: false,
             diagnostics: Vec::new(),
-            usage: UsageSummary::default(),
             turn_state: None,
         };
 
@@ -4014,7 +3951,6 @@ mod tests {
                 "error",
                 "step budget exhausted",
             )],
-            usage: UsageSummary::default(),
             turn_state: None,
         };
         reconcile_xbound_outcome(true, &mut s1b);
@@ -4032,7 +3968,6 @@ mod tests {
                 "error",
                 "step budget exhausted",
             )],
-            usage: UsageSummary::default(),
             turn_state: None,
         };
         reconcile_xbound_outcome(false, &mut s1b_with_shard_err);
@@ -4049,7 +3984,6 @@ mod tests {
                 "error",
                 "connection reset by peer",
             )],
-            usage: UsageSummary::default(),
             turn_state: None,
         };
         reconcile_xbound_outcome(true, &mut s1b_net_err);

@@ -25,7 +25,7 @@ test('normalizeClaudeUsage sums uncached, cache_read, and cache_creation into to
     total_tokens: 10_450,
     input_tokens_details: { cached_tokens: 8_000 },
   });
-  const cacheHitPct = (normalized.input_tokens_details.cached_tokens / normalized.input_tokens) * 100;
+  const cacheHitPct = (normalized.input_tokens_details.cached_tokens! / normalized.input_tokens) * 100;
   expect(cacheHitPct).toBeLessThanOrEqual(100);
   expect(cacheHitPct).toBe(80);
 });
@@ -35,8 +35,9 @@ test('normalizeClaudeUsage handles missing/zero fields safely', () => {
     input_tokens: 0,
     output_tokens: 0,
     total_tokens: 0,
-    input_tokens_details: { cached_tokens: 0 },
+    input_tokens_details: { cached_tokens: null },
   });
+  expect(normalizeClaudeUsage({ input_tokens: 50, cache_read_input_tokens: 0 }).input_tokens_details.cached_tokens).toBe(0);
   expect(normalizeClaudeUsage({ input_tokens: 50, cache_read_input_tokens: 500, output_tokens: 20 })).toEqual({
     input_tokens: 550,
     output_tokens: 20,
@@ -289,6 +290,7 @@ rl.on('line', line => {
       .filter(Boolean)
       .map(line => JSON.parse(line));
     const usageEvt = events.find(e => e.type === 'usage');
+    expect(usageEvt?.cumulative).toBe(true);
     const resultEvt = events.find(e => e.type === 'result');
     expect(usageEvt?.usage).toEqual({
       input_tokens: 500,
@@ -595,4 +597,4 @@ rl.on('line', line => {
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
-});
+}, 30_000);

@@ -121,6 +121,11 @@ pub struct RejectedFinding {
 pub struct UsageSummary {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Inputs for which the provider did not supply a cache counter.
+    #[serde(default)]
+    pub cache_unreported_input_tokens: u64,
+    #[serde(default)]
+    pub interrupted_calls: usize,
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub stage_calls: usize,
@@ -306,10 +311,30 @@ impl StageDiagnostic {
             status: status.into(),
             message: message.into(),
             input_tokens: Some(usage.input_tokens),
-            cached_input_tokens: Some(usage.cached_input_tokens),
+            cached_input_tokens: (usage.cache_unreported_input_tokens == 0).then_some(usage.cached_input_tokens),
             output_tokens: Some(usage.output_tokens),
-            cache_hit_pct: calc_cache_hit_pct(usage.input_tokens, usage.cached_input_tokens),
+            cache_hit_pct: usage.cache_hit_pct(),
         }
+    }
+}
+
+impl UsageSummary {
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        if self.cache_unreported_input_tokens != 0 {
+            return None;
+        }
+        calc_cache_hit_pct(self.input_tokens, self.cached_input_tokens)
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.input_tokens += other.input_tokens;
+        self.cached_input_tokens += other.cached_input_tokens;
+        self.cache_unreported_input_tokens += other.cache_unreported_input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.total_tokens += other.total_tokens;
+        self.stage_calls += other.stage_calls;
+        self.interrupted_calls += other.interrupted_calls;
+        self.code_mode_calls += other.code_mode_calls;
     }
 }
 

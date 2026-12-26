@@ -76,3 +76,38 @@ fn critic_turn_limits_reach_the_right_sidecars() {
         assert_eq!(critics.len(), 3);
     }
 }
+
+#[test]
+fn interrupted_turns_keep_usage_without_guessing_cache_hits() {
+    let repo = fixture();
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *Shard\ Blocking\ Critic*)
+    echo '{"type":"usage","usage":{"inputTokens":100,"inputTokensDetails":{"cachedTokens":50}}}'
+    echo '{"type":"error","message":"interrupted"}'
+    exit 1;;
+  *Subtractive\ Auditor*)
+    echo '{"type":"usage","usage":{"input_tokens":50}}';;
+  *Advisory\ Critic*)
+    echo '{"type":"usage","usage":{"input_tokens":25,"input_tokens_details":{"cached_tokens":0}}}';;
+  *)
+    echo '{"type":"usage","usage":{"input_tokens":10}}'
+    echo '{"type":"usage","cumulative":true,"usage":{"input_tokens":80,"input_tokens_details":{"cached_tokens":30}}}';;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+"#).unwrap();
+    let report = review(&repo, &[], 3);
+    let usage = &report["usage"];
+    assert_eq!(usage["interrupted_calls"], 2);
+    assert_eq!(usage["input_tokens"], 355);
+    assert_eq!(usage["cached_input_tokens"], 130);
+    assert_eq!(usage["cache_unreported_input_tokens"], 50);
+    let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
+    let stage = |name: &str| rows.iter().find(|d| d["stage"] == name).unwrap();
+    assert_eq!(stage("shard_critic_0")["status"], "error");
+    assert_eq!(stage("shard_critic_0")["cache_hit_pct"], 50.0);
+    assert_eq!(stage("advisory_critic")["cache_hit_pct"], 0.0);
+    assert!(stage("subtractive_auditor").get("cached_input_tokens").is_none());
+    assert!(stage("subtractive_auditor").get("cache_hit_pct").is_none());
+}

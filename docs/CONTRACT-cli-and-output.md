@@ -199,13 +199,13 @@ Repository config cannot set the API base URL or the Claude executable.
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
 | `3` | Infrastructure, static gate, provider or evidence analysis failure. |
 
-## 3. JSON Output Schema (`v0.9`)
+## 3. JSON Output Schema (`v0.10`)
 
 This schema and its verdict rules apply to `kantei run`.
 
 ```json
 {
-  "schema_version": "0.9",
+  "schema_version": "0.10",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -297,6 +297,16 @@ This schema and its verdict rules apply to `kantei run`.
       "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
     }
   ],
+  "usage": {
+    "input_tokens": 12000,
+    "cached_input_tokens": 9600,
+    "cache_unreported_input_tokens": 0,
+    "interrupted_calls": 0,
+    "output_tokens": 450,
+    "total_tokens": 12450,
+    "stage_calls": 1,
+    "code_mode_calls": 2
+  },
   "coverage": {
     "shards_total": 1,
     "shards_completed": 1,
@@ -317,6 +327,14 @@ This schema and its verdict rules apply to `kantei run`.
   }
 }
 ```
+
+The `usage` totals include reported turns from interrupted calls.
+`interrupted_calls` counts sidecars that started but returned no result.
+`cached_input_tokens` counts known hits only. If the provider omits
+cache counters, `cache_unreported_input_tokens` records the corresponding
+input volume and the overall hit rate is unknown. Such stage rows omit
+both cache fields. An explicit zero is a measured miss. Checkpoint reuse
+is a separate diagnostic and does not consume model tokens.
 
 ## 4. Finding & Proof Invariants
 

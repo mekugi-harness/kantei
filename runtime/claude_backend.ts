@@ -31,7 +31,7 @@ export interface NormalizedUsage {
   output_tokens: number;
   total_tokens: number;
   input_tokens_details: {
-    cached_tokens: number;
+    cached_tokens: number | null;
   };
 }
 
@@ -51,7 +51,7 @@ export function normalizeClaudeUsage(usage: AnthropicUsageLike | undefined | nul
     output_tokens: output,
     total_tokens: totalInput + output,
     input_tokens_details: {
-      cached_tokens: cacheRead,
+      cached_tokens: usage?.cache_read_input_tokens == null ? null : cacheRead,
     },
   };
 }
@@ -298,11 +298,18 @@ export async function runClaudeBackend(
   queryAbort.signal.addEventListener('abort', closeOnAbort, { once: true });
 
   let resultMessage: SDKResultMessage | undefined;
+  const meteredMessages = new Set<string>();
 
   try {
     for await (const msg of q) {
       if (msg.type === 'assistant') {
         budgetGuard.recordAssistantMessage(msg.message?.id, msg.message?.content);
+        // SDK assistant blocks can repeat the same message's counters.
+        const { id, usage } = msg.message;
+        if (id && usage && !meteredMessages.has(id)) {
+          meteredMessages.add(id);
+          ctx.emit({ type: 'usage', usage: normalizeClaudeUsage(usage) });
+        }
         const text = extractTextFromAssistantBlocks(msg.message?.content);
         if (text) lastAssistantText = text;
       } else if (msg.type === 'result') {
@@ -320,11 +327,14 @@ export async function runClaudeBackend(
   }
 
   const steps = resultMessage.num_turns || budgetGuard.assistantTurnCount() || 1;
-  ctx.emit({
-    type: 'usage',
-    step: steps,
-    usage: normalizeClaudeUsage(resultMessage.usage),
-  });
+  if (resultMessage.usage) {
+    ctx.emit({
+      type: 'usage',
+      step: steps,
+      cumulative: true,
+      usage: normalizeClaudeUsage(resultMessage.usage),
+    });
+  }
 
   if (resultMessage.subtype === 'success') {
     if (resultMessage.is_error) {

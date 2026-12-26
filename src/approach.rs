@@ -10,7 +10,7 @@ use crate::pipeline::extract_json_object;
 use crate::runner::{self, RepoReadContext, StageConfig, ToolProfile};
 use crate::types::{
     ApproachCurrentCost, ApproachEstimatedReduction, ApproachFinding, ApproachMeta,
-    ApproachProposedAlternative, ApproachSteelmanDefense, DecisionEntry, UsageSummary,
+    ApproachProposedAlternative, ApproachSteelmanDefense, DecisionEntry,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -345,7 +345,6 @@ pub struct ApproachOutcome {
     pub findings: Vec<ApproachFinding>,
     pub meta: ApproachMeta,
     pub dropped_log_entries: Vec<DecisionEntry>,
-    pub usage: UsageSummary,
     pub had_error: bool,
 }
 
@@ -884,7 +883,6 @@ pub async fn run_approach_pipeline(
     budget: ApproachBudget,
     llm_sem: Arc<tokio::sync::Semaphore>,
 ) -> ApproachOutcome {
-    let mut total_usage = UsageSummary::default();
     let approach_deadline =
         overall_deadline.min(Instant::now() + Duration::from_secs(budget.total_cap_secs));
 
@@ -904,7 +902,6 @@ pub async fn run_approach_pipeline(
         approach_deadline,
         budget,
         llm_sem,
-        &mut total_usage,
     )
     .await;
 
@@ -927,7 +924,6 @@ pub async fn run_approach_pipeline(
                     error: if had_err { Some(errors.join("; ")) } else { None },
                 },
                 dropped_log_entries,
-                usage: total_usage,
                 had_error: had_err,
             }
         }
@@ -942,7 +938,6 @@ pub async fn run_approach_pipeline(
                 error: Some(format!("{err:#}")),
             },
             dropped_log_entries: Vec::new(),
-            usage: total_usage,
             had_error: true,
         },
     }
@@ -965,7 +960,6 @@ async fn run_approach_inner(
     approach_deadline: Instant,
     budget: ApproachBudget,
     llm_sem: Arc<tokio::sync::Semaphore>,
-    total_usage: &mut UsageSummary,
 ) -> Result<(Vec<ApproachFinding>, usize, usize, Vec<DecisionEntry>, Vec<String>)> {
     let mut packet = build_context_packet(
         &read_ctx.repo,
@@ -988,6 +982,7 @@ async fn run_approach_inner(
     }
     let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
     let stage_a_cfg = StageConfig {
+        stage: "approach".into(),
         auth: auth.clone(),
         model: model.to_string(),
         service_tier,
@@ -1017,7 +1012,6 @@ async fn run_approach_inner(
         .await
         .context("Approach Challenger Stage A failed")?
     };
-    add_usage(total_usage, &stage_a_out.usage);
     let mut errors: Vec<String> = Vec::new();
     if stage_a_out.budget_exhausted {
         errors.push(format!(
@@ -1037,7 +1031,7 @@ async fn run_approach_inner(
 
     // Stage B: Parallel per-candidate Steelman / Falsifier with FULL read-only Code Mode (including git_diff)
     let schema_b_str = serde_json::to_string(&stage_b_schema())?;
-    let mut handles = Vec::new();
+    let mut handles = tokio::task::JoinSet::new();
     for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
         let rem_ms = approach_deadline
             .saturating_duration_since(Instant::now())
@@ -1049,6 +1043,7 @@ async fn run_approach_inner(
             break;
         }
         let cfg_b = StageConfig {
+            stage: "approach".into(),
             auth: auth.clone(),
             model: model.to_string(),
             service_tier,
@@ -1063,7 +1058,7 @@ async fn run_approach_inner(
         let cand_json = serde_json::to_string_pretty(&cand)?;
         let head_sha = read_ctx.head_sha.clone();
         let sem_b = Arc::clone(&llm_sem);
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let _permit = match sem_b.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => return (idx, cand, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
@@ -1084,7 +1079,7 @@ async fn run_approach_inner(
             )
             .await;
             (idx, cand, out)
-        }));
+        });
     }
 
     let mut findings = Vec::new();
@@ -1092,15 +1087,19 @@ async fn run_approach_inner(
     let mut candidates_dropped = 0;
     let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
 
-    for handle in handles {
-        let (idx, cand, res) = match handle.await {
-            Ok(triple) => triple,
+    // Dropping the group on deadline also cancels its outstanding sidecars.
+    let mut results = Vec::new();
+    while let Some(result) = handles.join_next().await {
+        match result {
+            Ok(triple) => results.push(triple),
             Err(e) => {
                 errors.push(format!("Stage B task panicked/cancelled: {e}"));
                 candidates_dropped += 1;
-                continue;
             }
-        };
+        }
+    }
+    results.sort_by_key(|(idx, _, _)| *idx);
+    for (idx, cand, res) in results {
         let out = match res {
             Ok(o) => o,
             Err(e) => {
@@ -1109,7 +1108,6 @@ async fn run_approach_inner(
                 continue;
             }
         };
-        add_usage(total_usage, &out.usage);
         if out.budget_exhausted {
             errors.push(format!(
                 "Stage B candidate #{idx} exhausted step budget ({} steps)",
@@ -1156,15 +1154,6 @@ async fn run_approach_inner(
         dropped_log_entries,
         errors,
     ))
-}
-
-fn add_usage(total: &mut UsageSummary, delta: &UsageSummary) {
-    total.input_tokens += delta.input_tokens;
-    total.cached_input_tokens += delta.cached_input_tokens;
-    total.output_tokens += delta.output_tokens;
-    total.total_tokens += delta.total_tokens;
-    total.stage_calls += delta.stage_calls;
-    total.code_mode_calls += delta.code_mode_calls;
 }
 
 #[cfg(test)]
