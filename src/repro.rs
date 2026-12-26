@@ -279,7 +279,7 @@ pub fn verify_repro(
         }
         let base_container = container_name(run_id, &proposal.finding_id, "base");
         let base_res = run_test_command(base_guard.path(), base_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
-        if base_res.exit_code == 0 {
+        if base_res.exit_code == 0 && !base_res.infra_or_compile_error {
             "passed on base".to_string()
         } else if base_res.infra_or_compile_error && !base_res.infra_error {
             if let Some(status) = classify_base_inapplicability(
@@ -970,7 +970,9 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
             let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let excerpt = combined.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             let lower = combined.to_ascii_lowercase();
+            let is_go_test = cmd_str.split("&&").any(|part| part.trim_start().starts_with("go test "));
             let compile_error = lower.contains("could not compile")
+                || (is_go_test && lower.contains("[setup failed]"))
                 || lower.contains("build failed")
                 || lower.contains("syntaxerror:")
                 || lower.contains("cannot find module")
@@ -1000,7 +1002,9 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
                         || lower.contains("error: test failed")));
             let cargo_non_test_failure =
                 is_cargo_test && code != 0 && !compile_error && !cargo_has_test_failure_evidence;
-            let no_tests_executed = lower.contains("no tests ran")
+            let no_tests_executed = (is_go_test && (lower.contains("[no tests to run]") || lower.contains("[no test files]")))
+                || (is_cargo_test && code == 0 && !has_nonzero_cargo_running(&lower))
+                || lower.contains("no tests ran")
                 || lower.contains("collected 0 items")
                 || lower.contains("ran 0 tests")
                 || lower.contains("no test files found");
@@ -1474,6 +1478,17 @@ new file mode 100644
         assert!(compile_err.infra_or_compile_error);
         assert!(!compile_err.infra_error, "cargo compile error must not be infra_error");
 
+        for (stdout, expected) in [
+            ("running 0 tests", ReproFailureKind::NoTestsExecuted),
+            ("running 0 tests\\nrunning 1 test", ReproFailureKind::Other),
+        ] {
+            let result = run_test_command(
+                &dir, None, &format!("printf '{stdout}' # cargo test -p demo repro"),
+                SandboxMode::Worktree, "", Duration::from_secs(10), "cargo-filter",
+            );
+            assert_eq!(result.failure_kind, expected);
+        }
+
         // Genuine failing cargo test exit 101 is NOT infra_error and NOT compile_error
         let real_fail = run_test_command(
             &dir,
@@ -1707,28 +1722,33 @@ new file mode 100644
             "+import \"testing\"\n",
             "+func TestReproCompileErr(t *testing.T) { undefinedSymbol() }\n",
         );
-        let outcome = verify_repro(
-            &repo,
-            &base_sha,
-            &head_sha,
-            &ReproProposal {
-                finding_id: "C-001".to_string(),
-                target_file: "src/math.go".to_string(),
-                target_lines: [2, 2],
-                base_target_file: None,
-                test_patch: bad_compile_patch.to_string(),
-            },
-            SandboxMode::Worktree,
-            "",
-            Duration::from_secs(30),
-            None,
-        );
-        assert!(!outcome.verified);
-        assert!(!outcome.infra_error, "compile error must not set infra_error");
-        assert_eq!(outcome.failure_kind, ReproFailureKind::CompileError);
-        let reason = outcome.failure_reason.unwrap_or_default();
-        assert!(reason.starts_with("repro failed to compile on head"), "reason={reason}");
-        assert!(!outcome.evidence.is_empty(), "compile excerpt must be preserved");
+        for test_patch in [
+            bad_compile_patch.to_string(),
+            bad_compile_patch.replace("undefinedSymbol() }", ""),
+        ] {
+            let outcome = verify_repro(
+                &repo,
+                &base_sha,
+                &head_sha,
+                &ReproProposal {
+                    finding_id: "C-001".to_string(),
+                    target_file: "src/math.go".to_string(),
+                    target_lines: [2, 2],
+                    base_target_file: None,
+                    test_patch,
+                },
+                SandboxMode::Worktree,
+                "",
+                Duration::from_secs(30),
+                None,
+            );
+            assert!(!outcome.verified);
+            assert!(!outcome.infra_error, "compile error must not set infra_error");
+            assert_eq!(outcome.failure_kind, ReproFailureKind::CompileError);
+            let reason = outcome.failure_reason.unwrap_or_default();
+            assert!(reason.starts_with("repro failed to compile on head"), "reason={reason}");
+            assert!(!outcome.evidence.is_empty(), "compile excerpt must be preserved");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
