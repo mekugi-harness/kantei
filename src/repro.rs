@@ -370,7 +370,8 @@ pub(crate) fn classify_base_inapplicability(
         .base_target_file
         .as_deref()
         .unwrap_or(&proposal.target_file);
-    if !file_exists_at_ref(repo, base_sha, base_check_file) {
+    // A successful empty lookup means absence; a failed lookup proves nothing.
+    if crate::git::tree_entry(repo, base_sha, base_check_file).ok()?.is_empty() {
         return Some(format!(
             "inapplicable_new_code (target file absent on base; {context_label})"
         ));
@@ -387,10 +388,6 @@ pub(crate) fn classify_base_inapplicability(
         )),
         TargetSymbolNewness::ExistedOnBase { .. } | TargetSymbolNewness::Unknown => None,
     }
-}
-
-fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
-    Command::new("git").arg("-C").arg(repo).args(["cat-file", "-e", &format!("{git_ref}:{path}")]).status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn sanitize_id(id: &str) -> String {
@@ -1196,6 +1193,10 @@ new file mode 100644
             "evidence={}",
             outcome.evidence
         );
+
+        assert!(classify_base_inapplicability(
+            &dir, "nonexistent-revision", &new_sym_proposal, Some(&kagami), "base lookup",
+        ).is_none(), "failed Git lookup must not count as new code");
 
         let missing_package = ReproProposal {
             test_patch: patch.replace("./math.js", "missing-fixture-dependency"),
