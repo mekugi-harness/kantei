@@ -1814,42 +1814,41 @@ new file mode 100644
         git(&["config", "user.email", "test@kantei.local"]);
         git(&["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join(".gitignore"), ".worktrees/\n").unwrap();
-        std::fs::write(repo.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
-        std::fs::write(repo.join("src/math.go"), "package src\nfunc Slow() bool { return true }\n").unwrap();
+        // Use the interpreter so a cold Go race build can't consume the
+        // deadline before the test even starts.
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        std::fs::write(repo.join("src/math.js"), "export const ok = true;\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "base"]);
         let base_sha = git(&["rev-parse", "HEAD"]);
-        std::fs::write(repo.join("src/math.go"), "package src\nfunc Slow() bool { return false }\n").unwrap();
+        std::fs::write(repo.join("src/math.js"), "export const ok = false;\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "head"]);
         let head_sha = git(&["rev-parse", "HEAD"]);
 
         let slow_fail_patch = concat!(
-            "diff --git a/src/math_test.go b/src/math_test.go\n",
-            "new file mode 100644\n",
             "--- /dev/null\n",
-            "+++ b/src/math_test.go\n",
-            "@@ -0,0 +1,4 @@\n",
-            "+package src\n",
-            "+import (\"testing\"; \"time\")\n",
-            "+func TestReproSlow(t *testing.T) { time.Sleep(2500 * time.Millisecond); if !Slow() { t.Fatal(\"boom\") } }\n",
-            "+\n",
+            "+++ b/src/math.test.js\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+import { expect, test } from 'bun:test';\n",
+            "+import { ok } from './math.js';\n",
+            "+test('result', async () => { await Bun.sleep(1100); expect(ok).toBe(true); });\n",
         );
-        // With timeout=7s, head takes ~2.5-3s (<5s left), so base would overrun if started.
+        // Head leaves <5s for base, too little to start a second command.
         let outcome = verify_repro(
             &repo,
             &base_sha,
             &head_sha,
             &ReproProposal {
                 finding_id: "C-DEADLINE".to_string(),
-                target_file: "src/math.go".to_string(),
-                target_lines: [2, 2],
+                target_file: "src/math.js".to_string(),
+                target_lines: [1, 1],
                 base_target_file: None,
                 test_patch: slow_fail_patch.to_string(),
             },
             SandboxMode::Worktree,
             "",
-            Duration::from_secs(7),
+            Duration::from_secs(6),
             None,
         );
         assert!(!outcome.verified);
@@ -1859,27 +1858,24 @@ new file mode 100644
         assert!(reason.contains("before base verification"), "reason={reason}");
 
         // 3. New-code repro with <5s remaining still succeeds via base patch non-applicability
-        std::fs::write(
-            repo.join("src/new_only.go"),
-            "package src\nfunc NewOnly() bool { return false }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            repo.join("src/new_only_test.go"),
-            "package src\n",
-        )
-        .unwrap();
+        std::fs::write(repo.join("src/new_only.js"), "export const ok = false;\n").unwrap();
+        std::fs::write(repo.join("src/cases.json"), "[]\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "add new_only"]);
         let head_new_sha = git(&["rev-parse", "HEAD"]);
         let new_only_patch = concat!(
-            "diff --git a/src/new_only_test.go b/src/new_only_test.go\n",
-            "--- a/src/new_only_test.go\n",
-            "+++ b/src/new_only_test.go\n",
-            "@@ -1,1 +1,3 @@\n",
-            " package src\n",
-            "+import (\"testing\"; \"time\")\n",
-            "+func TestReproNewOnly(t *testing.T) { time.Sleep(2500 * time.Millisecond); if !NewOnly() { t.Fatal(\"boom\") } }\n",
+            "--- a/src/cases.json\n",
+            "+++ b/src/cases.json\n",
+            "@@ -1 +1 @@\n",
+            "-[]\n",
+            "+[true]\n",
+            "--- /dev/null\n",
+            "+++ b/src/new_only.test.js\n",
+            "@@ -0,0 +1,4 @@\n",
+            "+import { expect, test } from 'bun:test';\n",
+            "+import { ok } from './new_only.js';\n",
+            "+import cases from './cases.json';\n",
+            "+test('result', async () => { await Bun.sleep(1100); expect(ok).toBe(cases[0]); });\n",
         );
         let new_code_outcome = verify_repro(
             &repo,
@@ -1887,14 +1883,14 @@ new file mode 100644
             &head_new_sha,
             &ReproProposal {
                 finding_id: "C-NEWCODE".to_string(),
-                target_file: "src/new_only.go".to_string(),
-                target_lines: [2, 2],
+                target_file: "src/new_only.js".to_string(),
+                target_lines: [1, 1],
                 base_target_file: None,
                 test_patch: new_only_patch.to_string(),
             },
             SandboxMode::Worktree,
             "",
-            Duration::from_secs(7),
+            Duration::from_secs(6),
             None,
         );
         assert!(
