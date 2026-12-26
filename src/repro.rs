@@ -1762,7 +1762,8 @@ new file mode 100644
         let nested_forced = run_test_command(
             &dir,
             None,
-            "sh -c 'trap \"\" TERM; while true; do sleep 1; done'",
+            // An explicit wait keeps the outer shell from exec'ing the child.
+            "sh -c 'trap \"\" TERM; while true; do sleep 1; done' & wait",
             SandboxMode::Worktree,
             "",
             Duration::from_secs(5),
