@@ -11,11 +11,16 @@ use std::process::Command;
 fn fixture(lines: usize) -> TempRepo {
     let repo = TempRepo::new("review");
     let dir = repo.path();
-    write_files(dir, &[(".kantei.toml", "[diff]\nmax_shard_bytes = 16384\n")]);
-    run_git(dir, &["add", ".kantei.toml"]);
+    write_files(dir, &[
+        (".kantei.toml", "[diff]\nmax_shard_bytes = 16384\n"),
+        ("one.rs", "pub fn total() -> u32 { 0 }\n"),
+        ("driver.rs", "mod one;\nfn main() { println!(\"{}\", one::total()); }\n"),
+    ]);
+    run_git(dir, &["add", ".kantei.toml", "one.rs", "driver.rs"]);
     run_git(dir, &["commit", "-m", "base"]);
     let body = (0..lines).map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n")).collect::<String>();
-    write_files(dir, &[("one.rs", &body), ("two.rs", &body)]);
+    let changed = format!("pub fn total() -> u32 {{ {lines} }}\n{body}");
+    write_files(dir, &[("one.rs", &changed), ("two.rs", &body)]);
     run_git(dir, &["add", "one.rs", "two.rs"]);
     run_git(dir, &["commit", "-m", "head"]);
 
@@ -70,6 +75,8 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     assert_eq!(inputs.len(), 3);
     let common = &inputs["BLOCKING"];
     assert!(common.contains("EXPECTED_RESULT_79"));
+    // This caller is unchanged, so it can only arrive through graph evidence.
+    assert!(common.contains("driver.rs"));
     assert!(!common.contains("Retain legacy batch semantics"));
     assert!(inputs["ADVISORY"].starts_with(common));
     assert!(inputs["AUDITOR"].starts_with(common));

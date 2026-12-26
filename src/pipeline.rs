@@ -1634,12 +1634,21 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
+    let boundaries = kagami_boundaries.as_ref().as_ref();
     let xbound_needed = shards_total >= 2
         || shard_plan.has_schema_or_protocol_changes
-        || kagami_boundaries
-            .as_ref()
-            .as_ref()
-            .is_some_and(|b| b.symbols_with_bridges > 0);
+        || boundaries.is_some_and(|b| b.symbols_with_bridges > 0);
+    // When the separate boundary pass is unnecessary, give its caller
+    // evidence to the sole shard instead of losing unchanged entry points.
+    if !xbound_needed
+        && let [prefix] = shard_prefixes.as_mut_slice()
+        && let Some(map) = boundaries
+            .filter(|b| b.symbols_with_external_callers > 0)
+            .and_then(|b| b.format_xbound_summary(XBOUND_BOUNDARY_SUMMARY_MAX_BYTES))
+    {
+        prefix.push_str("\n\n");
+        prefix.push_str(&map);
+    }
     let shard_map_summary = shard_plan
         .shards
         .iter()
@@ -1652,7 +1661,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &head_sha,
         &file_manifest,
         &shard_map_summary,
-        kagami_boundaries.as_ref().as_ref(),
+        boundaries,
         &xbound_diff_preview,
     );
 
