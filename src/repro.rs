@@ -73,13 +73,7 @@ fn acquire_repro_worktree(
         create_detached_worktree(repo, &path, sha).map(ReproWorktree::Ephemeral)
     } else {
         let kind = format!("repro-{side}");
-        crate::worktree_pool::acquire_slot(
-            repo,
-            &kind,
-            sha,
-            crate::worktree_pool::CleanMode::RemoveIgnored,
-        )
-        .map(ReproWorktree::Pooled)
+        crate::worktree_pool::acquire_slot(repo, &kind, sha).map(ReproWorktree::Pooled)
     }
 }
 
@@ -1219,6 +1213,13 @@ new file mode 100644
             "passing repro test must NOT verify even when unrelated suite test fails: {:?}",
             passing_outcome
         );
+
+        let worktrees = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+        for side in ["head", "base"] {
+            let slot = dir.join(format!(".worktrees/kantei-repro-{side}-slot-0"));
+            assert!(!slot.try_exists().unwrap(), "left behind: {}", slot.display());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -188,7 +188,17 @@ routes = ["/"]
   `--staged` or `--working-tree`, `plan`, `evidence`, and `run` create
   unreferenced Git objects using a temporary index. Git applies its
   usual clean filters when staging working files.
-- **Isolated repro, UI & static-gate execution:** Local runs reuse locked git worktree slots (under `./.worktrees/` when gitignored, else `$XDG_CACHE_HOME/kantei/worktrees/`): repro slots wipe untracked and ignored files (`git clean -fdx`) between runs while keeping stable paths for external caches, whereas static-gate and UI slots preserve gitignored build/dependency caches (`git clean -fd`). In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`), repro verification and static gates run in ephemeral `--network none` Docker containers (UI audits always launch locally on the host). Passing static-gate results are cached per `head_sha` and `PATH` for 30 minutes (`--no-cache` bypasses), and Stage 0 runs on its own preflight budget without draining the post-preflight LLM review budget.
+- **Isolated repro, UI & static-gate execution:** Local runs use locked
+  worktree paths under `./.worktrees/` when gitignored, otherwise under
+  `$XDG_CACHE_HOME/kantei/worktrees/`. Kantei removes each checkout and
+  its Git registration before unlocking the path. External caches and
+  symlink targets survive; files inside the checkout do not.
+  In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
+  repro verification and static gates run in ephemeral `--network none`
+  Docker containers. UI audits always run on the host. Passing static
+  gates are cached per `head_sha` and `PATH` for 30 minutes unless you use
+  `--no-cache`. Stage 0 has a separate preflight budget and does not
+  consume the LLM review budget.
 - **Not a style linter or auto-merger:** Formatting, lint rules, and merge decisions stay outside the LLM review stages.
 
 ## Development Workflow

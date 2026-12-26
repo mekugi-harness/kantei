@@ -3,7 +3,7 @@ use crate::git::{self, ChangedFile};
 use crate::repro::{self, SandboxMode};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::types::{BlockingFinding, FindingProof, StaticCheckResult, StaticGateReport};
-use crate::worktree_pool::{self, CleanMode, WorktreeLease};
+use crate::worktree_pool::{self, WorktreeLease};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -287,7 +287,7 @@ pub fn run_static_gates(
         create_self_contained_checkout(&repo_canon, &wt_path, head_sha)
             .map(GateCheckout::SelfContained)
     } else {
-        worktree_pool::acquire_slot(&repo_canon, "gates", head_sha, CleanMode::KeepIgnored)
+        worktree_pool::acquire_slot(&repo_canon, "gates", head_sha)
             .map(GateCheckout::Pooled)
     } {
         Ok(g) => g,
@@ -520,6 +520,8 @@ mod tests {
             let out = Command::new("git")
                 .arg("-C")
                 .arg(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
                 .unwrap();
@@ -650,8 +652,7 @@ mod tests {
         assert_eq!(bf.proof.proof_type, "static_gate");
         assert!(bf.proof.verified);
         assert!(bf.proof.evidence.contains("boom"));
-        // Reusable worktree slot is retained under .worktrees for cache locality.
-        assert!(repo.join(".worktrees").join("kantei-gates-slot-0").is_dir());
+        assert!(!repo.join(".worktrees/kantei-gates-slot-0").try_exists().unwrap());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

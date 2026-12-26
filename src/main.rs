@@ -184,7 +184,7 @@ enum ReproArg {
 enum SandboxArg {
     /// Use container mode in CI (CI=true/1) and isolated git worktrees locally
     Auto,
-    /// Run reproduction tests and static gates in reusable locked git worktrees (under ./.worktrees when gitignored, else the kantei cache dir)
+    /// Run reproduction tests and static gates in disposable locked git worktrees (under ./.worktrees when gitignored, else the kantei cache dir)
     Worktree,
     /// Run reproduction tests inside a network-isolated Docker container
     Container,

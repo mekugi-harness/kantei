@@ -17,25 +17,6 @@ const GIT_LOCAL_ENV_VARS: &[&str] = &[
     "GIT_PREFIX",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CleanMode {
-    /// Remove untracked non-ignored files (`git clean -fd`), retaining gitignored
-    /// caches such as `node_modules/`, `target/`, and `.venv/`.
-    KeepIgnored,
-    /// Remove all untracked and ignored files (`git clean -fdx`) while keeping the
-    /// worktree slot path stable for external path-keyed caches.
-    RemoveIgnored,
-}
-
-impl CleanMode {
-    fn clean_flag(self) -> &'static str {
-        match self {
-            CleanMode::KeepIgnored => "-fd",
-            CleanMode::RemoveIgnored => "-fdx",
-        }
-    }
-}
-
 struct SlotLock(File);
 
 impl Drop for SlotLock {
@@ -49,7 +30,6 @@ impl Drop for SlotLock {
 pub struct WorktreeLease {
     repo: PathBuf,
     path: PathBuf,
-    clean_mode: CleanMode,
     lock: Option<SlotLock>,
 }
 
@@ -61,40 +41,36 @@ impl WorktreeLease {
 
 impl Drop for WorktreeLease {
     fn drop(&mut self) {
-        let is_symlink = self
-            .path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink());
-        if is_symlink {
-            let _ = std::fs::remove_file(&self.path);
-            return;
+        if let Err(err) = remove_checkout(&self.repo, &self.path) {
+            eprintln!(
+                "kantei: cannot remove worktree {}: {err:#}",
+                self.path.display()
+            );
         }
-        let points_to_repo = self
-            .path
-            .canonicalize()
-            .ok()
-            .zip(self.repo.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b);
-        if points_to_repo {
-            return;
-        }
-        if self.lock.is_none() {
-            let _ = git_cmd(&self.repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path)
-                .output();
-            if self.path.exists() {
-                let _ = std::fs::remove_dir_all(&self.path);
-            }
-        } else if self.path.exists() {
-            // Leave the slot spotless for the next run according to its clean policy.
-            let _ = git_cmd(&self.path).args(["reset", "--hard", "HEAD"]).output();
-            let _ = git_cmd(&self.path)
-                .args(["clean", self.clean_mode.clean_flag()])
-                .output();
-        }
-        // The slot lock drops after cleanup, including on early returns.
+        drop(self.lock.take());
     }
+}
+
+fn remove_checkout(repo: &Path, path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        std::fs::remove_file(path)?;
+        return Ok(());
+    }
+    if path.canonicalize().is_ok_and(|p| p == repo) {
+        bail!("refusing to remove the repository root");
+    }
+    let out = git_cmd(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(path)
+        .output()
+        .context("spawn git worktree remove")?;
+    if !out.status.success() && path.join(".git").exists() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if path.try_exists()? {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
 }
 
 fn git_cmd(dir: &Path) -> Command {
@@ -125,77 +101,17 @@ fn resolve_pool_root(repo: &Path) -> Option<PathBuf> {
     Some(cache_root.join("worktrees").join(repo_hash))
 }
 
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let out = git_cmd(dir)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(raw);
-    Some(p.canonicalize().unwrap_or(p))
-}
-
-fn is_valid_worktree_of(repo: &Path, slot_path: &Path) -> bool {
-    let Ok(meta) = slot_path.symlink_metadata() else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    if slot_path
-        .canonicalize()
-        .ok()
-        .zip(repo.canonicalize().ok())
-        .is_some_and(|(a, b)| a == b)
-    {
-        return false;
-    }
-    if !slot_path.join(".git").exists() {
-        return false;
-    }
-    let Some(repo_common) = git_common_dir(repo) else {
-        return false;
-    };
-    let Some(slot_common) = git_common_dir(slot_path) else {
-        return false;
-    };
-    repo_common == slot_common
-}
-
-fn reset_worktree_to_sha(slot_path: &Path, sha: &str, clean_mode: CleanMode) -> Result<()> {
-    let checkout = git_cmd(slot_path)
-        .args(["-c", "core.hooksPath=/dev/null", "checkout", "--force", "--detach", sha])
-        .output()
-        .context("spawn git checkout --detach in reusable worktree")?;
-    if !checkout.status.success() {
-        bail!("{}", String::from_utf8_lossy(&checkout.stderr).trim());
-    }
-    let reset = git_cmd(slot_path)
-        .args(["reset", "--hard", sha])
-        .output()
-        .context("spawn git reset --hard in reusable worktree")?;
-    if !reset.status.success() {
-        bail!("{}", String::from_utf8_lossy(&reset.stderr).trim());
-    }
-    let clean = git_cmd(slot_path)
-        .args(["clean", clean_mode.clean_flag()])
-        .output()
-        .context("spawn git clean in reusable worktree")?;
-    if !clean.status.success() {
-        bail!("{}", String::from_utf8_lossy(&clean.stderr).trim());
-    }
-    Ok(())
-}
-
 fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str) -> Result<()> {
+    // Replace a missing checkout's stale registration without pruning other worktrees.
     let out = git_cmd(repo)
-        .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            "--force",
+        ])
         .arg(wt_path)
         .arg(sha)
         .output()
@@ -206,53 +122,20 @@ fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str) -> Result
     Ok(())
 }
 
-fn prepare_reusable_worktree(
-    repo: &Path,
-    slot_path: &Path,
-    sha: &str,
-    clean_mode: CleanMode,
-) -> Result<()> {
-    if is_valid_worktree_of(repo, slot_path)
-        && reset_worktree_to_sha(slot_path, sha, clean_mode).is_ok()
-    {
-        return Ok(());
-    }
-    if let Ok(meta) = slot_path.symlink_metadata() {
-        if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(slot_path);
-        } else {
-            let _ = git_cmd(repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(slot_path)
-                .output();
-            if slot_path.exists() {
-                let _ = std::fs::remove_dir_all(slot_path);
-            }
-        }
-    }
-    let _ = git_cmd(repo).args(["worktree", "prune"]).output();
-    create_detached_worktree_at(repo, slot_path, sha)
-}
-
-/// Acquires a locked, reusable detached worktree checked out at `sha`.
+/// Acquires a disposable detached worktree at a stable, locked path.
 ///
 /// Uses `<repo>/.worktrees` when `.worktrees` is gitignored, otherwise places
 /// pooled slots under `$XDG_CACHE_HOME/kantei/worktrees/<repo_hash>` so the
 /// repository working tree stays untouched. Falls back to an ephemeral worktree
 /// removed on drop if all pool slots are simultaneously locked or no cache dir
 /// is available.
-pub fn acquire_slot(
-    repo: &Path,
-    kind: &str,
-    sha: &str,
-    clean_mode: CleanMode,
-) -> Result<WorktreeLease> {
+pub fn acquire_slot(repo: &Path, kind: &str, sha: &str) -> Result<WorktreeLease> {
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     if let Some(pool_root) = resolve_pool_root(&repo_canon) {
-        return acquire_slot_in(&repo_canon, &pool_root, kind, sha, clean_mode);
+        return acquire_slot_in(&repo_canon, &pool_root, kind, sha);
     }
     let wt_root = repo_canon.join(".worktrees");
-    acquire_ephemeral_in(&repo_canon, &wt_root, kind, sha, clean_mode)
+    acquire_ephemeral_in(&repo_canon, &wt_root, kind, sha)
 }
 
 pub fn acquire_slot_in(
@@ -260,7 +143,6 @@ pub fn acquire_slot_in(
     pool_root: &Path,
     kind: &str,
     sha: &str,
-    clean_mode: CleanMode,
 ) -> Result<WorktreeLease> {
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     std::fs::create_dir_all(pool_root)
@@ -281,11 +163,14 @@ pub fn acquire_slot_in(
             Ok(()) => {
                 let lock = SlotLock(file);
                 let slot_path = pool_root.join(format!("kantei-{kind}-slot-{slot}"));
-                prepare_reusable_worktree(&repo_canon, &slot_path, sha, clean_mode)?;
+                // Recover a slot retained by older versions or an interrupted run.
+                if slot_path.symlink_metadata().is_ok() {
+                    remove_checkout(&repo_canon, &slot_path)?;
+                }
+                create_detached_worktree_at(&repo_canon, &slot_path, sha)?;
                 return Ok(WorktreeLease {
                     repo: repo_canon,
                     path: slot_path,
-                    clean_mode,
                     lock: Some(lock),
                 });
             }
@@ -294,7 +179,7 @@ pub fn acquire_slot_in(
         }
     }
 
-    acquire_ephemeral_in(&repo_canon, pool_root, kind, sha, clean_mode)
+    acquire_ephemeral_in(&repo_canon, pool_root, kind, sha)
 }
 
 fn acquire_ephemeral_in(
@@ -302,10 +187,8 @@ fn acquire_ephemeral_in(
     wt_root: &Path,
     kind: &str,
     sha: &str,
-    clean_mode: CleanMode,
 ) -> Result<WorktreeLease> {
-    std::fs::create_dir_all(wt_root)
-        .with_context(|| format!("create {}", wt_root.display()))?;
+    std::fs::create_dir_all(wt_root).with_context(|| format!("create {}", wt_root.display()))?;
     let run_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -315,16 +198,15 @@ fn acquire_ephemeral_in(
     Ok(WorktreeLease {
         repo: repo_canon.to_path_buf(),
         path: wt_path,
-        clean_mode,
         lock: None,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn make_temp_repo(label: &str) -> (PathBuf, String, String) {
+    pub(crate) fn make_temp_repo(label: &str) -> (PathBuf, String, String) {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -366,57 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reusable_slot_preserves_ignored_caches_and_cleans_untracked() {
-        let (repo, sha1, sha2) = make_temp_repo("reuse");
-        let pool_root = repo.join(".worktrees");
-
-        let first_path = {
-            let lease =
-                acquire_slot_in(&repo, &pool_root, "gates", &sha1, CleanMode::KeepIgnored).unwrap();
-            assert!(lease.path().ends_with("kantei-gates-slot-0"));
-            assert!(
-                std::fs::read_to_string(lease.path().join("src/lib.rs"))
-                    .unwrap()
-                    .contains("{ 1 }")
-            );
-            // Simulate a gitignored build cache and a non-ignored untracked file + tracked edit.
-            std::fs::create_dir_all(lease.path().join(".cache-dir")).unwrap();
-            std::fs::write(lease.path().join(".cache-dir/warm.bin"), "cached").unwrap();
-            std::fs::write(lease.path().join("stray.txt"), "remove me").unwrap();
-            std::fs::write(lease.path().join("src/lib.rs"), "dirty").unwrap();
-            lease.path().to_path_buf()
-        };
-
-        // After drop, stray untracked files and dirty tracked edits are cleaned while the slot stays warm.
-        assert!(first_path.exists());
-        assert!(!first_path.join("stray.txt").exists());
-        assert!(first_path.join(".cache-dir/warm.bin").exists());
-        assert!(
-            std::fs::read_to_string(first_path.join("src/lib.rs"))
-                .unwrap()
-                .contains("{ 1 }")
-        );
-
-        // Second acquire for sha2 reuses the exact same slot path and preserves the ignored cache.
-        let lease2 =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha2, CleanMode::KeepIgnored).unwrap();
-        assert_eq!(lease2.path(), first_path.as_path());
-        assert!(
-            std::fs::read_to_string(lease2.path().join("src/lib.rs"))
-                .unwrap()
-                .contains("{ 2 }")
-        );
-        assert_eq!(
-            std::fs::read_to_string(lease2.path().join(".cache-dir/warm.bin")).unwrap(),
-            "cached"
-        );
-        drop(lease2);
-
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[test]
-    fn test_remove_ignored_mode_wipes_ignored_files_while_reusing_slot_path() {
+    fn test_disposable_checkout_reuses_slot_path() {
         let (repo, sha1, sha2) = make_temp_repo("remove-ignored");
         let pool_root = repo.join(".worktrees");
 
@@ -424,14 +256,7 @@ mod tests {
         let cache = first_path.join(".cache-dir");
         let stale = cache.join("stale-runner");
 
-        let lease = acquire_slot_in(
-            &repo,
-            &pool_root,
-            "repro-head",
-            &sha1,
-            CleanMode::RemoveIgnored,
-        )
-        .unwrap();
+        let lease = acquire_slot_in(&repo, &pool_root, "repro-head", &sha1).unwrap();
         assert_eq!(lease.path(), first_path);
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(&stale, "old").unwrap();
@@ -439,23 +264,23 @@ mod tests {
         // Model a concurrent fork holding the same open file until exec.
         let inherited = lease.lock.as_ref().unwrap().0.try_clone().unwrap();
         drop(lease);
-        assert!(!stale.try_exists().unwrap());
+        assert!(!first_path.try_exists().unwrap());
 
         // Also exercise cleanup on acquisition if a previous run left files behind.
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(&stale, "left behind").unwrap();
-        let lease2 = acquire_slot_in(
-            &repo,
-            &pool_root,
-            "repro-head",
-            &sha2,
-            CleanMode::RemoveIgnored,
-        )
-        .unwrap();
+        let lease2 = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2).unwrap();
         assert_eq!(lease2.path(), first_path.as_path());
         assert!(!stale.try_exists().unwrap());
         drop(inherited);
         drop(lease2);
+
+        // A removed directory can still have a Git registration.
+        create_detached_worktree_at(&repo, &first_path, &sha1).unwrap();
+        std::fs::remove_dir_all(&first_path).unwrap();
+        let recovered = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2).unwrap();
+        assert_eq!(recovered.path(), first_path);
+        drop(recovered);
 
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -465,17 +290,15 @@ mod tests {
         let (repo, sha1, sha2) = make_temp_repo("concurrent");
         let pool_root = repo.join(".worktrees");
 
-        let lease0 =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha1, CleanMode::KeepIgnored).unwrap();
-        let lease1 =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha2, CleanMode::KeepIgnored).unwrap();
+        let lease0 = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
+        let lease1 = acquire_slot_in(&repo, &pool_root, "gates", &sha2).unwrap();
         assert!(lease0.path().ends_with("kantei-gates-slot-0"));
         assert!(lease1.path().ends_with("kantei-gates-slot-1"));
         assert_ne!(lease0.path(), lease1.path());
 
         drop(lease0);
-        let lease_reused =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha2, CleanMode::KeepIgnored).unwrap();
+        assert!(lease1.path().join("src/lib.rs").is_file());
+        let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2).unwrap();
         assert!(lease_reused.path().ends_with("kantei-gates-slot-0"));
         drop(lease_reused);
         drop(lease1);
@@ -491,8 +314,7 @@ mod tests {
         std::fs::create_dir_all(&corrupt_slot).unwrap();
         std::fs::write(corrupt_slot.join("junk.txt"), "broken").unwrap();
 
-        let lease =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha1, CleanMode::KeepIgnored).unwrap();
+        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
         assert_eq!(lease.path(), corrupt_slot.as_path());
         assert!(!corrupt_slot.join("junk.txt").exists());
         assert!(corrupt_slot.join("src/lib.rs").exists());
@@ -511,8 +333,7 @@ mod tests {
         std::fs::write(repo.join("untracked-user-work.txt"), "keep me").unwrap();
         std::os::unix::fs::symlink(&repo, &slot).unwrap();
 
-        let lease =
-            acquire_slot_in(&repo, &pool_root, "gates", &sha1, CleanMode::KeepIgnored).unwrap();
+        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
         assert!(!slot.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(
             std::fs::read_to_string(repo.join("untracked-user-work.txt")).unwrap(),
