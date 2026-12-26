@@ -3,14 +3,16 @@ use crate::git::{self, ChangedFile};
 use crate::types::StageDiagnostic;
 use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use kagami::cache::GraphSnapshot;
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
-use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius};
-use kagami::graph::dead::{DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead};
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
+use kagami::graph::dead::{DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot};
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
+use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
 use kagami::lang::CancelledError;
-use kagami::model::{Confidence, EdgeKind, Language, SymbolKind};
+use kagami::model::{Confidence, EdgeKind, Language, RustUseItem, Symbol, SymbolKind};
 use kagami::walker::detect_language;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -661,16 +663,44 @@ impl KagamiPreflight {
 
 type DeadKey = (String, String, String, SymbolKind);
 
+type DeadModScopes = HashMap<(String, String, SymbolKind, usize, usize), String>;
+
+#[derive(Default)]
+struct HeadPasses {
+    boundaries: Option<ChangedBoundarySummary>,
+    bound_ms: u128,
+    similar: Option<SimilarFindings>,
+    sim_ms: u128,
+    errors: Vec<String>,
+}
+
+struct TraceFile {
+    total_lines: usize,
+    rust_uses: Vec<RustUseItem>,
+}
+
 struct IndexedRef {
-    graph: Arc<CodeGraph>,
+    graph: GraphSnapshot,
+    trace_outgoing: OnceLock<Vec<Vec<u32>>>,
+    trace_files: HashMap<String, TraceFile>,
+    mod_scopes: HashMap<String, String>,
+    dead_mod_scopes: DeadModScopes,
     known_paths: HashSet<String>,
     allowlist: HashSet<String>,
     allowlist_path: String,
     pre_scip_dead_counts: Option<HashMap<DeadKey, usize>>,
-    files_indexed: usize,
     build_ms: u128,
     scip_edges_applied: usize,
-    scip_errors: Vec<String>,
+}
+
+impl IndexedRef {
+    fn mod_scope(&self, sym: &Symbol) -> &str {
+        self.mod_scopes.get(&sym.id).map_or("", String::as_str)
+    }
+
+    fn dead_key(&self, sym: &Symbol, file: &str) -> DeadKey {
+        (file.to_owned(), self.mod_scope(sym).to_owned(), sym.qualified_name.clone(), sym.kind)
+    }
 }
 
 struct KagamiIndexInner {
@@ -681,8 +711,8 @@ struct KagamiIndexInner {
     timeout: Duration,
     focus_paths: HashSet<String>,
     options: KagamiAnalysisOptions,
-    head: Result<Arc<IndexedRef>, String>,
-    base: OnceLock<Result<Arc<IndexedRef>, String>>,
+    head: Result<IndexedRef, String>,
+    base: OnceLock<Result<IndexedRef, String>>,
 }
 
 #[derive(Clone)]
@@ -1201,18 +1231,17 @@ fn read_git_blobs_batch(
     Ok(loaded)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_indexed_ref(
     repo: &Path,
     analysis_root: &Path,
     git_ref: &str,
     focus_paths: &HashSet<String>,
-    scip_files: &[ScipSource],
-    min_confidence: Confidence,
-    exclude_globs: &[String],
+    options: &KagamiAnalysisOptions,
     timeout: Duration,
-) -> Result<Arc<IndexedRef>, String> {
+    mut head: Option<(&KagamiDiffScope, &mut HeadPasses)>,
+) -> Result<IndexedRef, String> {
     let t0 = Instant::now();
+    let scip_files = if head.is_some() { options.scip_files.as_slice() } else { &[] };
     let parse_timeout_micros = if timeout.is_zero() {
         Some(1)
     } else {
@@ -1220,7 +1249,7 @@ fn build_indexed_ref(
         Some(micros.max(1))
     };
 
-    run_with_cancel_timeout(timeout, |cancel| {
+    let result = run_with_cancel_timeout(timeout, |cancel| {
         if cancel.is_cancelled() {
             return Err(CancelledError.into());
         }
@@ -1271,11 +1300,11 @@ fn build_indexed_ref(
         let extra_ignores = kagami_cfg
             .build_ignore_globset()
             .context("compile .kagami.toml ignore globs")?;
-        let kantei_excludes = if exclude_globs.is_empty() {
+        let kantei_excludes = if options.exclude_globs.is_empty() {
             None
         } else {
             let mut builder = GitignoreBuilder::new("");
-            for glob in exclude_globs {
+            for glob in &options.exclude_globs {
                 let _ = builder.add_line(None, glob);
             }
             builder.build().ok()
@@ -1369,6 +1398,9 @@ fn build_indexed_ref(
             parse_timeout_micros,
         };
         let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
+        drop(sources);
+        drop(blob_map);
+        let dead_mod_scopes = dead_mod_scope_map(&graph);
         let pre_scip_counts_candidate = if !scip_files.is_empty() {
             let pre_report = analyze_dead(
                 &graph,
@@ -1379,11 +1411,11 @@ fn build_indexed_ref(
                     include_clusters: true,
                     path_filter: None,
                     exact_paths: None,
-                    min_confidence,
+                    min_confidence: options.min_confidence,
                     kinds: DeadKinds::All,
                 },
             );
-            Some(dead_key_counts(&graph, &pre_report.symbols))
+            Some(dead_key_counts(&dead_mod_scopes, &pre_report.symbols))
         } else {
             None
         };
@@ -1412,20 +1444,88 @@ fn build_indexed_ref(
         } else {
             None
         };
-        let files_indexed = graph.extracts.len();
-        Ok(Arc::new(IndexedRef {
-            graph: Arc::new(graph),
+        // Use the existing adjacency lists for repeated hunk queries. The
+        // snapshot blast API rebuilds those lists for each queried symbol.
+        let mut bound_time = Duration::ZERO;
+        if let Some((scope, passes)) = &mut head {
+            passes.errors = scip_errors;
+            let budget = post_index_pass_budget(timeout, t0.elapsed());
+            let start = Instant::now();
+            passes.boundaries = KagamiIndex::changed_symbol_boundaries(&graph, scope, budget);
+            bound_time = start.elapsed();
+            passes.bound_ms = bound_time.as_millis();
+        }
+
+        // Keep only the compact graph for queries. Move head IR into the
+        // one similarity pass; discard both refs' raw parser data.
+        let mut funcs = Vec::new();
+        let mut trace_files = HashMap::new();
+        let mut mod_scopes = HashMap::new();
+        for ext in graph.extracts {
+            mod_scopes.extend(ext.symbol_mod_scopes);
+            if let Some((scope, _)) = &head {
+                if !scope.changed_lines_by_file.is_empty() {
+                    funcs.extend(ext.ir_funcs.into_iter().filter(|f| !f.is_test));
+                }
+                trace_files.insert(ext.file, TraceFile {
+                    total_lines: ext.total_lines,
+                    rust_uses: ext.rust_uses,
+                });
+            }
+        }
+        let snapshot = GraphSnapshot::from_graph_parts(
+            [0; 32],
+            &graph.symbols,
+            &graph.edges,
+            &graph.interface_impls,
+            &graph.unresolved_doc_links,
+            &graph.file_doc_refs,
+            &graph.go_build_tagged_files,
+        ).context("unindexed graph endpoint")?;
+        let index = IndexedRef {
+            graph: snapshot,
+            trace_outgoing: OnceLock::new(),
+            trace_files,
+            mod_scopes,
+            dead_mod_scopes,
             known_paths,
             allowlist,
             allowlist_path: allowlist_rel,
             pre_scip_dead_counts,
-            files_indexed,
-            build_ms: t0.elapsed().as_millis(),
+            build_ms: (t0.elapsed() - bound_time).as_millis(),
             scip_edges_applied,
-            scip_errors,
-        }))
+        };
+        Ok((index, funcs))
     })
-    .map_err(|e| e.into_message("index"))
+    .map(|(index, funcs)| {
+        if let Some((scope, passes)) = head && !scope.code_prod_paths.is_empty() {
+            let budget = post_index_pass_budget(timeout, t0.elapsed());
+            let start = Instant::now();
+            match KagamiIndex::similar_for_scope(options, scope, funcs, budget) {
+                Ok(mut pairs) => {
+                    let total_pairs = pairs.len();
+                    pairs.truncate(SIMILAR_LIMIT);
+                    passes.similar = Some(SimilarFindings {
+                        total_pairs,
+                        pairs,
+                        truncated: total_pairs > SIMILAR_LIMIT,
+                    });
+                }
+                Err(err) => passes.errors.push(err),
+            }
+            passes.sim_ms = start.elapsed().as_millis();
+        }
+        index
+    });
+    // Inference can take minutes. Return the parser and graph builder's
+    // freed pages to the OS instead of holding them throughout the review.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's malloc_trim is thread-safe, takes only a padding
+    // size, and never touches live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    result.map_err(|e| e.into_message("index"))
 }
 
 fn validate_scip_source(source: &ScipSource, analysis_root: &Path) -> Result<PathBuf> {
@@ -1458,9 +1558,7 @@ fn validate_scip_source(source: &ScipSource, analysis_root: &Path) -> Result<Pat
     Ok(target)
 }
 
-fn dead_mod_scope_map(
-    graph: &CodeGraph,
-) -> HashMap<(String, String, SymbolKind, usize, usize), String> {
+fn dead_mod_scope_map(graph: &CodeGraph) -> DeadModScopes {
     let mut map = HashMap::new();
     for ext in &graph.extracts {
         if ext.symbol_mod_scopes.is_empty() {
@@ -1485,7 +1583,7 @@ fn dead_mod_scope_map(
 }
 
 fn dead_symbol_mod_scope(
-    scope_map: &HashMap<(String, String, SymbolKind, usize, usize), String>,
+    scope_map: &DeadModScopes,
     sym: &DeadSymbol,
 ) -> String {
     scope_map
@@ -1500,11 +1598,10 @@ fn dead_symbol_mod_scope(
         .unwrap_or_default()
 }
 
-fn dead_key_counts(graph: &CodeGraph, symbols: &[DeadSymbol]) -> HashMap<DeadKey, usize> {
-    let mod_scopes = dead_mod_scope_map(graph);
+fn dead_key_counts(mod_scopes: &DeadModScopes, symbols: &[DeadSymbol]) -> HashMap<DeadKey, usize> {
     let mut counts: HashMap<DeadKey, usize> = HashMap::new();
     for s in symbols {
-        let mod_scope = dead_symbol_mod_scope(&mod_scopes, s);
+        let mod_scope = dead_symbol_mod_scope(mod_scopes, s);
         *counts
             .entry((s.file.clone(), mod_scope, s.symbol.clone(), s.kind))
             .or_insert(0) += 1;
@@ -1514,7 +1611,7 @@ fn dead_key_counts(graph: &CodeGraph, symbols: &[DeadSymbol]) -> HashMap<DeadKey
 
 fn filter_newly_dead<F>(
     post_symbols: Vec<DeadSymbol>,
-    head_mod_scopes: &HashMap<(String, String, SymbolKind, usize, usize), String>,
+    head_mod_scopes: &DeadModScopes,
     base_counts: &mut HashMap<DeadKey, usize>,
     pre_scip_counts: Option<&HashMap<DeadKey, usize>>,
     map_head_file_to_base: F,
@@ -1627,7 +1724,7 @@ fn doc_link_target_hits_changed(
 }
 
 fn docs_referencing_changed_files(
-    graph: &CodeGraph,
+    graph: &GraphSnapshot,
     changed_paths: &HashSet<String>,
 ) -> HashSet<String> {
     let mut docs = HashSet::new();
@@ -1635,25 +1732,17 @@ fn docs_referencing_changed_files(
         return docs;
     }
     for edge in &graph.edges {
-        let Some(from_sym) = graph.symbols.get(&edge.from) else {
-            continue;
-        };
-        if from_sym.lang != Language::Markdown {
-            continue;
-        }
-        let Some(to_sym) = graph.symbols.get(&edge.to) else {
-            continue;
-        };
-        if changed_paths.contains(&to_sym.file) {
+        let from_sym = &graph.symbols[edge.from as usize];
+        if from_sym.lang == Language::Markdown
+            && changed_paths.contains(&graph.symbols[edge.to as usize].file)
+        {
             docs.insert(from_sym.file.clone());
         }
     }
     for fdr in &graph.file_doc_refs {
-        if !changed_paths.contains(&fdr.target_file) {
-            continue;
-        }
-        if let Some(from_sym) = graph.symbols.get(&fdr.from_symbol_id)
-            && from_sym.lang == Language::Markdown
+        let from_sym = &graph.symbols[fdr.from as usize];
+        if from_sym.lang == Language::Markdown
+            && changed_paths.contains(&graph.files[fdr.target_file_idx as usize])
         {
             docs.insert(from_sym.file.clone());
         }
@@ -1693,15 +1782,15 @@ impl KagamiIndex {
             }
         }
         let analysis_root = resolve_git_toplevel(&repo).unwrap_or_else(|| repo.clone());
+        let mut passes = HeadPasses::default();
         let head = build_indexed_ref(
             &repo,
             &analysis_root,
             &head_sha,
             &focus_set,
-            &options.scip_files,
-            options.min_confidence,
-            &options.exclude_globs,
+            &options,
             timeout,
+            Some((scope, &mut passes)),
         );
         let index = Self {
             inner: Arc::new(KagamiIndexInner {
@@ -1729,7 +1818,7 @@ impl KagamiIndex {
             }
         };
 
-        let files_indexed = indexed.files_indexed;
+        let files_indexed = indexed.trace_files.len();
         let symbol_count = indexed.graph.symbols.len();
         let build_ms = indexed.build_ms;
         let scip_suffix = if !index.inner.options.scip_files.is_empty() {
@@ -1738,7 +1827,7 @@ impl KagamiIndex {
             String::new()
         };
 
-        let mut errors = indexed.scip_errors.clone();
+        let HeadPasses { boundaries, bound_ms, similar, sim_ms, mut errors } = passes;
 
         if scope.code_prod_paths.is_empty()
             && scope.changed_md_paths.is_empty()
@@ -1764,48 +1853,6 @@ impl KagamiIndex {
             };
             return (index, KagamiPreflight::empty(diag, "no changed files"));
         }
-
-        // Run head-only passes first so lazy base builds never starve boundaries or similar.
-        // Boundaries run before similar because they are fast and gate cross-boundary review.
-        let t_bound = Instant::now();
-        let bound_budget = post_index_pass_budget(timeout, t0.elapsed());
-        let boundaries = if scope.code_prod_paths.is_empty()
-            || scope.changed_lines_by_file.is_empty()
-        {
-            None
-        } else {
-            match index.changed_symbol_boundaries(scope, bound_budget) {
-                Ok(val) => val,
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
-            }
-        };
-        let bound_ms = t_bound.elapsed().as_millis();
-
-        let sim_budget = post_index_pass_budget(timeout, t0.elapsed());
-        let t_sim = Instant::now();
-        let similar = if scope.code_prod_paths.is_empty() {
-            None
-        } else {
-            match index.similar_for_scope(scope, sim_budget) {
-                Ok(mut pairs) => {
-                    let total_pairs = pairs.len();
-                    pairs.truncate(SIMILAR_LIMIT);
-                    Some(SimilarFindings {
-                        total_pairs,
-                        pairs,
-                        truncated: total_pairs > SIMILAR_LIMIT,
-                    })
-                }
-                Err(err) => {
-                    errors.push(err);
-                    None
-                }
-            }
-        };
-        let sim_ms = t_sim.elapsed().as_millis();
 
         let t_dead = Instant::now();
         let dead = if scope.code_prod_paths.is_empty() {
@@ -1894,7 +1941,7 @@ impl KagamiIndex {
         )
     }
 
-    fn resolve_ref(&self, use_base: bool) -> Result<&Arc<IndexedRef>, String> {
+    fn resolve_ref(&self, use_base: bool) -> Result<&IndexedRef, String> {
         if !use_base || self.inner.base_sha == self.inner.head_sha {
             return self.inner.head.as_ref().map_err(Clone::clone);
         }
@@ -1906,10 +1953,9 @@ impl KagamiIndex {
                     &self.inner.analysis_root,
                     &self.inner.base_sha,
                     &self.inner.focus_paths,
-                    &[],
-                    self.inner.options.min_confidence,
-                    &self.inner.options.exclude_globs,
+                    &self.inner.options,
                     self.inner.timeout,
+                    None,
                 )
             })
             .as_ref()
@@ -1935,7 +1981,7 @@ impl KagamiIndex {
                 ));
             }
         };
-        let mut report = analyze_blast_radius(
+        let mut report = analyze_blast_snapshot(
             &indexed.graph,
             &norm_file,
             effective_symbol,
@@ -1980,7 +2026,7 @@ impl KagamiIndex {
         }
         let head_idx = self.resolve_ref(false)?;
         let code_langs = non_markdown_langs();
-        let mut report = analyze_dead(
+        let mut report = analyze_dead_snapshot(
             &head_idx.graph,
             &DeadOptions {
                 scope: DeadScope::Prod,
@@ -2005,7 +2051,7 @@ impl KagamiIndex {
                     HashMap::new()
                 } else {
                     let base_idx = self.resolve_ref(true)?;
-                    let base_report = analyze_dead(
+                    let base_report = analyze_dead_snapshot(
                         &base_idx.graph,
                         &DeadOptions {
                             scope: DeadScope::Prod,
@@ -2018,12 +2064,11 @@ impl KagamiIndex {
                             kinds: DeadKinds::All,
                         },
                     );
-                    dead_key_counts(&base_idx.graph, &base_report.symbols)
+                    dead_key_counts(&base_idx.dead_mod_scopes, &base_report.symbols)
                 };
-                let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
                 let filtered = filter_newly_dead(
                     report.symbols,
-                    &head_mod_scopes,
+                    &head_idx.dead_mod_scopes,
                     &mut base_counts,
                     head_idx.pre_scip_dead_counts.as_ref(),
                     |f| scope.head_to_base.get(f).cloned(),
@@ -2082,7 +2127,7 @@ impl KagamiIndex {
         }
 
         let code_langs = non_markdown_langs();
-        let head_report = analyze_dead(
+        let head_report = analyze_dead_snapshot(
             &head_idx.graph,
             &DeadOptions {
                 scope: DeadScope::Prod,
@@ -2099,11 +2144,10 @@ impl KagamiIndex {
             return Ok(UnchangedDeadOutcome::Empty);
         }
 
-        let head_mod_scopes = dead_mod_scope_map(&head_idx.graph);
         let mut head_dead_keys: HashSet<DeadKey> = HashSet::with_capacity(head_report.symbols.len());
         let mut unchanged_post: Vec<DeadSymbol> = Vec::new();
         for sym in head_report.symbols {
-            let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &sym);
+            let mod_scope = dead_symbol_mod_scope(&head_idx.dead_mod_scopes, &sym);
             head_dead_keys.insert((sym.file.clone(), mod_scope, sym.symbol.clone(), sym.kind));
             if !scope.all_changed_paths.contains(&sym.file)
                 && sym.confidence >= Confidence::Resolved
@@ -2115,7 +2159,7 @@ impl KagamiIndex {
             return Ok(UnchangedDeadOutcome::Empty);
         }
 
-        let base_report = analyze_dead(
+        let base_report = analyze_dead_snapshot(
             &base_idx.graph,
             &DeadOptions {
                 scope: DeadScope::Prod,
@@ -2128,10 +2172,10 @@ impl KagamiIndex {
                 kinds: DeadKinds::All,
             },
         );
-        let mut base_counts = dead_key_counts(&base_idx.graph, &base_report.symbols);
+        let mut base_counts = dead_key_counts(&base_idx.dead_mod_scopes, &base_report.symbols);
         let newly_dead = filter_newly_dead(
             unchanged_post,
-            &head_mod_scopes,
+            &head_idx.dead_mod_scopes,
             &mut base_counts,
             head_idx.pre_scip_dead_counts.as_ref(),
             |f| Some(f.to_string()),
@@ -2142,7 +2186,6 @@ impl KagamiIndex {
 
         // Map every prod symbol in base by its DeadKey so we verify existence in base and
         // seed the reverse BFS directly from base_idx.graph without extra git I/O.
-        let base_id_mod_scopes = symbol_id_mod_scopes(&base_idx.graph);
         let base_to_head: HashMap<&str, &str> = scope
             .head_to_base
             .iter()
@@ -2151,7 +2194,6 @@ impl KagamiIndex {
         // Track (caller_key, callee_key) edges that still exist in head so if a modified wrapper
         // still calls an orphaned helper (and became dead itself), BFS traverses through the
         // wrapper to cite the actual deleted call site rather than stopping at the wrapper.
-        let head_id_mod_scopes = symbol_id_mod_scopes(&head_idx.graph);
         // InterfaceCall is a possible blast caller, not unconditional liveness.
         // Conditional dispatch is attributed through interface_impls below.
         let skip_edge = |kind| matches!(kind, EdgeKind::EnvRef | EdgeKind::DocRef | EdgeKind::InterfaceCall);
@@ -2160,112 +2202,62 @@ impl KagamiIndex {
             if skip_edge(edge.kind) {
                 continue;
             }
-            let (Some(src), Some(dst)) = (
-                head_idx.graph.symbols.get(&edge.from),
-                head_idx.graph.symbols.get(&edge.to),
-            ) else {
-                continue;
-            };
-            if src.is_test || !scope.all_changed_paths.contains(&src.file) {
-                continue;
+            let src = &head_idx.graph.symbols[edge.from as usize];
+            let dst = &head_idx.graph.symbols[edge.to as usize];
+            if !src.is_test && scope.all_changed_paths.contains(&src.file) {
+                head_live_edges.insert((
+                    head_idx.dead_key(src, &src.file),
+                    head_idx.dead_key(dst, &dst.file),
+                ));
             }
-            let src_key = (
-                src.file.clone(),
-                head_id_mod_scopes
-                    .get(src.id.as_str())
-                    .copied()
-                    .unwrap_or("")
-                    .to_string(),
-                src.qualified_name.clone(),
-                src.kind,
-            );
-            let dst_key = (
-                dst.file.clone(),
-                head_id_mod_scopes
-                    .get(dst.id.as_str())
-                    .copied()
-                    .unwrap_or("")
-                    .to_string(),
-                dst.qualified_name.clone(),
-                dst.kind,
-            );
-            head_live_edges.insert((src_key, dst_key));
         }
-        let mut base_syms_by_key: HashMap<DeadKey, Vec<&str>> = HashMap::new();
-        for sym in base_idx.graph.symbols.values() {
+        let mut base_syms_by_key = HashMap::new();
+        let base = &base_idx.graph;
+        for (i, sym) in base.symbols.iter().enumerate() {
             if sym.is_test || sym.lang == Language::Markdown {
                 continue;
             }
-            let mod_scope = base_id_mod_scopes
-                .get(sym.id.as_str())
-                .copied()
-                .unwrap_or("")
-                .to_string();
-            base_syms_by_key
-                .entry((
-                    sym.file.clone(),
-                    mod_scope,
-                    sym.qualified_name.clone(),
-                    sym.kind,
-                ))
-                .or_default()
-                .push(sym.id.as_str());
+            let key = (sym.file.as_str(), base_idx.mod_scope(sym), sym.qualified_name.as_str(), sym.kind);
+            base_syms_by_key.entry(key).or_insert_with(Vec::new).push(i as u32);
         }
 
-        // Build reverse prod-liveness adjacency matching kagami::graph::dead edge filters
-        // plus interface_impls reverse hops (method_id -> {receiver_type_id, interface_id}).
-        let mut rev_adj: HashMap<&str, Vec<(&str, Option<&'static str>)>> = HashMap::new();
-        for edge in &base_idx.graph.edges {
-            if skip_edge(edge.kind) {
-                continue;
-            }
-            let Some(src) = base_idx.graph.symbols.get(&edge.from) else {
-                continue;
-            };
-            if src.is_test
+        // Reverse prod-liveness edges, including interface implementation hops.
+        let mut rev_adj = vec![Vec::new(); base.symbols.len()];
+        for edge in &base.edges {
+            let src = &base.symbols[edge.from as usize];
+            if skip_edge(edge.kind) || src.is_test
                 || (src.lang == Language::Markdown
                     && matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec))
             {
                 continue;
             }
-            rev_adj
-                .entry(edge.to.as_str())
-                .or_default()
-                .push((edge.from.as_str(), None));
+            rev_adj[edge.to as usize].push((edge.from, None));
         }
-        for imp in &base_idx.graph.interface_impls {
-            let recv_ok = base_idx
-                .graph
-                .symbols
-                .get(&imp.receiver_type_id)
-                .is_some_and(|s| !s.is_test);
-            let iface_ok = base_idx
-                .graph
-                .symbols
-                .get(&imp.interface_id)
-                .is_some_and(|s| !s.is_test);
-            for mid in &imp.method_ids {
-                let entry = rev_adj.entry(mid.as_str()).or_default();
-                if recv_ok {
-                    entry.push((imp.receiver_type_id.as_str(), Some("interface_impl")));
-                }
-                if iface_ok {
-                    entry.push((imp.interface_id.as_str(), Some("interface_impl")));
+        for imp in &base.interface_impls {
+            for &mid in &imp.method_indices {
+                for pred in [imp.receiver_type_idx, imp.interface_idx] {
+                    if !base.symbols[pred as usize].is_test {
+                        rev_adj[mid as usize].push((pred, Some("interface_impl")));
+                    }
                 }
             }
         }
 
+        let as_head_key = |sym: &Symbol| {
+            let path = base_to_head.get(sym.file.as_str()).copied().unwrap_or(&sym.file);
+            base_idx.dead_key(sym, path)
+        };
         let mut attributed: Vec<UnchangedDeadSymbol> = Vec::new();
         for cand in newly_dead {
-            let mod_scope = dead_symbol_mod_scope(&head_mod_scopes, &cand);
-            let key = (cand.file.clone(), mod_scope, cand.symbol.clone(), cand.kind);
+            let mod_scope = dead_symbol_mod_scope(&head_idx.dead_mod_scopes, &cand);
+            let key = (cand.file.as_str(), mod_scope.as_str(), cand.symbol.as_str(), cand.kind);
             let Some(start_ids) = base_syms_by_key.get(&key) else {
                 // Must exist in base_idx.graph.symbols (eliminates newly unignored files or base parse timeouts).
                 continue;
             };
 
-            let mut visited: HashSet<&str> = HashSet::new();
-            let mut queue: VecDeque<(&str, usize, Option<String>)> = VecDeque::new();
+            let mut visited = HashSet::new();
+            let mut queue: VecDeque<(u32, usize, Option<String>)> = VecDeque::new();
             for &sid in start_ids {
                 if visited.insert(sid) {
                     queue.push_back((sid, 0, None));
@@ -2277,58 +2269,21 @@ impl KagamiIndex {
                 if depth >= UNCHANGED_DEAD_BFS_MAX_DEPTH {
                     continue;
                 }
-                let Some(preds) = rev_adj.get(curr_id) else {
-                    continue;
-                };
-                for &(pred_id, hop_label) in preds {
-                    let Some(pred) = base_idx.graph.symbols.get(pred_id) else {
-                        continue;
-                    };
+                let curr = &base.symbols[curr_id as usize];
+                for &(pred_id, hop_label) in &rev_adj[curr_id as usize] {
+                    let pred = &base.symbols[pred_id as usize];
                     let next_via = match (&via_chain, hop_label) {
                         (Some(prev), Some(lbl)) => Some(format!("{prev} <- {lbl}")),
                         (Some(prev), None) => Some(prev.clone()),
                         (None, Some(lbl)) => Some(lbl.to_string()),
                         (None, None) => None,
                     };
-                    let pred_mod = base_id_mod_scopes
-                        .get(pred_id)
-                        .copied()
-                        .unwrap_or("")
-                        .to_string();
-                    let pred_head_file = base_to_head
-                        .get(pred.file.as_str())
-                        .copied()
-                        .unwrap_or(pred.file.as_str());
-                    let pred_head_key = (
-                        pred_head_file.to_string(),
-                        pred_mod,
-                        pred.qualified_name.clone(),
-                        pred.kind,
-                    );
-                    let curr_head_key = base_idx.graph.symbols.get(curr_id).map(|curr| {
-                        let curr_mod = base_id_mod_scopes
-                            .get(curr_id)
-                            .copied()
-                            .unwrap_or("")
-                            .to_string();
-                        let curr_head_file = base_to_head
-                            .get(curr.file.as_str())
-                            .copied()
-                            .unwrap_or(curr.file.as_str());
-                        (
-                            curr_head_file.to_string(),
-                            curr_mod,
-                            curr.qualified_name.clone(),
-                            curr.kind,
-                        )
-                    });
+                    let pred_head_key = as_head_key(pred);
                     let changed = scope.all_changed_paths.contains(&pred.file);
                     let retained_in_dead_caller = changed
                         && !pred.is_entrypoint
                         && head_dead_keys.contains(&pred_head_key)
-                        && curr_head_key
-                            .as_ref()
-                            .is_some_and(|ck| head_live_edges.contains(&(pred_head_key.clone(), ck.clone())));
+                        && head_live_edges.contains(&(pred_head_key.clone(), as_head_key(curr)));
                     if changed && !retained_in_dead_caller {
                         // A removed edge ends this path. Only an eligible deletion
                         // can supply a caller or contribute to the suppression limit.
@@ -2342,7 +2297,7 @@ impl KagamiIndex {
                         }
                         continue;
                     }
-                    if !visited.contains(pred_id) {
+                    if !visited.contains(&pred_id) {
                         // Expand intermediate nodes ONLY if they are also dead in head.
                         if head_dead_keys.contains(&pred_head_key) {
                             visited.insert(pred_id);
@@ -2428,7 +2383,7 @@ impl KagamiIndex {
         if !head_idx
             .graph
             .symbols
-            .values()
+            .iter()
             .any(|s| s.lang == Language::Markdown)
         {
             return Ok(None);
@@ -2436,7 +2391,7 @@ impl KagamiIndex {
 
         let md_langs = HashSet::from([Language::Markdown]);
         let doc_min_confidence = self.inner.options.min_confidence;
-        let mut report = analyze_dead(
+        let mut report = analyze_dead_snapshot(
             &head_idx.graph,
             &DeadOptions {
                 scope: DeadScope::Prod,
@@ -2496,7 +2451,7 @@ impl KagamiIndex {
                 relevant
             } else {
                 let base_idx = self.resolve_ref(true)?;
-                let base_report = analyze_dead(
+                let base_report = analyze_dead_snapshot(
                     &base_idx.graph,
                     &DeadOptions {
                         scope: DeadScope::Prod,
@@ -2576,23 +2531,15 @@ impl KagamiIndex {
     }
 
     fn similar_for_scope(
-        &self,
+        options: &KagamiAnalysisOptions,
         scope: &KagamiDiffScope,
+        mut all_funcs: Vec<IrFunc>,
         timeout: Duration,
     ) -> Result<Vec<SimilarPair>, String> {
         let focus_paths: HashSet<_> = scope.changed_lines_by_file.keys().cloned().collect();
         if focus_paths.is_empty() {
             return Ok(Vec::new());
         }
-        let indexed = self.resolve_ref(false)?;
-        let mut all_funcs: Vec<_> = indexed
-            .graph
-            .extracts
-            .iter()
-            .flat_map(|e| e.ir_funcs.iter())
-            .filter(|f| !f.is_test)
-            .cloned()
-            .collect();
         // Partition hunk-touched functions ahead of untouched functions so Kagami's large-bucket
         // sampler (>64 identical functions, first 32 focused) always prioritizes changed hunks.
         all_funcs.sort_by_key(|func| {
@@ -2603,8 +2550,8 @@ impl KagamiIndex {
             !touched
         });
         let opts = SimilarOptions {
-            min_similarity: self.inner.options.min_similarity,
-            cross_lang: self.inner.options.cross_lang_similar,
+            min_similarity: options.min_similarity,
+            cross_lang: options.cross_lang_similar,
             include_docs: false,
             include_tests: false,
             limit: 0,
@@ -2629,13 +2576,13 @@ impl KagamiIndex {
         Ok(pairs)
     }
 
-    pub fn changed_symbol_boundaries(
-        &self,
+    fn changed_symbol_boundaries(
+        graph: &CodeGraph,
         scope: &KagamiDiffScope,
         timeout: Duration,
-    ) -> Result<Option<ChangedBoundarySummary>, String> {
-        if timeout.is_zero() {
-            return Ok(None);
+    ) -> Option<ChangedBoundarySummary> {
+        if timeout.is_zero() || scope.code_prod_paths.is_empty() || scope.changed_lines_by_file.is_empty() {
+            return None;
         }
         let t0 = Instant::now();
         let prod_paths: HashSet<String> = scope
@@ -2644,12 +2591,7 @@ impl KagamiIndex {
             .map(|p| normalize_path(p))
             .filter(|p| !p.is_empty())
             .collect();
-        if prod_paths.is_empty() || scope.changed_lines_by_file.is_empty() {
-            return Ok(None);
-        }
-        let indexed = self.resolve_ref(false)?;
-        let mut candidates: Vec<&kagami::model::Symbol> = indexed
-            .graph
+        let mut candidates: Vec<&Symbol> = graph
             .symbols
             .values()
             .filter(|sym| {
@@ -2674,7 +2616,7 @@ impl KagamiIndex {
         candidates.retain(|sym| seen_keys.insert((sym.file.as_str(), sym.qualified_name.as_str())));
         let total_changed_symbols = candidates.len();
         if total_changed_symbols == 0 {
-            return Ok(None);
+            return None;
         }
 
         let blast_opts = BlastOptions {
@@ -2693,7 +2635,7 @@ impl KagamiIndex {
                 break;
             }
             let Ok(report) =
-                analyze_blast_radius(&indexed.graph, &sym.file, &sym.qualified_name, &blast_opts)
+                analyze_blast_radius(graph, &sym.file, &sym.qualified_name, &blast_opts)
             else {
                 continue;
             };
@@ -2780,7 +2722,7 @@ impl KagamiIndex {
         }
 
         if boundaries.is_empty() {
-            return Ok(None);
+            return None;
         }
 
         let symbols_with_external_callers = boundaries
@@ -2805,13 +2747,13 @@ impl KagamiIndex {
         let truncated = analyzed_truncated || boundaries.len() > MAX_BOUNDARY_SUMMARY_SYMBOLS;
         boundaries.truncate(MAX_BOUNDARY_SUMMARY_SYMBOLS);
 
-        Ok(Some(ChangedBoundarySummary {
+        Some(ChangedBoundarySummary {
             total_changed_symbols,
             symbols_with_external_callers,
             symbols_with_bridges,
             symbols: boundaries,
             truncated,
-        }))
+        })
     }
 
     pub fn classify_target_symbol_newness(
@@ -2843,7 +2785,7 @@ impl KagamiIndex {
         let overlapping: Vec<&kagami::model::Symbol> = head_idx
             .graph
             .symbols
-            .values()
+            .iter()
             .filter(|s| {
                 s.file == norm_head
                     && !s.is_test
@@ -2883,15 +2825,13 @@ impl KagamiIndex {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| norm_head.clone());
 
-        let head_mod_scopes = symbol_id_mod_scopes(&head_idx.graph);
-        let base_mod_scopes = symbol_id_mod_scopes(&base_idx.graph);
         let base_keys: HashSet<(&str, SymbolKind, &str)> = base_idx
             .graph
             .symbols
-            .values()
+            .iter()
             .filter(|s| s.file == norm_base && !s.is_test && !is_non_code_boundary_kind(s.kind))
             .map(|s| {
-                let scope = base_mod_scopes.get(s.id.as_str()).copied().unwrap_or("");
+                let scope = base_idx.mod_scope(s);
                 (s.qualified_name.as_str(), s.kind, scope)
             })
             .collect();
@@ -2901,7 +2841,7 @@ impl KagamiIndex {
         let mut head_file_sym_keys: Option<HashSet<(&str, &str, SymbolKind)>> = None;
         let mut moved_candidate = false;
         for sym in selected {
-            let scope = head_mod_scopes.get(sym.id.as_str()).copied().unwrap_or("");
+            let scope = head_idx.mod_scope(sym);
             if base_keys.contains(&(sym.qualified_name.as_str(), sym.kind, scope)) {
                 existed.push(sym.qualified_name.clone());
             } else {
@@ -2912,7 +2852,7 @@ impl KagamiIndex {
                     head_idx
                         .graph
                         .symbols
-                        .values()
+                        .iter()
                         .filter(|s| !s.is_test && !is_non_code_boundary_kind(s.kind))
                         .map(|s| (s.file.as_str(), s.name.as_str(), s.kind))
                         .collect()
@@ -2924,7 +2864,7 @@ impl KagamiIndex {
                     sym.span.start_line,
                     sym.span.end_line,
                 );
-                let vanished_from_other_base_file = base_idx.graph.symbols.values().any(|bs| {
+                let vanished_from_other_base_file = base_idx.graph.symbols.iter().any(|bs| {
                     bs.file != norm_base
                         && !bs.is_test
                         && bs.kind == sym.kind
@@ -2986,7 +2926,7 @@ impl KagamiIndex {
             let norm_primary = normalize_path(primary_file);
             if !norm_primary.is_empty()
                 && !head_idx.known_paths.contains(&norm_primary)
-                && !head_idx.graph.extracts.iter().any(|e| e.file == norm_primary)
+                && !head_idx.trace_files.contains_key(&norm_primary)
             {
                 return ReachabilityCorroboration {
                     valid: false,
@@ -3010,41 +2950,30 @@ impl KagamiIndex {
             };
         }
 
-        let extracts_by_file: HashMap<&str, &kagami::model::FileExtract> = head_idx
-            .graph
-            .extracts
-            .iter()
-            .map(|e| (e.file.as_str(), e))
-            .collect();
-        let mut syms_by_file: HashMap<&str, Vec<&kagami::model::Symbol>> = HashMap::new();
-        for sym in head_idx.graph.symbols.values() {
-            syms_by_file.entry(sym.file.as_str()).or_default().push(sym);
+        let graph = &head_idx.graph;
+        let mut syms_by_file: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (idx, sym) in graph.symbols.iter().enumerate() {
+            syms_by_file.entry(&sym.file).or_default().push(idx as u32);
         }
         let mut edges_by_file: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (eidx, edge) in head_idx.graph.edges.iter().enumerate() {
-            edges_by_file
-                .entry(edge.file.as_str())
-                .or_default()
-                .push(eidx);
-            if let Some(from_sym) = head_idx.graph.symbols.get(&edge.from)
-                && from_sym.file != edge.file
-            {
-                edges_by_file
-                    .entry(from_sym.file.as_str())
-                    .or_default()
-                    .push(eidx);
+        for (idx, edge) in graph.edges.iter().enumerate() {
+            let file = &graph.files[edge.file_idx as usize];
+            let from = &graph.symbols[edge.from as usize];
+            edges_by_file.entry(file).or_default().push(idx);
+            if &from.file != file {
+                edges_by_file.entry(&from.file).or_default().push(idx);
             }
         }
 
         let mut symbols_corroborated = 0usize;
-        let mut resolved_hop_ids: Vec<Vec<String>> = Vec::with_capacity(hops.len());
+        let mut resolved_hop_ids: Vec<Vec<u32>> = Vec::with_capacity(hops.len());
 
         for hop in &hops {
             let resolved_file_owned = resolve_hop_file_path(
                 &hop.file,
                 &self.inner.focus_paths,
                 &head_idx.known_paths,
-                &extracts_by_file,
+                &head_idx.trace_files,
                 &syms_by_file,
             );
             let Some(resolved_file) = resolved_file_owned.as_deref() else {
@@ -3061,7 +2990,7 @@ impl KagamiIndex {
                 };
             };
 
-            let file_ext = extracts_by_file.get(resolved_file).copied();
+            let file_ext = head_idx.trace_files.get(resolved_file);
             if let Some(ln) = hop.line {
                 if ln == 0 {
                     return ReachabilityCorroboration {
@@ -3116,14 +3045,15 @@ impl KagamiIndex {
             }
 
             let file_syms = syms_by_file.get(resolved_file).map(Vec::as_slice).unwrap_or(&[]);
-            let mut hop_ids: Vec<String> = Vec::new();
+            let mut hop_ids = Vec::new();
             if let Some(ref sym_query) = hop.symbol {
                 if file_ext.is_some() && !is_markdown_path(resolved_file) {
                     let cited_range = hop.line.map(|ln| {
                         let hi = hop.end_line.unwrap_or(ln).max(ln);
                         (ln, hi)
                     });
-                    for s in file_syms {
+                    for &id in file_syms {
+                        let s = &graph.symbols[id as usize];
                         if !symbol_matches_query(s, sym_query) {
                             continue;
                         }
@@ -3131,10 +3061,10 @@ impl KagamiIndex {
                             let span_lo = s.span.start_line.saturating_sub(2);
                             let span_hi = s.span.end_line.saturating_add(2);
                             if lo <= span_hi && hi >= span_lo {
-                                hop_ids.push(s.id.clone());
+                                hop_ids.push(id);
                             }
                         } else {
-                            hop_ids.push(s.id.clone());
+                            hop_ids.push(id);
                         }
                     }
                     let mut matched = !hop_ids.is_empty();
@@ -3155,10 +3085,8 @@ impl KagamiIndex {
                         && let Some(edge_indices) = edges_by_file.get(resolved_file)
                     {
                         for &eidx in edge_indices {
-                            let edge = &head_idx.graph.edges[eidx];
-                            let Some(to_sym) = head_idx.graph.symbols.get(&edge.to) else {
-                                continue;
-                            };
+                            let edge = &graph.edges[eidx];
+                            let to_sym = &graph.symbols[edge.to as usize];
                             if !query_candidates
                                 .iter()
                                 .any(|q| symbol_matches_query(to_sym, q))
@@ -3168,24 +3096,19 @@ impl KagamiIndex {
                             let line_matches = match cited_range {
                                 None => true,
                                 Some((lo, hi)) => {
-                                    if edge.line > 0 {
-                                        edge.line >= lo.saturating_sub(2)
-                                            && edge.line <= hi.saturating_add(2)
+                                    let line = edge.line as usize;
+                                    if line > 0 {
+                                        line >= lo.saturating_sub(2) && line <= hi.saturating_add(2)
                                     } else {
-                                        head_idx
-                                            .graph
-                                            .symbols
-                                            .get(&edge.from)
-                                            .is_some_and(|fs| {
-                                                fs.file == resolved_file
-                                                    && fs.span.start_line <= hi
-                                                    && fs.span.end_line >= lo
-                                            })
+                                        let from = &graph.symbols[edge.from as usize];
+                                        from.file == resolved_file
+                                            && from.span.start_line <= hi
+                                            && from.span.end_line >= lo
                                     }
                                 }
                             };
                             if line_matches {
-                                hop_ids.push(to_sym.id.clone());
+                                hop_ids.push(edge.to);
                                 matched = true;
                             }
                         }
@@ -3198,7 +3121,8 @@ impl KagamiIndex {
                             .any(|u| u.local_name == *sym_query || u.target_path.ends_with(sym_query))
                     {
                         let enclosed_by_unrelated = cited_range.is_some_and(|(lo, hi)| {
-                            file_syms.iter().any(|s| {
+                            file_syms.iter().any(|&id| {
+                                let s = &graph.symbols[id as usize];
                                 !is_non_code_boundary_kind(s.kind)
                                     && s.span.start_line <= lo
                                     && s.span.end_line >= hi
@@ -3231,12 +3155,13 @@ impl KagamiIndex {
                     symbols_corroborated += 1;
                 }
             } else if let Some(ln) = hop.line {
-                for s in file_syms {
+                for &id in file_syms {
+                    let s = &graph.symbols[id as usize];
                     if !is_non_code_boundary_kind(s.kind)
                         && s.span.start_line <= ln
                         && s.span.end_line >= ln
                     {
-                        hop_ids.push(s.id.clone());
+                        hop_ids.push(id);
                     }
                 }
                 if !hop_ids.is_empty() {
@@ -3254,7 +3179,13 @@ impl KagamiIndex {
             if !pair[0].is_empty()
                 && !pair[1].is_empty()
                 && has_graph_path_within_depth(
-                    &head_idx.graph,
+                    head_idx.trace_outgoing.get_or_init(|| {
+                        let mut outgoing = vec![Vec::new(); graph.symbols.len()];
+                        for edge in &graph.edges {
+                            outgoing[edge.from as usize].push(edge.to);
+                        }
+                        outgoing
+                    }),
                     &pair[0],
                     &pair[1],
                     MAX_TRACE_BFS_DEPTH,
@@ -3334,16 +3265,6 @@ fn edge_kind_str(kind: EdgeKind) -> &'static str {
     }
 }
 
-fn symbol_id_mod_scopes(graph: &CodeGraph) -> HashMap<&str, &str> {
-    let mut map = HashMap::new();
-    for ext in &graph.extracts {
-        for (id, scope) in &ext.symbol_mod_scopes {
-            map.insert(id.as_str(), scope.as_str());
-        }
-    }
-    map
-}
-
 fn symbol_matches_query(sym: &kagami::model::Symbol, raw_query: &str) -> bool {
     let q = raw_query
         .trim()
@@ -3389,48 +3310,24 @@ fn symbol_matches_query(sym: &kagami::model::Symbol, raw_query: &str) -> bool {
 }
 
 fn has_graph_path_within_depth(
-    graph: &CodeGraph,
-    from_ids: &[String],
-    to_ids: &[String],
+    outgoing: &[Vec<u32>],
+    from_ids: &[u32],
+    to_ids: &[u32],
     max_depth: usize,
 ) -> bool {
-    let targets: HashSet<&str> = to_ids.iter().map(String::as_str).collect();
-    if from_ids.iter().any(|id| targets.contains(id.as_str())) {
-        return true;
-    }
-    // Check both forward (caller -> callee) and reverse (callee -> caller) within bounded depth
-    for reverse in [false, true] {
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
-        for id in from_ids {
-            if visited.insert(id.as_str()) {
-                queue.push_back((id.as_str(), 0));
-            }
-        }
+    // Starting at either end checks both directions without storing a reverse graph.
+    for (start, end) in [(from_ids, to_ids), (to_ids, from_ids)] {
+        let mut visited: HashSet<_> = start.iter().copied().collect();
+        let mut queue: VecDeque<_> = visited.iter().map(|&id| (id, 0)).collect();
         while let Some((curr, dist)) = queue.pop_front() {
-            if dist >= max_depth {
-                continue;
+            if end.contains(&curr) {
+                return true;
             }
-            let edge_indices = if reverse {
-                graph.incoming.get(curr)
-            } else {
-                graph.outgoing.get(curr)
-            };
-            let Some(edge_indices) = edge_indices else {
-                continue;
-            };
-            for &eidx in edge_indices {
-                let edge = &graph.edges[eidx];
-                let next = if reverse {
-                    edge.from.as_str()
-                } else {
-                    edge.to.as_str()
-                };
-                if targets.contains(next) {
-                    return true;
-                }
-                if visited.insert(next) {
-                    queue.push_back((next, dist + 1));
+            if dist < max_depth {
+                for &next in &outgoing[curr as usize] {
+                    if visited.insert(next) {
+                        queue.push_back((next, dist + 1));
+                    }
                 }
             }
         }
@@ -3919,8 +3816,8 @@ fn resolve_hop_file_path(
     hop_file: &str,
     focus_paths: &HashSet<String>,
     known_paths: &HashSet<String>,
-    extracts_by_file: &HashMap<&str, &kagami::model::FileExtract>,
-    syms_by_file: &HashMap<&str, Vec<&kagami::model::Symbol>>,
+    extracts_by_file: &HashMap<String, TraceFile>,
+    syms_by_file: &HashMap<&str, Vec<u32>>,
 ) -> Option<String> {
     if known_paths.contains(hop_file)
         || extracts_by_file.contains_key(hop_file)
@@ -5265,6 +5162,9 @@ struct PreexistingDeadType {
         let entry = &summary.symbols[0];
         assert_eq!(entry.file, "src/api.rs");
         assert_eq!(entry.symbol, "modified_handler");
+        let api = std::fs::read(repo.path().join("src/api.rs")).unwrap();
+        let graph = CodeGraph::build_from_sources(&[("src/api.rs", api)], &Default::default()).unwrap();
+        assert!(KagamiIndex::changed_symbol_boundaries(&graph, &scope, Duration::ZERO).is_none());
         assert!(entry.direct_callers >= 1, "entry={entry:?}");
         assert!(
             entry.external_caller_files.iter().any(|f| f == "src/main.rs"),
@@ -5584,13 +5484,6 @@ struct PreexistingDeadType {
             &scope,
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
-        );
-
-        // Zero budget must return immediately without scanning
-        assert!(
-            idx.changed_symbol_boundaries(&scope, Duration::ZERO)
-                .unwrap()
-                .is_none()
         );
 
         // Genuine cross-file moved function parse_count must NOT be treated as NewInHead
@@ -6218,11 +6111,11 @@ struct PreexistingDeadType {
         assert_eq!(preflight.diagnostic.status, "ok");
         let head_idx = idx.inner.head.as_ref().expect("head indexed");
         assert!(
-            head_idx.graph.extracts.iter().any(|e| e.file == "src/main.rs"),
+            head_idx.trace_files.contains_key("src/main.rs"),
             "src/main.rs should be indexed"
         );
         assert!(
-            !head_idx.graph.extracts.iter().any(|e| e.file == "generated/huge.rs"),
+            !head_idx.trace_files.contains_key("generated/huge.rs"),
             "generated/huge.rs should be excluded by exclude_globs"
         );
     }
