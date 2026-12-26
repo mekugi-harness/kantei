@@ -54,15 +54,24 @@ Directly adopts the proven container invariants from `codex-setup-ab` (`containe
 
 ## 3. Polyglot Targeted Test Runner Discovery
 
-Repros MUST execute only the single generated test case (completing in seconds), never the repository's full test suite. Discovery walks upward from the finding's `file` to the nearest project manifest (overridable via `.kantei.toml`):
+Place the repro in a consumer package that exercises the defect. The
+runner walks up from the test file to the nearest matching manifest.
+If the patch does not identify a single test file or Rust test module,
+the search starts at the finding's file instead.
 
-| Ecosystem | Manifest / Signal | Targeted Command (Single Repro) | Notes Grounded in `netcup` |
-| --- | --- | --- | --- |
-| **Rust** | `Cargo.toml` (workspace member) | `cargo nextest run -p <pkg> --test <target> <repro_fn> --status-level pass` (fallback: `cargo test -p <pkg> --test <target> -- <repro_fn> --exact --nocapture`) | `cargo-nextest` is installed on `netcup`; pass `--offline` in Tier 2. |
-| **Go** | `go.mod` | `go test -race -count=1 -v -run '^TestRepro_<id>$' ./<pkg_dir>` | `-race` catches concurrency bugs; `-count=1` disables test result cache. |
-| **TS / JS / Svelte (Bun)** | `bun.lock` or `bunfig.toml` | `bun test <repro_file> -t "<repro_name>"` | `bun` is on `PATH`; matches `codex-setup-ab` convention. |
-| **TS / JS / Svelte (Vitest)** | `vitest.config.*` or `vitest` in `package.json` | `./node_modules/.bin/vitest run <repro_file> -t "<repro_name>"` | `vitest` is not globally on `PATH`; never download packages at runtime. |
-| **Python** | `pyproject.toml`, `pytest.ini`, `uv.lock` | `.venv/bin/pytest -q -k "<repro_name>" <repro_file>` or `uv run --offline --no-sync pytest -q -k "<repro_name>" <repro_file>` | `pytest` is not globally on `PATH`; `uv` and `python3` are installed. |
+- **Rust:** `Cargo.toml` selects `cargo test` with the package name when
+  available. For recognized targets, add `--lib` or `--test <target>`.
+  A single detected test function supplies the name filter.
+- **Go:** `go.mod` selects `go test -race -count=1` on the package.
+  Detected test names supply an anchored `-run` filter.
+- **JS/TS:** `package.json` selects the local `node_modules/.bin/vitest run`
+  if present, otherwise `bun test`. Pass the test file paths.
+- **Python:** `pyproject.toml` or `pytest.ini` selects `.venv/bin/pytest`
+  if present, otherwise `pytest` on PATH. Use `-q`, test file paths and
+  a `-k` expression for detected test functions.
+
+Use one identifiable test. Without a file or name filter the runner can
+execute the wider suite, which can include unrelated failures.
 
 ### Repro Placement & Invariant Rules
 

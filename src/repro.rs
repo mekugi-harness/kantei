@@ -685,10 +685,22 @@ fn discover_targeted_test_cmd_for_patch(
     target_file: &str,
     targets: &PatchTestTargets,
 ) -> Option<(String, bool)> {
-    let full = worktree.join(target_file);
+    // A consumer may exercise a defect in a different package. Run its
+    // test there, not in the package containing the reported line.
+    let runner_file = match (
+        targets.new_test_files.as_slice(),
+        targets.modified_test_files.as_slice(),
+        targets.rust_files.as_slice(),
+    ) {
+        ([file], [], _) | ([], [file], _) => file.as_str(),
+        ([], [], [file]) if !targets.rust_fns.is_empty() => file.as_str(),
+        _ => target_file,
+    };
+    let full = worktree.join(runner_file);
+    let ext = full.extension()?.to_str()?;
     let mut cur = full.parent()?;
     while cur.starts_with(worktree) {
-        if cur.join("Cargo.toml").exists() {
+        if ext == "rs" && cur.join("Cargo.toml").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() {
                 String::new()
@@ -735,10 +747,10 @@ fn discover_targeted_test_cmd_for_patch(
             }
             return Some((format!("{cd_prefix}cargo test{pkg_flag}{selector} -- --nocapture"), narrowed));
         }
-        if cur.join("go.mod").exists() {
+        if ext == "go" && cur.join("go.mod").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let rel_dir = full.parent()?.strip_prefix(cur).ok()?;
-            let pkg_path = if rel_dir.as_os_str().is_empty() { ".".to_string() } else { format!("./{}", rel_dir.to_string_lossy()) };
+            let pkg_path = if rel_dir.as_os_str().is_empty() { ".".to_string() } else { shell_quote(&format!("./{}", rel_dir.to_string_lossy())) };
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
             if !targets.go_fns.is_empty() {
                 let pat = format!("^({})$", targets.go_fns.join("|"));
@@ -749,7 +761,9 @@ fn discover_targeted_test_cmd_for_patch(
             }
             return Some((format!("{cd_prefix}go test -race -count=1 {pkg_path}"), false));
         }
-        if cur.join("package.json").exists() {
+        if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+            && cur.join("package.json").exists()
+        {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
             let rel_new_tests: Vec<String> = targets
@@ -785,7 +799,7 @@ fn discover_targeted_test_cmd_for_patch(
             }
             return Some((format!("{cd_prefix}bun test{file_args}"), narrowed));
         }
-        if cur.join("pyproject.toml").exists() || cur.join("pytest.ini").exists() {
+        if ext == "py" && (cur.join("pyproject.toml").exists() || cur.join("pytest.ini").exists()) {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
             let cd_prefix = if rel_mod.as_os_str().is_empty() { String::new() } else { format!("cd {} && ", shell_quote(&rel_mod.to_string_lossy())) };
             let bin = if cur.join(".venv/bin/pytest").exists() {
@@ -1282,6 +1296,11 @@ new file mode 100644
         std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
         std::fs::write(dir.join("py/pyproject.toml"), "[project]\nname = \"pydemo\"\n").unwrap();
 
+        // A co-located manifest must not redirect another runner to its full suite.
+        for root in [&dir, &dir.join("py"), &dir.join("app")] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
         // JS patch: adds a new fixture AND edits an existing test file
         let js_patch = concat!(
             "diff --git a/src/fixtures/repro-input.ts b/src/fixtures/repro-input.ts\n",
@@ -1325,10 +1344,20 @@ new file mode 100644
         assert_eq!(py_targets.modified_test_files, vec!["py/tests/test_api.py"]);
         let (py_cmd, py_narrowed) =
             discover_targeted_test_cmd_for_patch(&dir, "py/api.py", &py_targets).unwrap();
-        assert!(py_cmd.contains("tests/test_api.py"), "py_cmd={py_cmd}");
+        assert!(py_cmd.contains("pytest -q 'tests/test_api.py'"), "py_cmd={py_cmd}");
         assert!(!py_cmd.contains("fixtures/data.py"), "fixture must not be targeted: {py_cmd}");
         assert!(py_cmd.contains("test_repro_bug"), "py_cmd={py_cmd}");
         assert!(py_narrowed);
+
+        std::fs::create_dir_all(dir.join("app/cli")).unwrap();
+        std::fs::write(dir.join("app/go.mod"), "module demo\n").unwrap();
+        let go = extract_patch_test_targets(
+            "--- /dev/null\n+++ b/app/cli/main_test.go\n+func TestOutput(t *testing.T) {}\n",
+        );
+        let (cmd, narrowed) =
+            discover_targeted_test_cmd_for_patch(&dir, "app/output.go", &go).unwrap();
+        assert!(narrowed);
+        assert_eq!(cmd, "cd 'app' && go test -race -count=1 -run '^(TestOutput)$' './cli'");
 
         // Bun underscore test naming (`parser_test.ts`, `parser_spec.ts`) is recognized & narrowed
         let bun_underscore_patch = concat!(
@@ -1384,9 +1413,14 @@ new file mode 100644
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("codex-rs/core/src")).unwrap();
+        std::fs::create_dir_all(dir.join("codex-rs/producer/src")).unwrap();
+        std::fs::write(
+            dir.join("codex-rs/producer/Cargo.toml"),
+            "[package]\nname = \"producer\"\nversion = \"0.1.0\"\n",
+        ).unwrap();
         std::fs::write(
             dir.join("codex-rs/Cargo.toml"),
-            "[workspace]\nmembers = [\"core\"]\n",
+            "[workspace]\nmembers = [\"core\", \"producer\"]\n",
         )
         .unwrap();
         std::fs::write(
@@ -1431,7 +1465,7 @@ new file mode 100644
             }
             let patch = format!("--- /dev/null\n+++ b/codex-rs/core/{path}\n+#[test]\n+fn repro() {{}}\n");
             let (cmd, targeted) = discover_targeted_test_cmd_for_patch(
-                &dir, "codex-rs/core/src/lib.rs", &extract_patch_test_targets(&patch),
+                &dir, "codex-rs/producer/src/lib.rs", &extract_patch_test_targets(&patch),
             ).unwrap();
             assert!(targeted);
             assert_eq!(cmd, format!("cd 'codex-rs/core' && cargo test -p 'codex-core' {selector}repro -- --nocapture"));
