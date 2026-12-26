@@ -61,6 +61,7 @@ pub struct RunOptions {
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
     pub verify_repro: VerifyReproMode,
+    pub repro_timeout: Duration,
     pub sandbox: SandboxMode,
     pub sandbox_image: String,
     pub no_static_gates: bool,
@@ -2549,6 +2550,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let base_sha_c = base_sha.clone();
         let repo_c = repo.clone();
         let verify_repro = opts.verify_repro;
+        let repro_timeout = opts.repro_timeout;
         let sandbox = opts.sandbox;
         let sandbox_image = opts.sandbox_image.clone();
         let round_num = dlog.rounds + 1;
@@ -2826,7 +2828,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         let repro_budget = run_deadline
                             .saturating_duration_since(std::time::Instant::now())
                             .saturating_sub(Duration::from_secs(5))
-                            .min(Duration::from_secs(90));
+                            .min(repro_timeout);
                         let mut outcome = if repro_budget < Duration::from_secs(5) {
                             repro::ReproOutcome {
                                 verified: false,
@@ -2895,11 +2897,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     .unwrap_or("repro failed on head");
                                 let repair_input = match outcome.failure_kind {
                                     repro::ReproFailureKind::PatchApply => format!(
-                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply on head:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
                                         cand.file, cand.lines[0], parsed.test_patch
                                     ),
                                     repro::ReproFailureKind::CompileError => format!(
-                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile on head ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
+                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
                                         cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
                                     ),
                                     repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
@@ -2927,7 +2929,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     let repro_budget2 = run_deadline
                                         .saturating_duration_since(std::time::Instant::now())
                                         .saturating_sub(Duration::from_secs(5))
-                                        .min(Duration::from_secs(90));
+                                        .min(repro_timeout);
                                     if repro_budget2 >= Duration::from_secs(10) {
                                         let rep_proposal = ReproProposal {
                                             finding_id: format!("C-{:03}", cand_idx + 1),

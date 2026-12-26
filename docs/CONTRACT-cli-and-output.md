@@ -134,6 +134,9 @@ Check `diagnostic.status` and the process exit code together.
 - `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
 - `--decision-log <path>`: Optional path to persist and read prior-round accepted trade-offs and resolved/dismissed findings (prevents multi-push self-contradiction).
 - `--format <json|markdown>`: Output format (default: `json`).
+- `--repro-timeout <seconds>`: Limit each differential attempt, including
+  setup, head and base (default 90, minimum 10). For cold builds, increase
+  this and `--timeout-secs`, which still caps the entire review pipeline.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).

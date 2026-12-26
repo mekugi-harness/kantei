@@ -94,6 +94,9 @@ struct RunArgs {
     /// Policy for running reproduction tests to prove findings
     #[arg(long, value_enum, default_value = "auto")]
     verify_repro: ReproArg,
+    /// Seconds per differential repro attempt (head and base together), within the review deadline
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(10..))]
+    repro_timeout: u64,
     /// Isolation mode for reproduction tests and static gates
     #[arg(long, value_enum, default_value = "auto")]
     sandbox: SandboxArg,
@@ -225,7 +228,7 @@ async fn main() -> ExitCode {
             Err(e) => report_error(e),
         },
         Commands::Run(args) => {
-            let RunArgs { diff, pr_context, decision_log, format, verify_repro, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
+            let RunArgs { diff, pr_context, decision_log, format, verify_repro, repro_timeout, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
             } else if no_approach {
@@ -235,6 +238,7 @@ async fn main() -> ExitCode {
             };
             let opts = RunOptions {
                 diff, pr_context_path: pr_context, decision_log_path: decision_log,
+                repro_timeout: std::time::Duration::from_secs(repro_timeout),
                 verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
                 sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
                 sandbox_image,
@@ -602,17 +606,21 @@ mod tests {
         assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--backend", "claude", "--claude-bin", "/usr/bin/claude"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
+        assert!(Cli::try_parse_from(["kantei", "run", "--repro-timeout", "9"]).is_err());
         let scip_cli = Cli::try_parse_from([
             "kantei",
             "run",
             "--scip",
             "a.scip",
+            "--repro-timeout",
+            "240",
             "--scip",
             "b.scip.json",
         ])
         .unwrap();
         match scip_cli.command {
             Commands::Run(args) => {
+                assert_eq!(args.repro_timeout, 240);
                 assert_eq!(
                     args.scip_files,
                     vec![PathBuf::from("a.scip"), PathBuf::from("b.scip.json")]

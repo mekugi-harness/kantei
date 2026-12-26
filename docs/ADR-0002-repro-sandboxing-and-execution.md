@@ -84,7 +84,9 @@ A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
 
 ### 4.2 Timeouts & Guaranteed Cleanup
 
-- **Default wall-clock timeouts:** `60s` per repro execution (`120s` for Rust crates requiring initial compilation), configurable via `--repro-timeout`.
+- **Wall-clock limit:** `90s` per differential attempt, including setup,
+  head and base. Override with `--repro-timeout` for cold builds. Both
+  the initial attempt and a single repair share the review deadline.
 - **Termination sequence:** `SIGTERM` to the entire process group (or `docker stop --time 5`), followed by `SIGKILL` / `docker kill` after `5s`.
 - **Guaranteed teardown:** `SIGINT`, `SIGTERM`, and normal exit handlers MUST:
   1. Kill any remaining child process groups.
