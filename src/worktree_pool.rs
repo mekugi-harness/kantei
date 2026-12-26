@@ -37,6 +37,14 @@ impl WorktreeLease {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    // Only stable, locked slots may retain build state. Ephemeral paths
+    // would create an unbounded collection of single-use caches.
+    pub fn build_cache(&self) -> Option<PathBuf> {
+        self.lock.as_ref()?;
+        let slot = stage_cache::hash_str(&self.path.to_string_lossy());
+        Some(stage_cache::kantei_cache_root()?.join("repro-targets").join(slot))
+    }
 }
 
 impl Drop for WorktreeLease {
@@ -295,11 +303,15 @@ pub(crate) mod tests {
         assert!(lease0.path().ends_with("kantei-gates-slot-0"));
         assert!(lease1.path().ends_with("kantei-gates-slot-1"));
         assert_ne!(lease0.path(), lease1.path());
+        let cache = lease0.build_cache().unwrap();
+        assert!(!cache.starts_with(lease0.path()));
+        assert_ne!(Some(&cache), lease1.build_cache().as_ref());
 
         drop(lease0);
         assert!(lease1.path().join("src/lib.rs").is_file());
         let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2).unwrap();
         assert!(lease_reused.path().ends_with("kantei-gates-slot-0"));
+        assert_eq!(Some(cache), lease_reused.build_cache());
         drop(lease_reused);
         drop(lease1);
 

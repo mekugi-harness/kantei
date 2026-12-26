@@ -32,7 +32,9 @@ This ADR defines a two-tier sandbox architecture, deterministic polyglot targete
   Each checkout and its Git registration last only for the lease.
 - **Disk-headroom preflight:** Before creating a worktree, check available disk space on the target filesystem; if below a configurable floor (default `2 GiB` — critical on `netcup` where `/` runs near 98%), fail cleanly with `verdict: "incomplete"` (exit code `3`) rather than filling the disk.
 - **Warm cache reuse:** Reuse local dependency/build caches without polluting the user's primary checkout:
-  - Rust: shared repo-local `CARGO_TARGET_DIR=<repo>/.worktrees/.cache/target` (locked per-package or isolated per worktree if concurrent) + read-only `CARGO_HOME`.
+  - Rust: local locked slots use an external Cargo target directory per
+    slot under `$XDG_CACHE_HOME/kantei/repro-targets/`. Ephemeral checkouts
+    and containers do not allocate persistent slot caches.
   - Go: host `GOCACHE` and `GOMODCACHE` (with `-count=1` to bypass test-result caching).
   - TS/JS: read-only symlink/copy of `node_modules` (or `bun` cache) without running install scripts.
   - Python: existing project `.venv` or `UV_CACHE_DIR` with `--offline --no-sync`.

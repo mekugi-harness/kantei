@@ -50,6 +50,13 @@ enum ReproWorktree {
 }
 
 impl ReproWorktree {
+    fn cargo_target(&self) -> Option<PathBuf> {
+        match self {
+            Self::Pooled(lease) => lease.build_cache(),
+            Self::Ephemeral(_) => None,
+        }
+    }
+
     fn path(&self) -> &Path {
         match self {
             ReproWorktree::Pooled(lease) => lease.path(),
@@ -160,7 +167,7 @@ pub fn verify_repro(
         };
     }
     let head_container = container_name(run_id, &proposal.finding_id, "head");
-    let head_res = run_test_command(head_guard.path(), &cmd_str, effective_sandbox, sandbox_image, head_budget, &head_container);
+    let head_res = run_test_command(head_guard.path(), head_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, head_budget, &head_container);
     if head_res.infra_or_compile_error {
         let reason = match head_res.failure_kind {
             ReproFailureKind::CompileError => {
@@ -271,7 +278,7 @@ pub fn verify_repro(
             };
         }
         let base_container = container_name(run_id, &proposal.finding_id, "base");
-        let base_res = run_test_command(base_guard.path(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
+        let base_res = run_test_command(base_guard.path(), base_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
         if base_res.exit_code == 0 {
             "passed on base".to_string()
         } else if base_res.infra_or_compile_error && !base_res.infra_error {
@@ -332,6 +339,7 @@ pub fn verify_repro(
         let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
         let unpatched_res = run_test_command(
             head_guard.path(),
+            head_guard.cargo_target(),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
@@ -525,6 +533,7 @@ struct PatchTestTargets {
     new_test_files: Vec<String>,
     modified_test_files: Vec<String>,
     rust_fns: Vec<String>,
+    rust_files: Vec<String>,
     go_fns: Vec<String>,
     py_fns: Vec<String>,
 }
@@ -588,6 +597,9 @@ fn extract_patch_test_targets(patch: &str) -> PatchTestTargets {
                 .trim()
                 .trim_matches('"');
             let rel = p.strip_prefix("b/").unwrap_or(p);
+            if is_safe_rel_path(rel) && rel.ends_with(".rs") {
+                targets.rust_files.push(rel.to_string());
+            }
             if rel != "/dev/null" && is_safe_rel_path(rel) && is_runnable_test_file(rel) {
                 if prev_minus_dev_null {
                     targets.new_test_files.push(rel.to_string());
@@ -682,26 +694,34 @@ fn discover_targeted_test_cmd_for_patch(
             let pkg_flag = parse_cargo_pkg_name(&cur.join("Cargo.toml"))
                 .map(|pkg| format!(" -p {pkg}"))
                 .unwrap_or_default();
-            if targets.rust_fns.len() == 1 {
-                return Some((
-                    format!("{cd_prefix}cargo test{pkg_flag} {} -- --nocapture", targets.rust_fns[0]),
-                    true,
-                ));
-            }
-            if targets.new_test_files.len() == 1 && targets.modified_test_files.is_empty() {
-                let nf = worktree.join(&targets.new_test_files[0]);
-                if let Ok(rel) = nf.strip_prefix(cur)
-                    && rel.starts_with("tests")
-                    && let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
-                    && is_safe_ident(stem)
-                {
-                    return Some((
-                        format!("{cd_prefix}cargo test{pkg_flag} --test {stem} -- --nocapture"),
-                        true,
-                    ));
+            // A function filter alone still builds every test target in the package.
+            let mut selector = String::new();
+            if let [file] = targets.rust_files.as_slice()
+                && let Ok(rel) = worktree.join(file).strip_prefix(cur)
+            {
+                if rel == Path::new("src/lib.rs") {
+                    selector = " --lib".into();
+                } else if let Ok(test) = rel.strip_prefix("tests") {
+                    let name = match (test.parent(), test.file_name()?.to_str()?) {
+                        (Some(parent), _) if parent == Path::new("") => test.file_stem(),
+                        (Some(parent), "main.rs") if parent.components().count() == 1 => parent.file_name(),
+                        _ => None,
+                    };
+                    if let Some(name) = name.and_then(|n| n.to_str())
+                        && !name.starts_with('-')
+                        && is_safe_ident(&name.replace('-', "_"))
+                    {
+                        selector = format!(" --test {name}");
+                    }
                 }
             }
-            return Some((format!("{cd_prefix}cargo test{pkg_flag} -- --nocapture"), false));
+            let mut narrowed = selector.starts_with(" --test ") && targets.new_test_files.len() == 1;
+            if let [name] = targets.rust_fns.as_slice() {
+                selector.push(' ');
+                selector.push_str(name);
+                narrowed = true;
+            }
+            return Some((format!("{cd_prefix}cargo test{pkg_flag}{selector} -- --nocapture"), narrowed));
         }
         if cur.join("go.mod").exists() {
             let rel_mod = cur.strip_prefix(worktree).ok()?;
@@ -840,6 +860,7 @@ fn has_nonzero_cargo_running(lower: &str) -> bool {
 
 fn run_timeout_command_reaping_pgid(
     worktree: &Path,
+    cargo_target: Option<PathBuf>,
     secs: &str,
     cmd_str: &str,
 ) -> std::io::Result<std::process::Output> {
@@ -847,6 +868,9 @@ fn run_timeout_command_reaping_pgid(
     use std::process::Stdio;
 
     let mut cmd = Command::new("timeout");
+    if cmd_str.contains("cargo test") && let Some(target) = cargo_target {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
     cmd.args(["--kill-after=5", secs, "sh", "-c", cmd_str])
         .current_dir(worktree)
         .stdout(Stdio::piped())
@@ -899,7 +923,7 @@ fn run_timeout_command_reaping_pgid(
     })
 }
 
-fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
+fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
     let effective_secs = timeout.as_secs().max(5);
     let effective_timeout = Duration::from_secs(effective_secs);
     let secs = effective_secs.to_string();
@@ -921,7 +945,7 @@ fn run_test_command(worktree: &Path, cmd_str: &str, sandbox: SandboxMode, sandbo
             out
         }
         SandboxMode::Auto | SandboxMode::Worktree => {
-            run_timeout_command_reaping_pgid(worktree, &secs, cmd_str)
+            run_timeout_command_reaping_pgid(worktree, cargo_target, &secs, cmd_str)
         }
     };
     let elapsed = cmd_start.elapsed();
@@ -1305,6 +1329,7 @@ new file mode 100644
         // while pytest exit 5 (no tests collected) is an infra_error.
         let py_import_err = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"ImportError: cannot import name parse_json\" >&2; exit 2' # pytest",
             SandboxMode::Worktree,
             "",
@@ -1316,6 +1341,7 @@ new file mode 100644
 
         let py_empty = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"no tests ran in 0.01s\"; exit 5' # pytest",
             SandboxMode::Worktree,
             "",
@@ -1368,8 +1394,22 @@ new file mode 100644
         assert!(narrowed);
         assert_eq!(
             cmd,
-            "cd 'codex-rs/core' && cargo test -p codex-core repro_oversized_line -- --nocapture"
+            "cd 'codex-rs/core' && cargo test -p codex-core --lib repro_oversized_line -- --nocapture"
         );
+
+        for (path, selector) in [
+            ("tests/edge-case.rs", "--test edge-case "),
+            ("tests/suite/main.rs", "--test suite "),
+            ("tests/suite/helper.rs", ""),
+            ("src/helper.rs", ""),
+        ] {
+            let patch = format!("--- /dev/null\n+++ b/codex-rs/core/{path}\n+#[test]\n+fn repro() {{}}\n");
+            let (cmd, targeted) = discover_targeted_test_cmd_for_patch(
+                &dir, "codex-rs/core/src/lib.rs", &extract_patch_test_targets(&patch),
+            ).unwrap();
+            assert!(targeted);
+            assert_eq!(cmd, format!("cd 'codex-rs/core' && cargo test -p codex-core {selector}repro -- --nocapture"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1386,6 +1426,7 @@ new file mode 100644
         // Missing Cargo.toml exit 101 must be infra_error (never verified=true)
         let missing = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"error: could not find Cargo.toml in /work or any parent directory\" >&2; exit 101' # cargo test -p codex-core foo",
             SandboxMode::Worktree,
             "",
@@ -1398,6 +1439,7 @@ new file mode 100644
         // Unknown package exit 101 must be infra_error
         let bad_pkg = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"error: package ID specification nope did not match any packages\" >&2; exit 101' # cargo test -p nope foo",
             SandboxMode::Worktree,
             "",
@@ -1410,6 +1452,7 @@ new file mode 100644
         // Generic exit 101 without test failure evidence must be infra_error
         let no_evidence = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"error: failed to resolve workspace\" >&2; exit 101' # cargo test -p demo foo",
             SandboxMode::Worktree,
             "",
@@ -1421,6 +1464,7 @@ new file mode 100644
         // Compile error exit 101 stays compile_error (NOT infra_error) for base inapplicable_new_code
         let compile_err = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"error: could not compile demo (lib test) due to 1 previous error\" >&2; exit 101' # cargo test -p demo foo",
             SandboxMode::Worktree,
             "",
@@ -1433,6 +1477,7 @@ new file mode 100644
         // Genuine failing cargo test exit 101 is NOT infra_error and NOT compile_error
         let real_fail = run_test_command(
             &dir,
+            None,
             "sh -c 'printf \"running 1 test\\ntest repro_bug ... FAILED\\ntest result: FAILED. 0 passed; 1 failed\\n\"; exit 101' # cargo test -p demo repro_bug",
             SandboxMode::Worktree,
             "",
@@ -1571,6 +1616,7 @@ new file mode 100644
 
         let compile = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"FAIL demo/pkg [build failed]\" >&2; exit 2'",
             SandboxMode::Worktree,
             "",
@@ -1583,6 +1629,7 @@ new file mode 100644
 
         let timed_out = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"still running\"; exit 124'",
             SandboxMode::Worktree,
             "",
@@ -1595,6 +1642,7 @@ new file mode 100644
 
         let oom = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"fatal error: runtime: out of memory\"; exit 137'",
             SandboxMode::Worktree,
             "",
@@ -1607,6 +1655,7 @@ new file mode 100644
 
         let empty = run_test_command(
             &dir,
+            None,
             "sh -c 'echo \"testing: warning: no tests to run\nno tests ran\"'",
             SandboxMode::Worktree,
             "",
@@ -1697,6 +1746,7 @@ new file mode 100644
         // 1. Real GNU timeout --kill-after=5 killing a SIGTERM-ignoring process via SIGKILL
         let forced = run_test_command(
             &dir,
+            None,
             "trap \"\" TERM; while true; do sleep 1; done",
             SandboxMode::Worktree,
             "",
@@ -1711,6 +1761,7 @@ new file mode 100644
         // 1b. Grandchild trapping SIGTERM must also be reaped after `timeout` exits 124 (no pipe hang)
         let nested_forced = run_test_command(
             &dir,
+            None,
             "sh -c 'trap \"\" TERM; while true; do sleep 1; done'",
             SandboxMode::Worktree,
             "",

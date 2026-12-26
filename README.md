@@ -193,6 +193,10 @@ routes = ["/"]
   `$XDG_CACHE_HOME/kantei/worktrees/`. Kantei removes each checkout and
   its Git registration before unlocking the path. External caches and
   symlink targets survive; files inside the checkout do not.
+  Local Rust repros use a Cargo target directory per locked slot in
+  `$XDG_CACHE_HOME/kantei/repro-targets/` (default `~/.cache/kantei/`
+  plus `repro-targets/`). Head and base never share a slot. Remove these
+  build artifacts when no reviews are running to reclaim disk space.
   In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
   repro verification and static gates run in ephemeral `--network none`
   Docker containers. UI audits always run on the host. Passing static
