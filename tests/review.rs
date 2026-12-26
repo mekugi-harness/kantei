@@ -50,7 +50,8 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
 #[test]
 fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     let repo = fixture(80);
-    let report = review(&repo, &[], 0);
+    fs::write(repo.path().join("scope.md"), "Retain legacy batch semantics").unwrap();
+    let report = review(&repo, &["--pr-context", "scope.md"], 0);
     assert_eq!(report["coverage"]["shards_completed"], 1);
     let mut inputs = std::collections::BTreeMap::new();
     for entry in fs::read_dir(repo.path()).unwrap().flatten() {
@@ -69,6 +70,7 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     assert_eq!(inputs.len(), 3);
     let common = &inputs["BLOCKING"];
     assert!(common.contains("EXPECTED_RESULT_79"));
+    assert!(!common.contains("Retain legacy batch semantics"));
     assert!(inputs["ADVISORY"].starts_with(common));
     assert!(inputs["AUDITOR"].starts_with(common));
 }
