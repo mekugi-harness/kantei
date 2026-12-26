@@ -8,13 +8,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-fn fixture() -> TempRepo {
+fn fixture(lines: usize) -> TempRepo {
     let repo = TempRepo::new("review");
     let dir = repo.path();
     write_files(dir, &[(".kantei.toml", "[diff]\nmax_shard_bytes = 16384\n")]);
     run_git(dir, &["add", ".kantei.toml"]);
     run_git(dir, &["commit", "-m", "base"]);
-    let body = (0..280).map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n")).collect::<String>();
+    let body = (0..lines).map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n")).collect::<String>();
     write_files(dir, &[("one.rs", &body), ("two.rs", &body)]);
     run_git(dir, &["add", "one.rs", "two.rs"]);
     run_git(dir, &["commit", "-m", "head"]);
@@ -48,12 +48,38 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
+    let repo = fixture(80);
+    let report = review(&repo, &[], 0);
+    assert_eq!(report["coverage"]["shards_completed"], 1);
+    let mut inputs = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(repo.path()).unwrap().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("request-") {
+            continue;
+        }
+        let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        if !req["cache_key"].as_str().unwrap().ends_with("-s0") {
+            continue;
+        }
+        let (input, selector) = req["user_input"].as_str().unwrap().trim_end().rsplit_once('\n').unwrap();
+        let role = selector.split_whitespace().last().unwrap();
+        assert_eq!(req["allow_tool_calls"], role != "AUDITOR");
+        inputs.insert(role.to_owned(), input.to_owned());
+    }
+    assert_eq!(inputs.len(), 3);
+    let common = &inputs["BLOCKING"];
+    assert!(common.contains("EXPECTED_RESULT_79"));
+    assert!(inputs["ADVISORY"].starts_with(common));
+    assert!(inputs["AUDITOR"].starts_with(common));
+}
+
+#[test]
 fn critic_turn_limits_reach_the_right_sidecars() {
     for (args, shard, cross) in [
         (vec![], 24, 36),
         (vec!["--max-critic-steps", "4", "--max-xbound-steps", "2"], 4, 2),
     ] {
-        let repo = fixture();
+        let repo = fixture(280);
         let report = review(&repo, &args, 0);
         assert_eq!(report["coverage"]["shards_completed"], 2);
         let mut critics = Vec::new();
@@ -79,7 +105,7 @@ fn critic_turn_limits_reach_the_right_sidecars() {
 
 #[test]
 fn interrupted_turns_keep_usage_without_guessing_cache_hits() {
-    let repo = fixture();
+    let repo = fixture(280);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
