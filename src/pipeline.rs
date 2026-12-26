@@ -1670,7 +1670,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let effort = routing.critic_effort.clone();
         let backend_str = routing.backend.clone();
         let tier_str = routing.service_tier.clone();
-        let max_steps = effective_max_xbound_steps;
+        let max_steps = effective_max_critic_steps;
         let base_sha = base_sha.clone();
         let head_sha = head_sha.clone();
         let pr_ctx = pr_context_text.clone();
@@ -1871,7 +1871,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let effort = routing.critic_effort.clone();
         let backend_str = routing.backend.clone();
         let tier_str = routing.service_tier.clone();
-        let max_steps = effective_max_critic_steps;
+        let max_steps = effective_max_xbound_steps;
         let base_sha = base_sha.clone();
         let head_sha = head_sha.clone();
         let pr_ctx = pr_context_text.clone();
