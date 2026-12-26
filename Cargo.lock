@@ -415,8 +415,8 @@ dependencies = [
 
 [[package]]
 name = "kagami"
-version = "0.12.4"
-source = "git+https://github.com/mekugi-harness/kagami?tag=v0.12.4#617d372df5e6102fd00436d444c6fd0358bb5423"
+version = "0.14.0"
+source = "git+https://github.com/mekugi-harness/kagami?tag=v0.14.0#887541f750c5c6d46756190d4b87394b1d9ffc71"
 dependencies = [
  "anyhow",
  "blake3",
@@ -433,7 +433,9 @@ dependencies = [
  "tree-sitter-bash",
  "tree-sitter-go",
  "tree-sitter-javascript",
+ "tree-sitter-php",
  "tree-sitter-rust",
+ "tree-sitter-swift",
  "tree-sitter-typescript",
  "unicode-normalization",
  "zstd",
@@ -441,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "kantei"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -999,10 +1001,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
+name = "tree-sitter-php"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44cecf5bb92ef5e999269a2554b914218888cb1cbaab0e8d445c39610f6b918c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-rust"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439e577dbe07423ec2582ac62c7531120dbfccfa6e5f92406f93dd271a120e45"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-swift"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2688c06564afa397313e0db17d140a73e2c6a47f3884794614246167c9dd5dfd"
 dependencies = [
  "cc",
  "tree-sitter-language",
