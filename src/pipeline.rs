@@ -1669,21 +1669,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let prep_scip_files = opts.scip_files;
     let has_overlay = !prep_scip_files.is_empty() || !prep_kagami_cfg.scip_files.is_empty();
     let generated: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-    let analyze = move || -> Result<_> {
+    let analyze = move || {
         let mut scope = KagamiDiffScope::from_changed_files(&prep_files, &generated, &diffs);
         scope.review_excludes = Some(kantei_cfg.diff.exclude_globs);
         let (index, evidence) = analyze_diff(
             &prep_repo, &prep_target, &scope, &prep_kagami_cfg, &prep_scip_files,
         );
-        let gate = approach_gate::evaluate_gate_for_repo(
-            &prep_repo,
-            &prep_target.base_sha,
-            &prep_target.head_sha,
-            prep_approach_mode,
-            &prep_files,
-        )?;
+        let gate = approach_gate::evaluate_gate_for_diff(prep_approach_mode, &prep_files, &diffs);
         let submodules = repro::detect_uninitialized_submodules(&prep_repo);
-        Ok((index, evidence, scope.head_to_base, gate, diffs, generated, submodules))
+        (index, evidence, scope.head_to_base, gate, diffs, generated, submodules)
     };
 
     // Checks run in isolated worktrees. Pinned Git objects are independent
@@ -1696,7 +1690,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     let static_gates_outcome = checks?;
     let (kagami, kagami_preflight, head_to_base, gate_eval, mut diffs, generated_set,
-        uninit_repo_submodules) = analysis??;
+        uninit_repo_submodules) = analysis?;
     let mut had_stage_error = static_gates_outcome.infra_error;
     let mut stage_diagnostics = Vec::new();
     if static_gates_outcome.infra_error {

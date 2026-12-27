@@ -1,9 +1,7 @@
 use crate::git::{self, ChangedFile};
 use crate::types::{ApproachGateDecision, ApproachGateMetrics};
-use anyhow::Result;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApproachMode {
@@ -84,117 +82,25 @@ pub fn is_excluded_from_gate(file: &ChangedFile) -> bool {
     false
 }
 
-/// Parses git diff --unified=0 base..head into per-file lists of added lines (without leading '+').
-pub fn extract_added_lines_by_file(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
-) -> Result<HashMap<String, Vec<String>>> {
-    let range = format!("{base_sha}..{head_sha}");
-    let raw = git::diff_stdout(repo, &["--unified=0", &range])?;
-    Ok(parse_added_lines_from_diff(&raw))
-}
-
-pub fn parse_added_lines_from_diff(raw_diff: &str) -> HashMap<String, Vec<String>> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut current_file: Option<String> = None;
-    let mut in_hunk = false;
-    for line in raw_diff.lines() {
-        if line.starts_with("diff --git ") {
-            current_file = None;
-            in_hunk = false;
-            continue;
-        }
-        if !in_hunk && let Some(path) = parse_diff_plus_header(line) {
-            current_file = Some(path);
-            continue;
-        }
-        if line.starts_with("@@") {
-            in_hunk = true;
-            continue;
-        }
-        if !in_hunk && (line.starts_with("+++ ") || line.starts_with("--- ")) {
-            continue;
-        }
-        if let Some(code) = line.strip_prefix('+')
-            && let Some(file) = &current_file
-        {
-            map.entry(file.clone()).or_default().push(code.to_string());
-        }
-    }
-    map
-}
-
-fn parse_diff_plus_header(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("+++ ")?;
-    if rest == "/dev/null" {
-        return None;
-    }
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let unquoted = unescape_git_quoted_path(quoted)?;
-        return Some(unquoted.strip_prefix("b/").unwrap_or(&unquoted).to_string());
-    }
-    let cleaned = rest.trim_end_matches('\t');
-    Some(cleaned.strip_prefix("b/").unwrap_or(cleaned).to_string())
-}
-
-fn unescape_git_quoted_path(s: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let raw = s.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i] {
-            b'"' => return String::from_utf8(bytes).ok(),
-            b'\\' if i + 1 < raw.len() => {
-                i += 1;
-                match raw[i] {
-                    b'n' => bytes.push(b'\n'),
-                    b't' => bytes.push(b'\t'),
-                    b'r' => bytes.push(b'\r'),
-                    b'\\' => bytes.push(b'\\'),
-                    b'"' => bytes.push(b'"'),
-                    b'0'..=b'7' if i + 2 < raw.len() => {
-                        let oct = std::str::from_utf8(&raw[i..i + 3]).ok()?;
-                        let val = u8::from_str_radix(oct, 8).ok()?;
-                        bytes.push(val);
-                        i += 2;
-                    }
-                    other => bytes.push(other),
-                }
-            }
-            other => bytes.push(other),
-        }
-        i += 1;
-    }
-    None
-}
-
-pub fn evaluate_gate_for_repo(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
+pub fn evaluate_gate_for_diff(
     mode: ApproachMode,
     files: &[ChangedFile],
-) -> Result<GateEvaluation> {
-    if mode == ApproachMode::ForceOff {
-        return Ok(GateEvaluation {
-            decision: ApproachGateDecision {
-                triggered: false,
-                override_mode: mode.as_str().to_string(),
-                reasons: Vec::new(),
-                metrics: ApproachGateMetrics::default(),
-            },
-            file_summaries: Vec::new(),
-            added_lines_by_file: HashMap::new(),
-        });
+    diffs: &HashMap<String, String>,
+) -> GateEvaluation {
+    let mut added_lines_by_file = HashMap::new();
+    if mode != ApproachMode::ForceOff {
+        for (path, patch) in diffs {
+            let added: Vec<_> = patch.lines()
+                .skip_while(|line| !line.starts_with("@@ "))
+                .filter_map(|line| line.strip_prefix('+').map(str::to_owned))
+                .collect();
+            if !added.is_empty() {
+                added_lines_by_file.insert(path.clone(), added);
+            }
+        }
     }
-    let added_lines_by_file = extract_added_lines_by_file(repo, base_sha, head_sha)?;
     let (decision, file_summaries) = evaluate_gate_detailed(mode, files, &added_lines_by_file);
-    Ok(GateEvaluation {
-        decision,
-        file_summaries,
-        added_lines_by_file,
-    })
+    GateEvaluation { decision, file_summaries, added_lines_by_file }
 }
 
 #[cfg(test)]
@@ -758,16 +664,24 @@ mod tests {
     fn test_diff_header_with_spaces_and_quotes() {
         let raw = "diff --git a/src/Preview Engine.ts b/src/Preview Engine.ts\n\
 +++ b/src/Preview Engine.ts\t\n\
-@@ -0,0 +1,2 @@\n\
+@@ -1 +1,3 @@\n\
+ unchanged\n\
 +const bytes = input.as_bytes();\n\
 +const in_quote = false;\n\
 diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
 +++ \"b/src/dir\\tquoted.rs\"\n\
 @@ -0,0 +1,1 @@\n\
 +let x = 1;\n";
-        let parsed = parse_added_lines_from_diff(raw);
-        assert_eq!(parsed.get("src/Preview Engine.ts").map(Vec::len), Some(2));
-        assert_eq!(parsed.get("src/dir\tquoted.rs").map(Vec::len), Some(1));
+        let files = [
+            prod_file("src/Preview Engine.ts", "M", 2, 0),
+            prod_file("src/dir\tquoted.rs", "A", 1, 0),
+        ];
+        let diffs = git::parse_diff_by_file(raw);
+        let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs);
+        assert_eq!(gate.added_lines_by_file["src/Preview Engine.ts"], [
+            "const bytes = input.as_bytes();", "const in_quote = false;",
+        ]);
+        assert_eq!(gate.added_lines_by_file["src/dir\tquoted.rs"], ["let x = 1;"]);
     }
 
     #[test]
