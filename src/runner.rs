@@ -74,6 +74,17 @@ pub struct RepoReadContext {
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
+    runtime: tokio::sync::OnceCell<TempRuntimeFile>,
+}
+
+impl RepoReadContext {
+    pub fn new(repo: PathBuf, base_sha: String, head_sha: String, kagami: KagamiIndex) -> Self {
+        Self {
+            repo, base_sha, head_sha, kagami,
+            usage: UsageLedger::default(),
+            runtime: tokio::sync::OnceCell::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +141,7 @@ enum RuntimeEvent {
     #[serde(other)] Other,
 }
 
+#[derive(Debug)]
 struct TempRuntimeFile(PathBuf);
 impl Drop for TempRuntimeFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
 
@@ -262,7 +274,12 @@ pub async fn run_stage(
     enable_code_mode: bool, profile: ToolProfile, cache_key: String,
 ) -> Result<StageOutput> {
     let temp_dir = resolve_abs_temp_dir()?;
-    let runtime_file = write_temp_runtime(&temp_dir)?;
+    // Concurrent sidecars read the same immutable bundle. The review owns
+    // its cleanup even if an individual stage is cancelled.
+    let runtime_file = ctx.runtime.get_or_try_init(|| async {
+        let dir = temp_dir.clone();
+        tokio::task::spawn_blocking(move || write_temp_runtime(&dir)).await?
+    }).await?;
     let mut cmd = Command::new("bun");
     cmd.arg("--no-env-file")
         .arg(&runtime_file.0)
@@ -662,13 +679,7 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        let ctx = RepoReadContext {
-            usage: UsageLedger::default(),
-            repo: dir.clone(),
-            base_sha,
-            head_sha,
-            kagami,
-        };
+        let ctx = RepoReadContext::new(dir.clone(), base_sha, head_sha, kagami);
 
         // Git would also match src/i.ts if [id] were a pathspec character class.
         let diff = dispatch_tool(

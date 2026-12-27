@@ -203,7 +203,8 @@ fn blocking_critics_take_the_first_six_slots() {
     fs::write(dir.join("bun"), r#"#!/bin/sh
 IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
-echo "$$" >> "$HOME/starts"
+test -s "$2" || exit 1
+printf '%s\t%s\n' "$$" "$2" >> "$HOME/starts"
 n=0
 while [ "$(wc -l < "$HOME/starts")" -lt 6 ]; do
     n=$((n+1))
@@ -215,7 +216,11 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     let report = review(&repo, &[], 0);
     assert_eq!(report["coverage"]["shards_completed"], 5);
     let starts = fs::read_to_string(dir.join("starts")).unwrap();
-    let mut roles: Vec<_> = starts.lines().take(6).map(|pid| {
+    let launches: Vec<_> = starts.lines().map(|line| line.split_once('\t').unwrap()).collect();
+    let bundle = launches[0].1;
+    assert!(launches.iter().all(|(_, path)| *path == bundle));
+    assert!(!std::path::Path::new(bundle).exists(), "review left its bundle behind");
+    let mut roles: Vec<_> = launches.iter().take(6).map(|(pid, _)| {
         let request = fs::read(dir.join(format!("request-{pid}"))).unwrap();
         let req: Value = serde_json::from_slice(&request).unwrap();
         req["cache_key"].as_str().unwrap().rsplit('-').next().unwrap().to_owned()

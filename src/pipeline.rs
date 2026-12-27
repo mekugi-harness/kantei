@@ -1639,13 +1639,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
         None => String::new(),
     };
-    let read_ctx = Arc::new(RepoReadContext {
-        usage: runner::UsageLedger::default(),
-        repo: repo.clone(),
-        base_sha: base_sha.clone(),
-        head_sha: head_sha.clone(),
-        kagami: kagami.clone(),
-    });
+    let read_ctx = Arc::new(RepoReadContext::new(
+        repo.clone(), base_sha.clone(), head_sha.clone(), kagami.clone(),
+    ));
 
     if !shard_plan.overflow_prod_files.is_empty() {
         had_stage_error = true;
