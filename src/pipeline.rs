@@ -1154,16 +1154,83 @@ pub(crate) fn evaluate_diff_preflight_guard(
     Ok(None)
 }
 
+#[derive(Default)]
 struct AdvisoryOutcome {
     doc_findings: Vec<DocWordingFinding>,
     perf_findings: Vec<PerfFinding>,
     test_quality_findings: Vec<TestQualityFinding>,
-    diagnostics: Vec<StageDiagnostic>,
 }
 
-struct AuditorOutcome {
-    bloat_candidates: Vec<BloatCandidate>,
-    diagnostics: Vec<StageDiagnostic>,
+#[derive(Clone)]
+struct AuxiliaryStages {
+    auth: auth::ResolvedAuth,
+    service_tier: ServiceTier,
+    read_ctx: Arc<RepoReadContext>,
+    llm_sem: Arc<Semaphore>,
+    deadline: std::time::Instant,
+}
+
+impl AuxiliaryStages {
+    async fn run<T: serde::de::DeserializeOwned>(
+        self,
+        stage: &str,
+        model: String,
+        plan: StagePromptPlan,
+        initial_turn_state: Option<String>,
+        max_steps: usize,
+        enable_code_mode: bool,
+    ) -> Result<Option<T>> {
+        let rem_ms = self.deadline.saturating_duration_since(std::time::Instant::now()).as_millis();
+        if rem_ms < 5_000 {
+            return Ok(None);
+        }
+        let _permit = self.llm_sem.acquire().await.context("llm semaphore closed")?;
+        let rem_ms = self.deadline.saturating_duration_since(std::time::Instant::now()).as_millis();
+        let cfg = StageConfig {
+            stage: stage.into(),
+            auth: self.auth,
+            model,
+            service_tier: self.service_tier,
+            thinking_effort: plan.thinking_effort,
+            max_steps,
+            timeout_ms: rem_ms.max(5_000) as u64,
+            initial_turn_state,
+        };
+        let output = runner::run_stage(
+            &cfg,
+            self.read_ctx,
+            prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+            plan.user_input,
+            enable_code_mode,
+            runner::ToolProfile::FullReadOnly,
+            plan.cache_key,
+        ).await.context("stage error (fail-open)")?;
+        let parsed = serde_json::from_str(extract_json_object(&output.text))
+            .context("invalid JSON (fail-open)")?;
+        Ok(Some(parsed))
+    }
+}
+
+async fn finish_auxiliary<T: Default>(
+    deadline: tokio::time::Instant,
+    stage: &str,
+    task: tokio::task::JoinHandle<Result<Option<T>>>,
+) -> (T, StageDiagnostic) {
+    let result = match finish_by(deadline, task).await {
+        Ok(joined) => joined.context("task join error (fail-open)").and_then(|r| r),
+        Err(_) => {
+            let name = if stage == "advisory_critic" { "advisory" } else { "auditor" };
+            return (T::default(), StageDiagnostic::new(
+                stage, "skipped", format!("{name} stage did not finish before deadline (fail-open)"),
+            ));
+        }
+    };
+    let diagnostic = match result {
+        Ok(Some(value)) => return (value, StageDiagnostic::new(stage, "ok", "")),
+        Ok(None) => StageDiagnostic::new(stage, "skipped", "skipped: insufficient remaining deadline"),
+        Err(e) => StageDiagnostic::new(stage, "error", format!("{e:#}")),
+    };
+    (T::default(), diagnostic)
 }
 
 enum Stage23Result {
@@ -2071,222 +2138,62 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     };
 
+    let auxiliary = AuxiliaryStages {
+        auth: auth.clone(),
+        service_tier,
+        read_ctx: Arc::clone(&read_ctx),
+        llm_sem: Arc::clone(&llm_sem),
+        deadline: run_deadline,
+    };
     let make_advisory_fut = {
-        let llm_sem = Arc::clone(&llm_sem);
-        let read_ctx = Arc::clone(&read_ctx);
-        let auth = auth.clone();
+        let auxiliary = auxiliary.clone();
         let model = model.clone();
-        let repo = repo.clone();
-        let base_sha_c = base_sha.clone();
-        let head_sha_c = head_sha.clone();
-        let ckey = advisory_plan.cache_key;
-        let input = advisory_plan.user_input;
-        let effort = advisory_plan.thinking_effort;
-        move |initial_turn_state: Option<String>| async move {
-            let mut out = AdvisoryOutcome {
-                doc_findings: Vec::new(),
-                perf_findings: Vec::new(),
-                test_quality_findings: Vec::new(),
-                diagnostics: Vec::new(),
+        move |initial_turn_state| async move {
+            let ctx = Arc::clone(&auxiliary.read_ctx);
+            let Some(parsed) = auxiliary.run::<AdvisoryCriticResponse>(
+                "advisory_critic", model, advisory_plan, initial_turn_state, 6, true,
+            ).await? else {
+                return Ok(None);
             };
-            let rem_ms = run_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            if rem_ms < 5_000 {
-                out.diagnostics.push(StageDiagnostic::new(
-                    "advisory_critic",
-                    "skipped",
-                    "skipped: insufficient remaining deadline",
-                ));
-                return out;
-            }
-            let _permit = match llm_sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => {
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "advisory_critic",
-                        "error",
-                        format!("llm semaphore closed: {e}"),
-                    ));
-                    return out;
-                }
+            let file_exists = |file: &str| {
+                git::file_exists_at_ref(&ctx.repo, &ctx.head_sha, file)
+                    || git::file_exists_at_ref(&ctx.repo, &ctx.base_sha, file)
             };
-            let rem_ms = run_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .max(5_000) as u64;
-            let cfg = StageConfig {
-                stage: "advisory_critic".into(),
-                auth,
-                model,
-                service_tier,
-                thinking_effort: effort,
-                max_steps: 6,
-                timeout_ms: rem_ms,
-                initial_turn_state,
-            };
-            match runner::run_stage(
-                &cfg,
-                read_ctx,
-                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                input,
-                true,
-                runner::ToolProfile::FullReadOnly,
-                ckey,
-            )
-            .await
-            {
-                Ok(stage_out) => {
-                    match serde_json::from_str::<AdvisoryCriticResponse>(extract_json_object(&stage_out.text)) {
-                        Ok(parsed) => {
-                            out.diagnostics.push(StageDiagnostic::new(
-                                "advisory_critic",
-                                "ok",
-                                "",
-                            ));
-                            out.doc_findings = parsed
-                                .doc_and_wording_findings
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, d)| DocWordingFinding {
-                                    id: format!("D-{:03}", i + 1),
-                                    file: d.file,
-                                    lines: d.lines,
-                                    summary: d.summary,
-                                })
-                                .collect();
-                            out.perf_findings = filter_perf_findings(parsed.perf_findings, |file| {
-                                git::file_exists_at_ref(&repo, &head_sha_c, file)
-                                    || git::file_exists_at_ref(&repo, &base_sha_c, file)
-                            });
-                            out.test_quality_findings =
-                                filter_test_quality_findings(parsed.test_quality_findings, |file| {
-                                    git::file_exists_at_ref(&repo, &head_sha_c, file)
-                                        || git::file_exists_at_ref(&repo, &base_sha_c, file)
-                                });
-                        }
-                        Err(e) => {
-                            out.diagnostics.push(StageDiagnostic::new(
-                                "advisory_critic",
-                                "error",
-                                format!("invalid JSON (fail-open): {e}"),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "advisory_critic",
-                        "error",
-                        format!("stage error (fail-open): {e:#}"),
-                    ));
-                }
-            }
-            out
+            Ok(Some(AdvisoryOutcome {
+                doc_findings: parsed.doc_and_wording_findings.into_iter()
+                    .enumerate()
+                    .map(|(i, d)| DocWordingFinding {
+                        id: format!("D-{:03}", i + 1),
+                        file: d.file,
+                        lines: d.lines,
+                        summary: d.summary,
+                    })
+                    .collect(),
+                perf_findings: filter_perf_findings(parsed.perf_findings, file_exists),
+                test_quality_findings: filter_test_quality_findings(parsed.test_quality_findings, file_exists),
+            }))
         }
     };
-
     let make_auditor_fut = {
-        let llm_sem = Arc::clone(&llm_sem);
-        let read_ctx = Arc::clone(&read_ctx);
-        let auth = auth.clone();
         let model = auditor_model.clone();
-        let effort = auditor_plan.thinking_effort;
-        let ckey = auditor_plan.cache_key;
-        let input = auditor_plan.user_input;
-        move |initial_turn_state: Option<String>| async move {
-            let mut out = AuditorOutcome {
-                bloat_candidates: Vec::new(),
-                diagnostics: Vec::new(),
+        move |initial_turn_state| async move {
+            let Some(parsed) = auxiliary.run::<AuditorResponse>(
+                "subtractive_auditor", model, auditor_plan, initial_turn_state, 2, false,
+            ).await? else {
+                return Ok(None);
             };
-            let rem_ms = run_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            if rem_ms < 5_000 {
-                out.diagnostics.push(StageDiagnostic::new(
-                    "subtractive_auditor",
-                    "skipped",
-                    "skipped: insufficient remaining deadline",
-                ));
-                return out;
-            }
-            let _permit = match llm_sem.acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => {
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "subtractive_auditor",
-                        "error",
-                        format!("llm semaphore closed: {e}"),
-                    ));
-                    return out;
-                }
-            };
-            let rem_ms = run_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .max(5_000) as u64;
-            let cfg = StageConfig {
-                stage: "subtractive_auditor".into(),
-                auth,
-                model,
-                service_tier,
-                thinking_effort: effort,
-                max_steps: 2,
-                timeout_ms: rem_ms,
-                initial_turn_state,
-            };
-            match runner::run_stage(
-                &cfg,
-                read_ctx,
-                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                input,
-                false,
-                runner::ToolProfile::FullReadOnly,
-                ckey,
-            )
-            .await
-            {
-                Ok(aud_out) => {
-                    match serde_json::from_str::<AuditorResponse>(extract_json_object(&aud_out.text)) {
-                        Ok(parsed) => {
-                            out.diagnostics.push(StageDiagnostic::new(
-                                "subtractive_auditor",
-                                "ok",
-                                "",
-                            ));
-                            out.bloat_candidates = parsed
-                                .bloat_candidates
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, b)| BloatCandidate {
-                                    id: format!("B-{:03}", i + 1),
-                                    source: b.source,
-                                    file: b.file,
-                                    lines: b.lines,
-                                    kind: b.kind,
-                                    rationale: b.rationale,
-                                    estimated_loc_saved: b.estimated_loc_saved,
-                                })
-                                .collect();
-                        }
-                        Err(e) => {
-                            out.diagnostics.push(StageDiagnostic::new(
-                                "subtractive_auditor",
-                                "error",
-                                format!("invalid JSON (fail-open): {e}"),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "subtractive_auditor",
-                        "error",
-                        format!("stage error (fail-open): {e:#}"),
-                    ));
-                }
-            }
-            out
+            Ok(Some(parsed.bloat_candidates.into_iter()
+                .enumerate()
+                .map(|(i, b)| BloatCandidate {
+                    id: format!("B-{:03}", i + 1),
+                    source: b.source,
+                    file: b.file,
+                    lines: b.lines,
+                    kind: b.kind,
+                    rationale: b.rationale,
+                    estimated_loc_saved: b.estimated_loc_saved,
+                })
+                .collect::<Vec<_>>()))
         }
     };
 
@@ -2363,28 +2270,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let approach_handle = tokio::spawn(approach_fut);
 
-    // Spawn any auxiliary stage that is not sharing Shard 0's cache immediately at t=0;
-    // defer cache-sharing auxiliary stages until Stage 1a (Shard 0) completes so they hit
-    // the warm `kantei-{head}-s0` prompt cache concurrently alongside Stage 2->3.
-    let mut adv_fn_opt = Some(make_advisory_fut);
-    let mut aud_fn_opt = Some(make_auditor_fut);
-    let early_adv_handle = if !defer_adv_after_stage1a {
-        adv_fn_opt.take().map(|f| tokio::spawn(f(None)))
-    } else {
-        None
-    };
-    let early_aud_handle = if !defer_aud_after_stage1a {
-        aud_fn_opt.take().map(|f| tokio::spawn(f(None)))
-    } else {
-        None
-    };
-
-    let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a || defer_aud_after_stage1a {
+    // Only stages sharing shard 0 wait for its turn state. The auditor
+    // can share only when advisory also shares (one production shard).
+    let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a {
         let s1b_handle = tokio::spawn(stage1b_fut);
-        let s1a = stage1a_fut.await;
-        let s0_turn_state = s1a.shard_turn_states.get(&0).cloned();
-        let adv_handle = early_adv_handle.unwrap_or_else(|| tokio::spawn(adv_fn_opt.take().unwrap()(s0_turn_state.clone())));
-        let aud_handle = early_aud_handle.unwrap_or_else(|| tokio::spawn(aud_fn_opt.take().unwrap()(s0_turn_state)));
+        let (s1a, aud_handle) = if defer_aud_after_stage1a {
+            let s1a = stage1a_fut.await;
+            let state = s1a.shard_turn_states.get(&0).cloned();
+            (s1a, tokio::spawn(make_auditor_fut(state)))
+        } else {
+            let aud_handle = tokio::spawn(make_auditor_fut(None));
+            (stage1a_fut.await, aud_handle)
+        };
+        let state = s1a.shard_turn_states.get(&0).cloned();
+        let adv_handle = tokio::spawn(make_advisory_fut(state));
         let s1b = match s1b_handle.await {
             Ok(v) => v,
             Err(e) => Stage1bOutcome {
@@ -2401,13 +2300,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         };
         (adv_handle, aud_handle, s1a, s1b)
     } else {
-        let adv_handle = early_adv_handle.unwrap();
-        let aud_handle = early_aud_handle.unwrap();
+        let adv_handle = tokio::spawn(make_advisory_fut(None));
+        let aud_handle = tokio::spawn(make_auditor_fut(None));
         let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
         (adv_handle, aud_handle, s1a, s1b)
     };
-
-
 
     if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
         let fb = fallback_backend.take().unwrap();
@@ -3071,53 +2968,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Collect each optional/approach stage independently against the same absolute deadline
     // so a slow advisory/auditor task never discards a completed Approach Challenger result.
     let opt_deadline = tokio::time::Instant::from_std(run_deadline);
-    let (adv_res, aud_res, app_res) = tokio::join!(
-        finish_by(opt_deadline, adv_handle),
-        finish_by(opt_deadline, aud_handle),
+    let ((adv, adv_diag), (bloat_candidates, aud_diag), app_res) = tokio::join!(
+        finish_auxiliary(opt_deadline, "advisory_critic", adv_handle),
+        finish_auxiliary(opt_deadline, "subtractive_auditor", aud_handle),
         finish_by(opt_deadline, approach_handle),
     );
-    let adv = match adv_res {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => AdvisoryOutcome {
-            doc_findings: Vec::new(),
-            perf_findings: Vec::new(),
-            test_quality_findings: Vec::new(),
-            diagnostics: vec![StageDiagnostic::new(
-                "advisory_critic",
-                "error",
-                format!("task join error (fail-open): {e}"),
-            )],
-        },
-        Err(_) => AdvisoryOutcome {
-            doc_findings: Vec::new(),
-            perf_findings: Vec::new(),
-            test_quality_findings: Vec::new(),
-            diagnostics: vec![StageDiagnostic::new(
-                "advisory_critic",
-                "skipped",
-                "advisory stage did not finish before deadline (fail-open)",
-            )],
-        },
-    };
-    let aud = match aud_res {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => AuditorOutcome {
-            bloat_candidates: Vec::new(),
-            diagnostics: vec![StageDiagnostic::new(
-                "subtractive_auditor",
-                "error",
-                format!("task join error (fail-open): {e}"),
-            )],
-        },
-        Err(_) => AuditorOutcome {
-            bloat_candidates: Vec::new(),
-            diagnostics: vec![StageDiagnostic::new(
-                "subtractive_auditor",
-                "skipped",
-                "auditor stage did not finish before deadline (fail-open)",
-            )],
-        },
-    };
     let (approach_findings, approach_meta, approach_dropped_entries, approach_fatal, approach_diag) =
         match app_res {
             Ok(Ok(v)) => v,
@@ -3158,8 +3013,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     if approach_fatal {
         had_stage_error = true;
     }
-    stage_diagnostics.extend(adv.diagnostics);
-    stage_diagnostics.extend(aud.diagnostics);
+    stage_diagnostics.extend([adv_diag, aud_diag]);
     if let Some(d) = approach_diag {
         stage_diagnostics.push(d);
     }
@@ -3204,7 +3058,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         doc_and_wording_findings: adv.doc_findings,
         perf_findings: adv.perf_findings,
         test_quality_findings: adv.test_quality_findings,
-        bloat_candidates: aud.bloat_candidates,
+        bloat_candidates,
         rejected_findings,
         approach_findings,
         approach_meta,

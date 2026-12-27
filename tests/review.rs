@@ -277,6 +277,24 @@ esac
 }
 
 #[test]
+fn invalid_advisory_reply_keeps_the_completed_audit() {
+    let repo = fixture(20);
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *ACTIVE\ STAGE:\ ADVISORY*) text='not JSON';;
+  *ACTIVE\ STAGE:\ AUDITOR*) text='{\"bloat_candidates\":[{\"file\":\"two.rs\",\"lines\":[1,1],\"source\":\"subtractive_auditor\",\"kind\":\"duplicate\",\"rationale\":\"unused copy\",\"estimated_loc_saved\":20}]}';;
+  *) text='{\"candidates\":[]}';;
+esac
+printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
+"#).unwrap();
+    let report = review(&repo, &[], 0);
+    assert_eq!(report["bloat_candidates"][0]["file"], "two.rs");
+    let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
+    assert!(rows.iter().any(|d| d["stage"] == "advisory_critic" && d["status"] == "error"));
+}
+
+#[test]
 fn interrupted_turns_keep_usage_without_guessing_cache_hits() {
     let repo = fixture(280);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
