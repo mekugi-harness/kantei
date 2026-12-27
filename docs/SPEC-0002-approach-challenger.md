@@ -85,7 +85,11 @@ Standard code review prompts fail to question whole-PR design because line-level
 - `pr_intent`: PR title, description (capped to 4 KB), commit subjects, linked issue summary.
 - `file_concentration`: top 25 changed production files sorted by `prod_added_loc` descending with `branch_density`, `new_state_types`, and `triggered_signals`.
 - `kagami_boundary_map`: changed symbols, external callers, cross-crate/cross-language edges, `similar_implementations`, and `dead_scaffolding` (reusing the bounded 15s `kagami` run).
-- `new_surface_inventory`: public type/trait signatures, state-machine enums, wire/HTTP routes, `unsafe`/syscall sites, and manifest dependency deltas.
+- `new_surface_inventory`: public type/trait signatures, state-machine
+  enums, wire/HTTP routes, `unsafe`/syscall sites and manifest dependency
+  deltas from the same production changes as the gate. Test files,
+  generated files and `[diff].exclude_globs` matches cannot fill it,
+  even when `--approach` forces the review.
 - `repo_primitives`: workspace crates, existing `Cargo.toml`/`package.json` dependencies, and shared module index.
 
 ## 4. Two-Stage Challenge + Steelman Falsifier Pipeline

@@ -104,6 +104,10 @@ Source spans and boundary line ranges are one-based and inclusive.
 - `boundaries` shows callers, callees and language bridges for changed
   symbols. Analysis considers up to 200 symbols and reports up to 30.
   Each symbol lists up to eight files per direction and eight bridges.
+  When the analysis limit applies, connected symbols take priority
+  and files take turns. A review can also show critics short excerpts
+  from production callers at the pinned head. The offline report
+  contains only the boundary data, not the source excerpts.
 
 `dead` and `doc_diagnostics` each show up to 25 `symbols` with a
 `total_dead` count. `unchanged_dead` shows up to 10 `symbols` with
@@ -147,6 +151,12 @@ Check `diagnostic.status` and the process exit code together.
   increase this and the overall `--timeout-secs` budget. Process shutdown
   and cleanup can extend elapsed time beyond these budgets.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
+- `--no-cache`: Bypass local stage checkpoints for this run. Otherwise,
+  Kantei can reuse completed blocking, advisory and audit results for
+  the same revisions, prompt and inference settings. It still checks
+  candidates against the diff and runs the applicable proof steps.
+  A graph error or an external SCIP index disables reviewer checkpoints.
+  Provider prompt caching is separate.
 - `--no-static-gates`: Skip repository static checks and the `[togi]` check (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
 - `-p, --profile <name>`: Harness profile name. Loads `${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai` (model, reasoning effort, service tier, and `[model_providers.<provider>]` endpoint/credentials) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude` (model, effort, `ANTHROPIC_BASE_URL`, credentials, and allowlisted provider env). Also supported on `kantei doctor` and via `.kantei.toml` `[inference].profile`.
