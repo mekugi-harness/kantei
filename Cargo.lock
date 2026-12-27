@@ -415,8 +415,8 @@ dependencies = [
 
 [[package]]
 name = "kagami"
-version = "0.14.0"
-source = "git+https://github.com/mekugi-harness/kagami?tag=v0.14.0#887541f750c5c6d46756190d4b87394b1d9ffc71"
+version = "0.14.1"
+source = "git+https://github.com/mekugi-harness/kagami?tag=v0.14.1#73bcd29de4af6952d9ca4381905843df983677e9"
 dependencies = [
  "anyhow",
  "blake3",
