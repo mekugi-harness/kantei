@@ -1254,6 +1254,7 @@ mod tests {
                 lines: [10 + i, 40 + i],
                 direct_callers: 5 + i,
                 direct_callees: 3,
+                caller_examples: Vec::new(),
                 external_caller_files: (0..6)
                     .map(|j| format!("src/caller_{i}_{j}.rs"))
                     .collect(),

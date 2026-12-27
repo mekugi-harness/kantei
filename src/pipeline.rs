@@ -542,7 +542,7 @@ fn sort_stage_diagnostics(diags: &mut [StageDiagnostic]) {
     });
 }
 
-const XBOUND_BOUNDARY_SUMMARY_MAX_BYTES: usize = 4 * 1024;
+const BOUNDARY_SUMMARY_MAX_BYTES: usize = 4 * 1024;
 
 fn build_xbound_prefix(
     base_sha: &str,
@@ -553,7 +553,7 @@ fn build_xbound_prefix(
     xbound_diff_preview: &str,
 ) -> String {
     let boundary_section = kagami_boundaries
-        .and_then(|b| b.format_xbound_summary(XBOUND_BOUNDARY_SUMMARY_MAX_BYTES))
+        .and_then(|b| b.format_boundary_summary(BOUNDARY_SUMMARY_MAX_BYTES, None))
         .map(|s| format!("\n\n{s}"))
         .unwrap_or_default();
     format!(
@@ -1617,8 +1617,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 &prep_repo, &prep_target.head_sha, &prep_files, &diffs, &prep_diff,
             );
             let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-            let kagami_scope =
+            let mut kagami_scope =
                 KagamiDiffScope::from_changed_files(&prep_files, &generated_set, &diffs);
+            kagami_scope.review_excludes = Some(prep_diff.exclude_globs);
             let (kagami, kagami_preflight) = analyze_diff(
                 &prep_repo,
                 &prep_target,
@@ -1715,16 +1716,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let xbound_needed = shards_total >= 2
         || shard_plan.has_schema_or_protocol_changes
         || boundaries.is_some_and(|b| b.symbols_with_bridges > 0);
-    // When the separate boundary pass is unnecessary, give its caller
-    // evidence to the sole shard instead of losing unchanged entry points.
-    if !xbound_needed
-        && let [prefix] = shard_prefixes.as_mut_slice()
-        && let Some(map) = boundaries
-            .filter(|b| b.symbols_with_external_callers > 0)
-            .and_then(|b| b.format_xbound_summary(XBOUND_BOUNDARY_SUMMARY_MAX_BYTES))
-    {
-        prefix.push_str("\n\n");
-        prefix.push_str(&map);
+    // Keep caller evidence with the shard that owns the change, including
+    // when the separate cross-boundary pass is active.
+    if let Some(map) = boundaries {
+        for (shard, prefix) in shard_plan.shards.iter().zip(&mut shard_prefixes) {
+            if let Some(rows) = map.format_boundary_summary(BOUNDARY_SUMMARY_MAX_BYTES, Some(&shard.files)) {
+                prefix.push_str("\n\n");
+                prefix.push_str(&rows);
+            }
+        }
     }
     // Prioritize interfaces within each preview.
     let (mut prod, mut tests): (Vec<_>, Vec<_>) = files.iter()
@@ -3567,6 +3567,7 @@ mod tests {
                 lines: [10, 28],
                 direct_callers: 2,
                 direct_callees: 1,
+                caller_examples: Vec::new(),
                 external_caller_files: vec!["src/router.rs".to_string()],
                 external_callee_files: vec!["src/store.rs".to_string()],
                 bridges: vec![CrossBoundaryEdge {

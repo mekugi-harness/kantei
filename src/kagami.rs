@@ -5,14 +5,14 @@ use anyhow::{Context, Result, bail};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use kagami::cache::GraphSnapshot;
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
-use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_radius, analyze_blast_snapshot};
+use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_snapshot};
 use kagami::graph::dead::{DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot};
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
 use kagami::ir::IrFunc;
 use kagami::ir::similar::{SimilarOptions, SimilarPair, find_similar_all_cancellable};
 use kagami::lang::CancelledError;
-use kagami::model::{Confidence, EdgeKind, Language, RustUseItem, Symbol, SymbolKind};
+use kagami::model::{Confidence, Edge, EdgeKind, Language, RustUseItem, Symbol, SymbolKind};
 use kagami::walker::detect_language;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -285,6 +285,10 @@ pub struct ChangedSymbolBoundary {
     pub direct_callees: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_caller_files: Vec<String>,
+    // Only the review prompts see source lines, not offline evidence or
+    // the diff-blind Approach packet.
+    #[serde(skip)]
+    pub(crate) caller_examples: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_callee_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -302,14 +306,16 @@ pub struct ChangedBoundarySummary {
 }
 
 impl ChangedBoundarySummary {
-    pub fn format_xbound_summary(&self, max_bytes: usize) -> Option<String> {
+    pub fn format_boundary_summary(&self, max_bytes: usize, shard: Option<&[String]>) -> Option<String> {
         let interesting: Vec<&ChangedSymbolBoundary> = self
             .symbols
             .iter()
             .filter(|s| {
-                !s.bridges.is_empty()
-                    || !s.external_caller_files.is_empty()
-                    || !s.external_callee_files.is_empty()
+                shard.is_none_or(|files| files.contains(&s.file))
+                    && (!s.bridges.is_empty()
+                        || !s.external_caller_files.is_empty()
+                        || !s.caller_examples.is_empty()
+                        || (shard.is_none() && !s.external_callee_files.is_empty()))
             })
             .collect();
         if interesting.is_empty() {
@@ -317,13 +323,13 @@ impl ChangedBoundarySummary {
         }
         let trunc_tag = if self.truncated { ", truncated" } else { "" };
         let mut out = format!(
-            "Precomputed Cross-Boundary Symbol Map ({} changed symbols{trunc_tag}; {} with external callers; {} with cross-language/bridge edges):\n",
+            "Precomputed Cross-Boundary Symbol Map (diff: {} changed symbols{trunc_tag}; {} with external callers; {} with cross-language/bridge edges):\n",
             self.total_changed_symbols,
             self.symbols_with_external_callers,
             self.symbols_with_bridges
         );
-        let mut omitted_by_bytes = false;
-        for (included, sym) in interesting.iter().enumerate() {
+        let mut omitted = 0;
+        for sym in interesting {
             let mut line = format!(
                 "- {}:{}-{} `{}` ({}, callers={}, callees={})",
                 sym.file,
@@ -334,42 +340,27 @@ impl ChangedBoundarySummary {
                 sym.direct_callers,
                 sym.direct_callees
             );
-            if !sym.external_caller_files.is_empty() {
-                let preview: Vec<&str> = sym
-                    .external_caller_files
-                    .iter()
-                    .take(5)
-                    .map(String::as_str)
-                    .collect();
-                line.push_str(" | ext_callers: ");
-                line.push_str(&preview.join(", "));
-                if sym.external_caller_files.len() > preview.len() {
-                    line.push_str(&format!(
-                        " (+{})",
-                        sym.external_caller_files.len() - preview.len()
-                    ));
+            // A single contract can have many generated mirrors. Prefer
+            // editable sources and leave room for the actual call sites.
+            for (label, files) in [
+                ("ext_callers", &sym.external_caller_files),
+                ("ext_callees", &sym.external_callee_files),
+            ] {
+                if files.is_empty() {
+                    continue;
                 }
-            }
-            if !sym.external_callee_files.is_empty() {
-                let preview: Vec<&str> = sym
-                    .external_callee_files
-                    .iter()
-                    .take(5)
-                    .map(String::as_str)
-                    .collect();
-                line.push_str(" | ext_callees: ");
-                line.push_str(&preview.join(", "));
-                if sym.external_callee_files.len() > preview.len() {
-                    line.push_str(&format!(
-                        " (+{})",
-                        sym.external_callee_files.len() - preview.len()
-                    ));
+                let mut preview: Vec<_> = files.iter().map(String::as_str).collect();
+                preview.sort_by_cached_key(|file| git::is_generated_or_artifact(file, &[]));
+                preview.truncate(if sym.caller_examples.is_empty() { 5 } else { 2 });
+                line.push_str(&format!(" | {label}: {}", preview.join(", ")));
+                if files.len() > preview.len() {
+                    line.push_str(&format!(" (+{})", files.len() - preview.len()));
                 }
             }
             if !sym.bridges.is_empty() {
-                let b_parts: Vec<String> = sym
-                    .bridges
-                    .iter()
+                let mut bridges: Vec<_> = sym.bridges.iter().collect();
+                bridges.sort_by_cached_key(|edge| git::is_generated_or_artifact(&edge.file, &[]));
+                let b_parts: Vec<String> = bridges.into_iter()
                     .take(4)
                     .map(|b| match &b.via_bridge {
                         Some(via) => format!(
@@ -390,18 +381,21 @@ impl ChangedBoundarySummary {
             }
             line.push('\n');
             if out.len() + line.len() > max_bytes.saturating_sub(96) {
-                let omitted = interesting.len().saturating_sub(included);
-                if omitted > 0 {
-                    out.push_str(&format!(
-                        "... ({omitted} more cross-boundary symbols omitted; use tools.kagami_blast_radius)\n"
-                    ));
-                    omitted_by_bytes = true;
-                }
-                break;
+                omitted += 1;
+                continue;
             }
             out.push_str(&line);
+            for example in &sym.caller_examples {
+                if out.len() + example.len() <= max_bytes.saturating_sub(96) {
+                    out.push_str(example);
+                }
+            }
         }
-        if self.truncated && !omitted_by_bytes {
+        if omitted > 0 {
+            out.push_str(&format!(
+                "... ({omitted} cross-boundary symbols omitted; use tools.kagami_blast_radius)\n"
+            ));
+        } else if self.truncated {
             let note = "... (preflight boundary map was capped; use tools.kagami_blast_radius for additional changed symbols)\n";
             if out.len() + note.len() <= max_bytes {
                 out.push_str(note);
@@ -444,6 +438,9 @@ pub struct KagamiDiffScope {
     pub all_changed_paths: HashSet<String>,
     pub head_to_base: HashMap<String, String>,
     pub changed_lines_by_file: HashMap<String, ChangedFileLines>,
+    // Only 'run' needs caller excerpts. Respect the diff exclusions even
+    // for unchanged callers that can still provide graph connectivity.
+    pub(crate) review_excludes: Option<Vec<String>>,
     // Former callers are identified in the base graph, even across moves.
     pub prod_deletion_paths: HashSet<String>,
     pub has_code_deletions: bool,
@@ -1397,9 +1394,11 @@ fn build_indexed_ref(
             cancel: Some(cancel.flag()),
             parse_timeout_micros,
         };
-        let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
-        drop(sources);
         drop(blob_map);
+        let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
+        if head.as_ref().is_none_or(|(scope, _)| scope.review_excludes.is_none()) {
+            sources.clear();
+        }
         let dead_mod_scopes = dead_mod_scope_map(&graph);
         let pre_scip_counts_candidate = if !scip_files.is_empty() {
             let pre_report = analyze_dead(
@@ -1444,17 +1443,17 @@ fn build_indexed_ref(
         } else {
             None
         };
-        // Use the existing adjacency lists for repeated hunk queries. The
-        // snapshot blast API rebuilds those lists for each queried symbol.
         let mut bound_time = Duration::ZERO;
         if let Some((scope, passes)) = &mut head {
             passes.errors = scip_errors;
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
-            passes.boundaries = KagamiIndex::changed_symbol_boundaries(&graph, scope, budget);
+            passes.boundaries = KagamiIndex::changed_symbol_boundaries(&graph, scope, &sources, budget);
             bound_time = start.elapsed();
             passes.bound_ms = bound_time.as_millis();
         }
+
+        drop(sources);
 
         // Keep only the compact graph for queries. Move head IR into the
         // one similarity pass; discard both refs' raw parser data.
@@ -2579,6 +2578,7 @@ impl KagamiIndex {
     fn changed_symbol_boundaries(
         graph: &CodeGraph,
         scope: &KagamiDiffScope,
+        sources: &[(String, Arc<[u8]>)],
         timeout: Duration,
     ) -> Option<ChangedBoundarySummary> {
         if timeout.is_zero() || scope.code_prod_paths.is_empty() || scope.changed_lines_by_file.is_empty() {
@@ -2611,6 +2611,7 @@ impl KagamiIndex {
                 .cmp(&b.file)
                 .then_with(|| a.span.start_line.cmp(&b.span.start_line))
                 .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
         candidates.retain(|sym| seen_keys.insert((sym.file.as_str(), sym.qualified_name.as_str())));
@@ -2619,14 +2620,45 @@ impl KagamiIndex {
             return None;
         }
 
-        let blast_opts = BlastOptions {
-            depth: 1,
-            direction: Direction::Both,
-            cross_lang: true,
-            include_env: true,
-            include_tests: false,
-            include_docs: false,
-        };
+        // Kagami keeps whole-file links (e.g. Rust include_str!) outside
+        // symbol adjacency. Index the two directions once, not per hunk.
+        let mut included_by = HashMap::<_, Vec<_>>::new();
+        let mut includes = HashMap::<_, HashMap<_, _>>::new();
+        for link in &graph.file_doc_refs {
+            let Some(owner) = graph.symbols.get(&link.from_symbol_id) else { continue };
+            if owner.lang == Language::Markdown || owner.is_test || git::is_test_path(&owner.file) {
+                continue;
+            }
+            if prod_paths.contains(&link.target_file) {
+                included_by.entry(&link.target_file).or_default().push(owner);
+            }
+            if prod_paths.contains(&owner.file)
+                && !link.target_is_test && !git::is_test_path(&link.target_file)
+            {
+                includes.entry(&owner.id).or_default().insert(&link.target_file, link.target_lang);
+            }
+        }
+
+        // Give each changed file a turn before a large table or generated
+        // block uses up the analysis limit. Connected symbols come first.
+        if candidates.len() > MAX_BLAST_ANALYSIS_SYMBOLS {
+            let mut ranks = HashMap::new();
+            let mut ranked: Vec<_> = candidates.into_iter().map(|sym| {
+                let isolated = !graph.incoming.contains_key(&sym.id)
+                    && !graph.outgoing.contains_key(&sym.id)
+                    && !includes.contains_key(&sym.id)
+                    && !included_by.contains_key(&sym.file);
+                let rank = ranks.entry((isolated, &sym.file)).or_insert(0usize);
+                *rank += 1;
+                ((isolated, *rank), sym)
+            }).collect();
+            ranked.sort_by_key(|(key, _)| *key);
+            candidates = ranked.into_iter().map(|(_, sym)| sym).collect();
+        }
+        let sources: HashMap<_, _> = sources.iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_ref()))
+            .collect();
+        let mut eligible_files = HashMap::new();
         let mut boundaries = Vec::with_capacity(candidates.len().min(MAX_BLAST_ANALYSIS_SYMBOLS));
         let mut analyzed_truncated = candidates.len() > MAX_BLAST_ANALYSIS_SYMBOLS;
         for sym in candidates.into_iter().take(MAX_BLAST_ANALYSIS_SYMBOLS) {
@@ -2634,62 +2666,130 @@ impl KagamiIndex {
                 analyzed_truncated = true;
                 break;
             }
-            let Ok(report) =
-                analyze_blast_radius(graph, &sym.file, &sym.qualified_name, &blast_opts)
-            else {
-                continue;
-            };
-            let mut direct_callers = 0usize;
-            let mut direct_callees = 0usize;
-            let mut ext_caller_files: BTreeSet<String> = BTreeSet::new();
-            let mut ext_callee_files: BTreeSet<String> = BTreeSet::new();
-            let mut bridge_seen: HashSet<(String, String, String, String, Option<String>)> =
-                HashSet::new();
-            let mut bridges: Vec<CrossBoundaryEdge> = Vec::new();
+            let mut direct_callers = 0;
+            let mut direct_callees = 0;
+            let mut ext_caller_files = BTreeSet::new();
+            let mut ext_callee_files = BTreeSet::new();
+            let mut bridge_seen = HashSet::new();
+            let mut bridges = Vec::new();
+            let mut samples = Vec::new();
 
-            for impact in report.impacts {
-                if impact.is_test || crate::git::is_test_path(&impact.file) {
-                    continue;
-                }
-                if impact.direction == "caller" {
-                    direct_callers += 1;
-                    if impact.file != sym.file {
-                        ext_caller_files.insert(impact.file.clone());
+            // The hunk already identified the exact symbol. A name-based
+            // blast would scan the whole graph again and can pick the wrong
+            // overload. For one hop, count each neighbor once per direction.
+            for (direction, indices) in [
+                ("caller", graph.incoming.get(&sym.id)),
+                ("callee", graph.outgoing.get(&sym.id)),
+            ] {
+                let mut seen = HashSet::new();
+                for &idx in indices.into_iter().flatten() {
+                    let edge = &graph.edges[idx];
+                    let id = if direction == "caller" { &edge.from } else { &edge.to };
+                    if id == &sym.id || edge.kind == EdgeKind::AssertionLink {
+                        continue;
                     }
-                } else if impact.direction == "callee" {
-                    direct_callees += 1;
-                    if impact.file != sym.file {
-                        ext_callee_files.insert(impact.file.clone());
+                    let Some(other) = graph.symbols.get(id) else { continue };
+                    if other.lang == Language::Markdown || other.is_test || git::is_test_path(&other.file) {
+                        continue;
                     }
-                }
-                let is_bridge = impact.via_bridge.is_some()
-                    || impact.cross_lang
-                    || matches!(
-                        impact.edge_kind,
-                        EdgeKind::WireRpc | EdgeKind::CliExec | EdgeKind::EnvRef
-                    );
-                if is_bridge {
-                    let ek = edge_kind_str(impact.edge_kind).to_string();
-                    let dedup_key = (
-                        impact.direction.clone(),
-                        impact.file.clone(),
-                        impact.symbol.clone(),
-                        ek.clone(),
-                        impact.via_bridge.clone(),
-                    );
-                    if bridge_seen.insert(dedup_key) {
+                    if direction == "caller" && edge.kind == EdgeKind::Calls
+                        && edge.confidence >= Confidence::Resolved && edge.file == other.file
+                        && let Some(globs) = &scope.review_excludes
+                        && !other.is_generated
+                        && (other.file != sym.file || !scope.changed_lines_by_file[&sym.file]
+                            .overlaps_span(edge.line.saturating_sub(3), edge.line + 3))
+                        && *eligible_files.entry(other.file.as_str()).or_insert_with(|| {
+                            !git::is_generated_or_artifact(&other.file, globs)
+                        })
+                    {
+                        samples.push((other, edge));
+                    }
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if direction == "caller" {
+                        direct_callers += 1;
+                        if other.file != sym.file {
+                            ext_caller_files.insert(&other.file);
+                        }
+                    } else {
+                        direct_callees += 1;
+                        if other.file != sym.file {
+                            ext_callee_files.insert(&other.file);
+                        }
+                    }
+                    let cross_lang = edge.cross_lang || other.lang != sym.lang;
+                    if (edge.via_bridge.is_some() || cross_lang
+                        || matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec | EdgeKind::EnvRef))
+                        && bridge_seen.insert((direction, &other.file, &other.qualified_name, edge.kind, &edge.via_bridge))
+                    {
                         bridges.push(CrossBoundaryEdge {
-                            direction: impact.direction,
-                            symbol: impact.symbol,
-                            file: impact.file,
-                            lang: impact.lang.as_str().to_string(),
-                            edge_kind: ek,
-                            via_bridge: impact.via_bridge,
-                            cross_lang: impact.cross_lang,
+                            direction: direction.to_string(),
+                            symbol: other.qualified_name.clone(),
+                            file: other.file.clone(),
+                            lang: other.lang.as_str().to_string(),
+                            edge_kind: edge_kind_str(edge.kind).to_string(),
+                            via_bridge: edge.via_bridge.clone(),
+                            cross_lang,
+                        });
+                    }
+                }
+                // As in blast-radius, prefer a direct symbol edge over a
+                // second link from the same owner to the whole file.
+                if direction == "caller" && let Some(owners) = included_by.get(&sym.file) {
+                    for &owner in owners {
+                        if owner.id == sym.id || !seen.insert(&owner.id) {
+                            continue;
+                        }
+                        direct_callers += 1;
+                        if owner.file != sym.file {
+                            ext_caller_files.insert(&owner.file);
+                        }
+                        bridges.push(CrossBoundaryEdge {
+                            direction: direction.into(),
+                            symbol: owner.qualified_name.clone(),
+                            file: owner.file.clone(),
+                            lang: owner.lang.as_str().into(),
+                            edge_kind: edge_kind_str(EdgeKind::Imports).into(),
+                            via_bridge: Some(format!("FileRef:{}", sym.file)),
+                            cross_lang: owner.lang != sym.lang,
                         });
                     }
                 }
             }
+            if let Some(targets) = includes.get(&sym.id) {
+                for (&file, &lang) in targets {
+                    direct_callees += 1;
+                    if file != &sym.file {
+                        ext_callee_files.insert(file);
+                    }
+                    bridges.push(CrossBoundaryEdge {
+                        direction: "callee".into(),
+                        symbol: file.clone(),
+                        file: file.clone(),
+                        lang: lang.as_str().into(),
+                        edge_kind: edge_kind_str(EdgeKind::Imports).into(),
+                        via_bridge: Some(format!("FileRef:{file}")),
+                        cross_lang: sym.lang != lang,
+                    });
+                }
+            }
+            samples.sort_by_key(|(caller, edge)| (
+                scope.all_changed_paths.contains(&caller.file),
+                std::cmp::Reverse(edge.confidence),
+                !caller.is_entrypoint,
+                &caller.file,
+                edge.line,
+                &caller.id,
+            ));
+            let mut sampled = HashSet::new();
+            let caller_examples = samples.into_iter()
+                .filter(|(caller, _)| sampled.insert(&caller.file))
+                .take(2)
+                .filter_map(|(caller, edge)| {
+                    caller_example(sources.get(caller.file.as_str())?, caller, edge)
+                })
+                .collect();
 
             bridges.sort_by(|a, b| {
                 a.via_bridge
@@ -2709,13 +2809,16 @@ impl KagamiIndex {
                 lines: [sym.span.start_line, sym.span.end_line],
                 direct_callers,
                 direct_callees,
+                caller_examples,
                 external_caller_files: ext_caller_files
                     .into_iter()
                     .take(MAX_BOUNDARY_EXTERNAL_FILES)
+                    .cloned()
                     .collect(),
                 external_callee_files: ext_callee_files
                     .into_iter()
                     .take(MAX_BOUNDARY_EXTERNAL_FILES)
+                    .cloned()
                     .collect(),
                 bridges,
             });
@@ -3212,6 +3315,28 @@ impl KagamiIndex {
             summary,
         }
     }
+}
+
+// Include the actual arguments, plus the adjacent guard or consumption
+// when present. Never cross the caller's span or read the working tree.
+fn caller_example(bytes: &[u8], caller: &Symbol, edge: &Edge) -> Option<String> {
+    let line = edge.line;
+    if line == 0 || !(caller.span.start_line..=caller.span.end_line).contains(&line) {
+        return None;
+    }
+    let start = (line - 1).max(caller.span.start_line).max(1);
+    let end = (line + 1).min(caller.span.end_line);
+    let mut out = format!(
+        "  head {}:{line} in {} ({:?} call):\n",
+        caller.file, caller.qualified_name, edge.confidence,
+    );
+    for (i, raw) in bytes.split(|&b| b == b'\n').enumerate().take(end).skip(start - 1) {
+        let text = std::str::from_utf8(raw).ok()?.trim();
+        let cut = text.floor_char_boundary(160);
+        let more = if cut < text.len() { "..." } else { "" };
+        out.push_str(&format!("    {}: {}{more}\n", i + 1, &text[..cut]));
+    }
+    Some(out)
 }
 
 fn is_non_code_boundary_kind(kind: SymbolKind) -> bool {
@@ -5106,6 +5231,9 @@ struct PreexistingDeadType {
     #[test]
     fn test_changed_symbol_boundaries_maps_hunks_callers_and_cross_lang_env_bridges() {
         let repo = TempGitRepo::new("changed-boundaries");
+        for path in ["src/client.generated.rs", "src/legacy.rs", "tests/caller.rs"] {
+            repo.write(path, "mod api;\nfn call() { let decoy = api::modified_handler(); }\n");
+        }
         repo.write(
             "Cargo.toml",
             "[package]\nname = \"bounddemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
@@ -5127,7 +5255,7 @@ struct PreexistingDeadType {
                 "}\n\n",
                 "// separator 1\n// separator 2\n// separator 3\n// separator 4\n\n",
                 "pub fn untouched_helper() -> usize {\n",
-                "    42\n",
+                "    modified_handler().len()\n",
                 "}\n",
             ),
         );
@@ -5143,13 +5271,14 @@ struct PreexistingDeadType {
                 "}\n\n",
                 "// separator 1\n// separator 2\n// separator 3\n// separator 4\n\n",
                 "pub fn untouched_helper() -> usize {\n",
-                "    42\n",
+                "    modified_handler().len()\n",
                 "}\n",
             ),
         );
         let head_sha = repo.commit_all("head");
 
-        let scope = repo.diff_scope(&base_sha, &head_sha);
+        let mut scope = repo.diff_scope(&base_sha, &head_sha);
+        scope.review_excludes = Some(vec!["src/legacy.rs".into()]);
         let (_idx, pf) = KagamiIndex::build(
             repo.path().to_path_buf(),
             head_sha,
@@ -5169,7 +5298,7 @@ struct PreexistingDeadType {
         assert_eq!(entry.symbol, "modified_handler");
         let api = std::fs::read(repo.path().join("src/api.rs")).unwrap();
         let graph = CodeGraph::build_from_sources(&[("src/api.rs", api)], &Default::default()).unwrap();
-        assert!(KagamiIndex::changed_symbol_boundaries(&graph, &scope, Duration::ZERO).is_none());
+        assert!(KagamiIndex::changed_symbol_boundaries(&graph, &scope, &[], Duration::ZERO).is_none());
         assert!(entry.direct_callers >= 1, "entry={entry:?}");
         assert!(
             entry.external_caller_files.iter().any(|f| f == "src/main.rs"),
@@ -5191,11 +5320,50 @@ struct PreexistingDeadType {
         );
 
         let xbound_text = summary
-            .format_xbound_summary(4096)
+            .format_boundary_summary(4096, None)
             .expect("expected compact xbound summary");
         assert!(xbound_text.contains("modified_handler"));
-        assert!(xbound_text.contains("src/main.rs"));
+        assert!(xbound_text.contains("src/main.rs:3"));
+        assert!(xbound_text.contains("modified_handler().len()"));
+        assert!(!xbound_text.contains("decoy"));
+        let packet = serde_json::to_string(&summary).unwrap();
+        assert!(!packet.contains("modified_handler()"));
         assert!(xbound_text.contains("KANTEI_BRIDGE_URL"));
+    }
+
+    #[test]
+    fn changed_boundaries_keep_both_sides_of_file_includes() {
+        let repo = TempGitRepo::new("include-boundaries");
+        repo.write("src/embed.rs", "pub fn script() -> String { String::new() }\n");
+        repo.write("src/helper.js", "export function label() { return 'old'; }\n");
+        repo.write("tests/caller.rs", "fn sample() { let _ = include_str!(\"../src/helper.js\"); }\n");
+        let base = repo.commit_all("base");
+        repo.write("src/embed.rs", concat!(
+            "pub fn script() -> String {\n",
+            "    let js = include_str!(\"helper.js\");\n",
+            "    format!(\"{js}{}\", include_str!(\"helper.js\"))\n",
+            "}\n",
+        ));
+        repo.write("src/helper.js", "export function label() { return 'new'; }\n");
+        let head = repo.commit_all("head");
+        let scope = repo.diff_scope(&base, &head);
+        let (_, result) = KagamiIndex::build(
+            repo.path().to_path_buf(), head, base, &scope,
+            KagamiAnalysisOptions::default(), DEFAULT_KAGAMI_TIMEOUT,
+        );
+        let map = result.boundaries.unwrap();
+        let owner = map.symbols.iter().find(|s| s.symbol == "script").unwrap();
+        let helper = map.symbols.iter().find(|s| s.symbol == "label").unwrap();
+        assert_eq!(helper.external_caller_files, ["src/embed.rs"]);
+        assert_eq!(owner.external_callee_files, ["src/helper.js"]);
+        for (entry, direction) in [(owner, "callee"), (helper, "caller")] {
+            let bridges: Vec<_> = entry.bridges.iter().filter(|b| {
+                b.via_bridge.as_deref() == Some("FileRef:src/helper.js")
+            }).collect();
+            assert_eq!(bridges.len(), 1);
+            assert_eq!(bridges[0].direction, direction);
+            assert!(bridges[0].cross_lang);
+        }
     }
 
     #[test]
@@ -5402,12 +5570,13 @@ struct PreexistingDeadType {
                 direct_callers: 1,
                 direct_callees: 0,
                 external_caller_files: vec!["src/b.rs".to_string()],
+                caller_examples: Vec::new(),
                 external_callee_files: Vec::new(),
                 bridges: Vec::new(),
             }],
             truncated: true,
         };
-        let xbound_trunc = trunc_summary.format_xbound_summary(4096).unwrap();
+        let xbound_trunc = trunc_summary.format_boundary_summary(4096, None).unwrap();
         assert!(xbound_trunc.contains("truncated"), "xbound={xbound_trunc}");
         assert!(
             xbound_trunc.contains("preflight boundary map was capped"),

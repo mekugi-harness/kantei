@@ -60,6 +60,7 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
 #[test]
 fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     let repo = fixture(80);
+    fs::write(repo.path().join("driver.rs"), "fn main() { dirty_call(); }").unwrap();
     let intent = "Retain legacy batch semantics";
     fs::write(repo.path().join("scope.md"), intent).unwrap();
     let report = review(&repo, &["--pr-context", "scope.md"], 0);
@@ -91,7 +92,9 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
             .collect();
         assert!(shared.contains("EXPECTED_RESULT_79"));
         // This unchanged caller can only arrive through graph evidence.
-        assert!(shared.contains("driver.rs"));
+        assert!(shared.contains("driver.rs:2"));
+        assert!(shared.contains("one::total()"));
+        assert!(!shared.contains("dirty_call"));
         // The shared prefix must reach the auditor schema, not just the diff.
         assert!(shared.contains("estimated_loc_saved"));
     }
@@ -183,6 +186,10 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
             } else {
                 continue;
             };
+            // Only the owning shard and cross-boundary pass need this caller.
+            let owns = role.contains("diff --git a/one.rs ");
+            assert_eq!(role.contains("driver.rs:2"), owns);
+            assert_eq!(role.contains("one::total()"), owns);
             assert_eq!(req["max_steps"], expected);
             assert_eq!(role.contains(&prefix), args.contains(&"--pr-context"));
             assert!(!role.contains(&scope));
@@ -196,7 +203,7 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
 fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
     let repo = fixture(1400);
     let dir = repo.path();
-    fs::write(dir.join("zzz.rs"), "pub fn last_consumer() {}\n").unwrap();
+    fs::write(dir.join("zzz.rs"), "pub fn last_consumer() -> u32 { one::total() }\n").unwrap();
     run_git(dir, &["add", "zzz.rs"]);
     run_git(dir, &["commit", "--amend", "--no-edit"]);
     let report = review(&repo, &[], 0);
@@ -216,6 +223,10 @@ fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
                 assert!(input.contains(&format!("diff --git a/{path} ")), "{stage}: {path}");
             }
             assert!(input.contains("+pub fn last_consumer()"));
+            if stage == "xbound" {
+                // Thousands of earlier constants must not crowd out this edge.
+                assert!(input.contains("zzz.rs:1-1"));
+            }
             seen += 1;
         }
     }
