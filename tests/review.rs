@@ -270,6 +270,98 @@ fn approach_inventory_cannot_be_filled_by_tests_or_excluded_types() {
 }
 
 #[test]
+fn abandoned_searches_end_with_their_request_or_stage() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    // Hold each search open, but give it a finite lifetime even on failure.
+    fs::write(dir.join("git"), r#"#!/bin/sh
+case " $* " in
+  *" grep "*" pending-"*)
+    case "$*" in *pending-one*) slot=one;; *) slot=two;; esac
+    echo $$ > "$HOME/$slot"
+    for i in $(seq 1 200); do sleep 0.02; done
+    touch "$HOME/finished-$slot"
+    exit 1;;
+esac
+PATH=${PATH#*:} exec git "$@"
+"#).unwrap();
+    fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+IFS= read -r request
+search() {
+  printf '{"type":"tool","id":%s,"name":"rg","args":{"pattern":"pending-%s"}}\n' "$1" "$2"
+  for i in $(seq 1 100); do
+    test -s "$HOME/$2" && return
+    sleep 0.02
+  done
+  exit 1
+}
+case "$request" in *Shard\ Blocking\ Critic*)
+  search 1 one
+  echo '{"type":"cancel-tool","id":1}'
+  echo '{"type":"tool","id":2,"name":"read_file","args":{"path":"one.rs","end_line":1}}'
+  IFS= read -r reply
+  printf '%s\n' "$reply" > "$HOME/read"
+  pid=$(cat "$HOME/one")
+  for i in $(seq 1 100); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.02
+  done
+  if kill -0 "$pid" 2>/dev/null; then touch "$HOME/still-running"; fi
+  search 3 two;;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":3}'
+"#).unwrap();
+    review(&repo, &[], 0);
+    let read: Value = serde_json::from_slice(&fs::read(dir.join("read")).unwrap()).unwrap();
+    assert_eq!(read["id"], 2);
+    assert_eq!(read["result"], "1: pub fn total() -> u32 { 8 }\n");
+    assert!(!dir.join("still-running").exists(), "cancel-tool did not stop Git");
+    for slot in ["one", "two"] {
+        assert!(dir.join(slot).exists());
+        assert!(!dir.join(format!("finished-{slot}")).exists(), "search {slot} ran to completion");
+    }
+}
+
+#[test]
+fn bounded_tool_reads_preserve_pinned_prefixes_and_search_errors() {
+    let repo = fixture(320);
+    let dir = repo.path();
+    fs::write(dir.join("one.rs"), "dirty\n").unwrap();
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in *Shard\ Blocking\ Critic*'-s0"'*)
+  printf '%s\n' \
+    '{"type":"tool","id":1,"name":"rg","args":{"pattern":"EXPECTED_RESULT","path_glob":"one.rs","max_matches":2}}' \
+    '{"type":"tool","id":2,"name":"rg","args":{"pattern":"-missing"}}' \
+    '{"type":"tool","id":3,"name":"rg","args":{"pattern":"["}}' \
+    '{"type":"tool","id":4,"name":"list_files","args":{"limit":1}}' \
+    '{"type":"tool","id":5,"name":"read_file","args":{"path":"one.rs","start_line":10,"end_line":320}}'
+  for id in 1 2 3 4 5; do
+    IFS= read -r reply || exit 1
+    printf '%s\n' "$reply" >> "$HOME/replies"
+  done;;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":5}'
+"#).unwrap();
+    review(&repo, &[], 0);
+    let mut replies = std::collections::BTreeMap::new();
+    for line in fs::read_to_string(dir.join("replies")).unwrap().lines() {
+        let reply: Value = serde_json::from_str(line).unwrap();
+        assert!(replies.insert(reply["id"].as_u64().unwrap(), reply).is_none());
+    }
+    let matches = replies[&1]["result"].as_str().unwrap();
+    assert_eq!(matches.lines().count(), 2);
+    assert!(matches.contains(":one.rs:2:pub const EXPECTED_RESULT_0:"));
+    assert_eq!(replies[&2]["result"], "");
+    assert!(replies[&3]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(replies[&4]["result"], serde_json::json!([".kantei.toml"]));
+    let page = replies[&5]["result"].as_str().unwrap();
+    assert!(page.starts_with("10: pub const EXPECTED_RESULT_8:"));
+    assert!(page.ends_with("309: pub const EXPECTED_RESULT_307: u32 = 307;\n... [truncated to 300 lines] ...\n"));
+}
+
+#[test]
 fn omitted_rename_hunks_are_readable_without_repeating_the_prefix() {
     let repo = fixture(8);
     let dir = repo.path();

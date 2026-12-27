@@ -77,6 +77,7 @@ pub struct RepoReadContext {
     pub kagami: KagamiIndex,
     diffs: HashMap<String, String>,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
+    tool_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl RepoReadContext {
@@ -88,6 +89,10 @@ impl RepoReadContext {
             repo, base_sha, head_sha, kagami, diffs,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
+            // All stages share the same allowance, including Promise.all batches.
+            tool_slots: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            )),
         }
     }
 }
@@ -135,6 +140,7 @@ struct StartPayload {
 #[serde(tag = "type")]
 enum RuntimeEvent {
     #[serde(rename = "tool")] Tool { id: u64, name: String, args: Value },
+    #[serde(rename = "cancel-tool")] CancelTool { id: u64 },
     #[serde(rename = "prefix_ready")] PrefixReady { turn_state: Option<String> },
     #[serde(rename = "usage")] Usage { usage: Value, #[serde(default)] cumulative: bool },
     #[serde(rename = "result")] Result {
@@ -347,23 +353,45 @@ pub async fn run_stage(
     let mut prefix_ready = cfg.prefix_ready.as_ref();
     let timeout = Duration::from_millis(cfg.timeout_ms.max(1_000));
     let loop_res = tokio::time::timeout(timeout, async {
-        while let Some(line) = reader.next_line().await? {
+        // Dropping the set also aborts work on result, timeout or stage cancellation.
+        let mut tools = tokio::task::JoinSet::<(u64, Result<Value, String>)>::new();
+        let mut pending = HashMap::new();
+        loop {
+            let line = tokio::select! {
+                line = reader.next_line() => match line? {
+                    Some(line) => line,
+                    None => break,
+                },
+                Some(done) = tools.join_next(), if !tools.is_empty() => {
+                    let (id, res) = match done {
+                        Err(err) if err.is_cancelled() => continue,
+                        other => other?,
+                    };
+                    if pending.remove(&id).is_some() {
+                        let reply = match res {
+                            Ok(val) => json!({ "id": id, "result": val }),
+                            Err(err) => json!({ "id": id, "error": err }),
+                        };
+                        tx.send(serde_json::to_string(&reply)? + "\n")?;
+                    }
+                    continue;
+                }
+            };
             if line.trim().is_empty() { continue; }
             let Ok(event) = serde_json::from_str::<RuntimeEvent>(&line) else { continue; };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
                     ctx.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
-                    let ctx_clone = Arc::clone(&ctx);
-                    let tx_clone = tx.clone();
-                    tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(move || dispatch_tool(&ctx_clone, profile, &name, &args))
-                            .await
-                            .unwrap_or_else(|e| Err(format!("tool worker panicked: {e}")));
-                        let reply = match res { Ok(val) => json!({ "id": id, "result": val }), Err(err) => json!({ "id": id, "error": err }) };
-                        if let Ok(line) = serde_json::to_string(&reply) {
-                            let _ = tx_clone.send(line + "\n");
-                        }
+                    let ctx = Arc::clone(&ctx);
+                    let task = tools.spawn(async move {
+                        (id, dispatch_tool(&ctx, profile, &name, &args).await)
                     });
+                    pending.insert(id, task);
+                }
+                RuntimeEvent::CancelTool { id } => {
+                    if let Some(task) = pending.remove(&id) {
+                        task.abort();
+                    }
                 }
                 RuntimeEvent::PrefixReady { turn_state } => {
                     if let Some(tx) = prefix_ready.take() {
@@ -509,27 +537,34 @@ fn parse_blast_query(args: &Value) -> Result<BlastQuery, String> {
     })
 }
 
-fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
+async fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
     if profile == ToolProfile::ApproachStageA && name == "git_diff" {
         return Err("git_diff is disabled in Approach Challenger Stage A".to_string());
     }
+    let slot = Arc::clone(&ctx.tool_slots).acquire_owned().await.unwrap();
     let git_ref = match args.get("ref").and_then(Value::as_str) { Some("base") => ctx.base_sha.as_str(), _ => ctx.head_sha.as_str() };
     match name {
         "read_file" => {
             let path = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
             let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
             let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start.saturating_add(119) as u64) as usize;
-            git::read_file_at_ref(&ctx.repo, git_ref, path, start, end).map(Value::String).map_err(|e| e.to_string())
+            git::read_file_at_ref(&ctx.repo, git_ref, path, start, end).await.map(Value::String).map_err(|e| e.to_string())
         }
         "rg" => {
             let pattern = args.get("pattern").and_then(Value::as_str).ok_or("missing pattern")?;
             let path_glob = args.get("path_glob").and_then(Value::as_str);
             let max_matches = args.get("max_matches").and_then(Value::as_u64).unwrap_or(40) as usize;
-            git::git_grep_at_ref(&ctx.repo, git_ref, pattern, path_glob, max_matches).map(Value::String).map_err(|e| e.to_string())
+            git::git_grep_at_ref(&ctx.repo, git_ref, pattern, path_glob, max_matches).await.map(Value::String).map_err(|e| e.to_string())
         }
         "kagami_blast_radius" => {
             let query = parse_blast_query(args)?;
-            ctx.kagami.blast_radius(&query)
+            // A started in-memory query cannot be preempted. Keep its slot
+            // until the shared index work actually finishes.
+            let index = ctx.kagami.clone();
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                index.blast_radius(&query)
+            }).await.map_err(|e| e.to_string())?
         }
         "git_diff" => {
             let path = args.get("path").and_then(Value::as_str);
@@ -544,7 +579,7 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
             let patch = match path.and_then(|p| ctx.diffs.get(p)) {
                 Some(section) => section,
                 None => {
-                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path)
+                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path).await
                         .map_err(|e| e.to_string())?;
                     &fetched
                 }
@@ -561,7 +596,7 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
         "list_files" => {
             let prefix = args.get("prefix").and_then(Value::as_str);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-            git::list_files_at_ref(&ctx.repo, git_ref, prefix, limit).map(|v| json!(v)).map_err(|e| e.to_string())
+            git::list_files_at_ref(&ctx.repo, git_ref, prefix, limit).await.map(|v| json!(v)).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown read-only tool: {other}")),
     }
@@ -651,8 +686,8 @@ mod tests {
         assert!(dir.is_absolute());
     }
 
-    #[test]
-    fn test_dispatch_git_diff_and_kagami_blast_radius() {
+    #[tokio::test]
+    async fn test_dispatch_git_diff_and_kagami_blast_radius() {
         use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
         use std::process::Command as StdCommand;
 
@@ -765,7 +800,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "git_diff",
             &json!({ "path": "src/[id].ts" }),
-        )
+        ).await
         .unwrap();
         let patch = diff.as_str().unwrap();
         assert!(patch.contains("+export const dynamicRoute"));
@@ -777,7 +812,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "README.md", "direction": "callees" }),
-        )
+        ).await
         .expect("omitting symbol on .md should default to <doc>");
         assert_eq!(md_br["target"]["name"], "<doc>");
         assert_eq!(md_br["target"]["file"], "README.md");
@@ -793,7 +828,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "README.md", "direction": "callees", "no_tests": true }),
-        )
+        ).await
         .unwrap();
         assert!(
             md_br_no_tests["impacts"]
@@ -815,7 +850,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs" }),
-        )
+        ).await
         .unwrap_err();
         assert!(err.contains("missing symbol"), "err={err}");
 
@@ -825,7 +860,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers" }),
-        )
+        ).await
         .unwrap();
         let caller_syms: Vec<&str> = callers["impacts"]
             .as_array()
@@ -841,7 +876,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callees" }),
-        )
+        ).await
         .unwrap();
         let callee_syms: Vec<&str> = callees["impacts"]
             .as_array()
@@ -859,7 +894,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_tests": true }),
-        )
+        ).await
         .unwrap();
         let no_test_syms: Vec<&str> = no_tests["impacts"]
             .as_array()
@@ -883,7 +918,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_docs": true }),
-        )
+        ).await
         .unwrap();
         assert!(
             no_docs["impacts"]
@@ -897,7 +932,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers", "no_cross_lang": true }),
-        )
+        ).await
         .unwrap();
         assert!(
             no_xlang["impacts"]
@@ -913,7 +948,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "depth": 3 }),
-        )
+        ).await
         .unwrap();
         assert!(
             without_env["impacts"]
@@ -927,7 +962,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "depth": 3, "include_env": true }),
-        )
+        ).await
         .unwrap();
         assert!(
             with_env["impacts"]
@@ -945,7 +980,7 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "old_entry", "ref": "base" }),
-        )
+        ).await
         .unwrap();
         assert_eq!(base_res["target"]["name"], "old_entry");
 
@@ -956,7 +991,7 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "sideways" }),
-            )
+            ).await
             .is_err()
         );
         assert!(
@@ -965,7 +1000,7 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "ref": "main" }),
-            )
+            ).await
             .is_err()
         );
         assert!(
@@ -974,7 +1009,7 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "no_tests": "yes" }),
-            )
+            ).await
             .is_err()
         );
 

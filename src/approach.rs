@@ -496,11 +496,8 @@ fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
     ];
     let mut manifests = Vec::new();
     for path in candidates {
-        if !git::file_exists_at_ref(repo, head_sha, path) {
-            continue;
-        }
-        if let Ok(content) = git::read_file_at_ref(repo, head_sha, path, 1, 140) {
-            let compact = truncate_utf8(&content, 1600);
+        if let Ok(content) = git::git_stdout(repo, &["cat-file", "blob", &format!("{head_sha}:{path}")]) {
+            let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
             manifests.push(format!("=== {path} ===\n{compact}"));
         }
     }

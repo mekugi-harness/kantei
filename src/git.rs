@@ -588,14 +588,14 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
         .is_ok_and(|entry| entry.split_ascii_whitespace().nth(1) == Some("blob"))
 }
 
-pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>) -> Result<String> {
+pub async fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
     let mut args = diff_args(&["--unified=3", &range]);
     if let Some(p) = path {
         args.push("--");
         args.push(p);
     }
-    git_stdout(repo, &args)
+    tool_stdout(repo, &args, usize::MAX).await
 }
 
 /// Keep the same byte cursor for prompt previews and read-only tool pages.
@@ -678,9 +678,10 @@ pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize
         .unwrap_or_default()
 }
 
-pub fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usize, end_line: usize) -> Result<String> {
+pub async fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usize, end_line: usize) -> Result<String> {
     let spec = format!("{git_ref}:{path}");
-    let content = git_stdout(repo, &["show", &spec])?;
+    let limit = end_line.min(start_line.saturating_add(300)).max(1);
+    let content = tool_stdout(repo, &["show", &spec], limit).await?;
     Ok(numbered_lines(&content, start_line, end_line))
 }
 
@@ -697,40 +698,58 @@ pub fn numbered_lines(content: &str, start_line: usize, end_line: usize) -> Stri
     buf
 }
 
-pub fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glob: Option<&str>, max_matches: usize) -> Result<String> {
-    let mut cmd = local_command(repo);
-    cmd.args(["grep", "-n", "-I", "--max-count=20", "-E", pattern, git_ref]);
-    if let Some(glob) = path_glob
-        && !glob.trim().is_empty()
-    {
-        cmd.arg("--").arg(glob);
-    }
-    let out = cmd.output().context("run git grep")?;
-    if !out.status.success() {
-        // exit code 1 means no matches
-        if out.status.code() == Some(1) {
-            return Ok(String::new());
+// The runtime only consumes a prefix. A broad grep can otherwise buffer
+// megabytes per call and keep scanning after the JavaScript turn ends.
+async fn tool_stdout(repo: &Path, args: &[&str], limit: usize) -> Result<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut child = tokio::process::Command::from(local_command(repo))
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn git {args:?}"))?;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+    let mut data = Vec::new();
+    let mut error = Vec::new();
+    let read = async {
+        for _ in 0..limit {
+            if stdout.read_until(b'\n', &mut data).await? == 0 {
+                return child.wait().await.map(Some);
+            }
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git grep failed: {}", stderr.trim());
+        child.kill().await?;
+        Ok(None)
+    };
+    let (status, _) = tokio::try_join!(read, stderr.read_to_end(&mut error))?;
+    if let Some(status) = status
+        && !status.success()
+        && !(args[0] == "grep" && status.code() == Some(1))
+    {
+        bail!("git {args:?} failed: {}", String::from_utf8_lossy(&error).trim());
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let limit = max_matches.clamp(1, 100);
-    let collected: Vec<&str> = stdout.lines().take(limit).collect();
-    Ok(collected.join("
-"))
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
-pub fn list_files_at_ref(repo: &Path, git_ref: &str, prefix: Option<&str>, limit: usize) -> Result<Vec<String>> {
-    let mut args = vec!["ls-tree", "-r", "--name-only", git_ref];
-    if let Some(p) = prefix
-        && !p.trim().is_empty()
-    {
-        args.push("--");
-        args.push(p);
+pub async fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glob: Option<&str>, max_matches: usize) -> Result<String> {
+    let mut args = vec!["grep", "--threads=1", "-n", "-I", "--max-count=20", "-E", "-e", pattern, git_ref];
+    if let Some(glob) = path_glob.filter(|g| !g.trim().is_empty()) {
+        args.extend(["--", glob]);
     }
-    let out = git_stdout(repo, &args)?;
-    Ok(out.lines().take(limit.clamp(1, 500)).map(str::to_string).collect())
+    let text = tool_stdout(repo, &args, max_matches.clamp(1, 100)).await?;
+    Ok(text.lines().collect::<Vec<_>>().join("\n"))
+}
+
+pub async fn list_files_at_ref(repo: &Path, git_ref: &str, prefix: Option<&str>, limit: usize) -> Result<Vec<String>> {
+    let mut args = vec!["ls-tree", "-r", "--name-only", git_ref];
+    if let Some(p) = prefix.filter(|p| !p.trim().is_empty()) {
+        args.extend(["--", p]);
+    }
+    let text = tool_stdout(repo, &args, limit.clamp(1, 500)).await?;
+    Ok(text.lines().map(str::to_string).collect())
 }
 
 #[cfg(test)]
