@@ -78,11 +78,6 @@ pub fn default_viewports() -> Vec<Viewport> {
     ]
 }
 
-#[allow(dead_code)]
-pub fn parse_kantei_toml(raw: &str) -> Result<Option<UiConfig>> {
-    crate::config::parse_kantei_config(raw)?.validate_ui()
-}
-
 pub(crate) fn validate_raw_ui_config(ui: RawUiConfig) -> Result<UiConfig> {
     if ui.command.trim().is_empty() {
         bail!("[ui].command in .kantei.toml must not be empty");
@@ -161,11 +156,6 @@ fn parse_viewport_shorthand(s: &str) -> Result<(u32, u32)> {
         bail!("viewport dimensions must be > 0 in '{s}'");
     }
     Ok((w, h))
-}
-
-#[allow(dead_code)]
-pub fn load_ui_config(repo: &Path, head_sha: &str) -> Result<Option<UiConfig>> {
-    crate::config::load_kantei_config(repo, head_sha)?.validate_ui()
 }
 
 pub fn is_ui_file(path: &str) -> bool {
@@ -917,6 +907,10 @@ pub fn run_ui_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_kantei_toml(raw: &str) -> Result<Option<UiConfig>> {
+        crate::config::parse_kantei_config(raw)?.validate_ui()
+    }
 
     fn mk_file(path: &str, is_test: bool) -> ChangedFile {
         ChangedFile {
