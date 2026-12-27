@@ -49,8 +49,9 @@ fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("OPENAI_API_KEY", "test")
-        .args(["run", "--base", "HEAD^", "--head", "HEAD", "--no-approach",
+        .args(["run", "--base", "HEAD^", "--head", "HEAD",
                "--format", "json", "--base-url", "http://127.0.0.1:1"])
+        .args((!args.contains(&"--approach")).then_some("--no-approach"))
         .args(args)
         .output().unwrap()
 }
@@ -235,6 +236,37 @@ fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
         }
     }
     assert_eq!(seen, 3);
+}
+
+#[test]
+fn approach_inventory_cannot_be_filled_by_tests_or_excluded_types() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    // Enough excluded changes to trigger a volume review on their own
+    // and crowd the production change out of the bounded inventory.
+    let generated: String = (0..260).map(|i| format!("export class Mirror{i} {{}}\n")).collect();
+    write_files(dir, &[
+        (".kantei.toml", "[diff]\nexclude_globs = ['a.ts', '.kantei.toml']\n"),
+        ("a.ts", &generated),
+        ("b.generated.ts", "export class Generated {}\n"),
+        ("one.test.ts", "export class Fixture {}\n"),
+        ("zzz.ts", "export class PublicAPI {}\n"),
+    ]);
+    run_git(dir, &["add", ".kantei.toml", "a.ts", "b.generated.ts", "one.test.ts", "zzz.ts"]);
+    run_git(dir, &["commit", "-m", "add API and its mirrors"]);
+    let review = review(&repo, &["--approach"], 0);
+    let input = fs::read_dir(dir).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("request-"))
+        .find_map(|e| {
+            let req: Value = serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+            req["cache_key"].as_str()?.starts_with("kantei-approach-a-")
+                .then(|| req["user_input"].as_str().unwrap().to_owned())
+        }).unwrap();
+    assert!(input.contains("export class PublicAPI"));
+    assert!(!input.contains("export class Mirror"));
+    assert!(!input.contains("export class Generated"));
+    assert!(!input.contains("export class Fixture"));
+    assert_eq!(review["approach_meta"]["gate"]["metrics"]["prod_added_loc"], 1);
 }
 
 #[test]

@@ -1675,7 +1675,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let (index, evidence) = analyze_diff(
             &prep_repo, &prep_target, &scope, &prep_kagami_cfg, &prep_scip_files,
         );
-        let gate = approach_gate::evaluate_gate_for_diff(prep_approach_mode, &prep_files, &diffs);
+        let gate = approach_gate::evaluate_gate_for_diff(
+            prep_approach_mode, &prep_files, &diffs, &generated,
+        );
         let submodules = repro::detect_uninitialized_submodules(&prep_repo);
         (index, evidence, scope.head_to_base, gate, diffs, generated, submodules)
     };

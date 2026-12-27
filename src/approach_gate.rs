@@ -38,83 +38,48 @@ pub struct GateEvaluation {
     pub added_lines_by_file: HashMap<String, Vec<String>>,
 }
 
-/// Returns true when a changed file should be excluded before computing Approach Gate signals.
-/// Pure R100 renames are excluded; edited renames (e.g. R085) keep their added/deleted hunks.
-pub fn is_excluded_from_gate(file: &ChangedFile) -> bool {
-    if file.is_test || file.status == "R100" {
-        return true;
-    }
-    let p = file.path.to_ascii_lowercase();
-    let file_name = p.rsplit('/').next().unwrap_or(&p);
-    if p.ends_with(".lock")
-        || matches!(
-            file_name,
-            "package-lock.json"
-                | "yarn.lock"
-                | "pnpm-lock.yaml"
-                | "go.sum"
-                | "poetry.lock"
-                | "gemfile.lock"
-                | "composer.lock"
-                | "license"
-        )
-    {
-        return true;
-    }
-    if p.ends_with(".md")
-        || p.ends_with(".mdx")
-        || p.ends_with(".rst")
-        || p.ends_with(".txt")
-        || p.ends_with(".min.js")
-        || p.ends_with(".min.css")
-        || p.ends_with("dist/runtime.mjs")
-        || p.ends_with(".snap")
-        || p.ends_with(".pb.go")
-        || p.ends_with(".pb.rs")
-        || p.contains(".generated.")
-        || p.starts_with("vendor/")
-        || p.contains("/vendor/")
-        || p.starts_with("node_modules/")
-        || p.contains("/node_modules/")
-    {
-        return true;
-    }
-    false
+// The same production files must feed both gate signals and the bounded
+// surface inventory. Apply the shard exclusions before approach-only rules.
+fn production_changes<'a>(files: &'a [ChangedFile], generated: &HashSet<String>) -> Vec<&'a ChangedFile> {
+    files.iter().filter(|file| {
+        if file.is_test || file.status == "R100" || generated.contains(&file.path) {
+            return false;
+        }
+        let p = file.path.to_ascii_lowercase();
+        let name = p.rsplit('/').next().unwrap_or(&p);
+        name != "license"
+            && ![".md", ".mdx", ".rst", ".txt", ".snap", ".pb.rs"].iter().any(|ext| p.ends_with(ext))
+            && !p.split('/').any(|part| matches!(part, "vendor" | "node_modules"))
+    }).collect()
 }
 
 pub fn evaluate_gate_for_diff(
     mode: ApproachMode,
     files: &[ChangedFile],
     diffs: &HashMap<String, String>,
+    generated: &HashSet<String>,
 ) -> GateEvaluation {
+    let prod_files = production_changes(files, generated);
     let mut added_lines_by_file = HashMap::new();
     if mode != ApproachMode::ForceOff {
-        for (path, patch) in diffs {
+        for file in &prod_files {
+            let Some(patch) = diffs.get(&file.path) else { continue };
             let added: Vec<_> = patch.lines()
                 .skip_while(|line| !line.starts_with("@@ "))
                 .filter_map(|line| line.strip_prefix('+').map(str::to_owned))
                 .collect();
             if !added.is_empty() {
-                added_lines_by_file.insert(path.clone(), added);
+                added_lines_by_file.insert(file.path.clone(), added);
             }
         }
     }
-    let (decision, file_summaries) = evaluate_gate_detailed(mode, files, &added_lines_by_file);
+    let (decision, file_summaries) = evaluate_signals(mode, &prod_files, &added_lines_by_file);
     GateEvaluation { decision, file_summaries, added_lines_by_file }
 }
 
-#[cfg(test)]
-pub fn evaluate_gate(
+fn evaluate_signals(
     mode: ApproachMode,
-    files: &[ChangedFile],
-    added_lines_by_file: &HashMap<String, Vec<String>>,
-) -> ApproachGateDecision {
-    evaluate_gate_detailed(mode, files, added_lines_by_file).0
-}
-
-pub fn evaluate_gate_detailed(
-    mode: ApproachMode,
-    files: &[ChangedFile],
+    prod_files: &[&ChangedFile],
     added_lines_by_file: &HashMap<String, Vec<String>>,
 ) -> (ApproachGateDecision, Vec<FileGateSummary>) {
     if mode == ApproachMode::ForceOff {
@@ -128,11 +93,6 @@ pub fn evaluate_gate_detailed(
             Vec::new(),
         );
     }
-
-    let prod_files: Vec<&ChangedFile> = files
-        .iter()
-        .filter(|f| !is_excluded_from_gate(f))
-        .collect();
 
     let prod_added_loc: usize = prod_files.iter().map(|f| f.added).sum();
     let prod_deleted_loc: usize = prod_files.iter().map(|f| f.deleted).sum();
@@ -149,7 +109,7 @@ pub fn evaluate_gate_detailed(
         reasons_set.insert("volume_concentration");
     }
 
-    for f in &prod_files {
+    for f in prod_files {
         let lines = added_lines_by_file
             .get(&f.path)
             .map(Vec::as_slice)
@@ -493,6 +453,18 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
 mod tests {
     use super::*;
 
+    fn evaluate_gate(
+        mode: ApproachMode,
+        files: &[ChangedFile],
+        added: &HashMap<String, Vec<String>>,
+    ) -> ApproachGateDecision {
+        let generated = files.iter()
+            .filter(|f| git::is_generated_or_artifact(&f.path, &[]))
+            .map(|f| f.path.clone())
+            .collect();
+        evaluate_signals(mode, &production_changes(files, &generated), added).0
+    }
+
     fn prod_file(path: &str, status: &str, added: usize, deleted: usize) -> ChangedFile {
         ChangedFile {
             path: path.to_string(),
@@ -677,7 +649,7 @@ diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
             prod_file("src/dir\tquoted.rs", "A", 1, 0),
         ];
         let diffs = git::parse_diff_by_file(raw);
-        let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs);
+        let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs, &HashSet::new());
         assert_eq!(gate.added_lines_by_file["src/Preview Engine.ts"], [
             "const bytes = input.as_bytes();", "const in_quote = false;",
         ]);
