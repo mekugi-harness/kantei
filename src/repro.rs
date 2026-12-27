@@ -1019,6 +1019,13 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
                 || lower.contains("collected 0 items")
                 || lower.contains("ran 0 tests")
                 || lower.contains("no test files found");
+            let go_test_failed = is_go_test && combined.lines().any(|l| l.starts_with("--- FAIL: "));
+            // Go's PathError with an empty path is an invalid application
+            // argument, not a file missing from the checkout.
+            let missing_file = lower.lines().any(|line| {
+                line.contains("no such file or directory")
+                    && !(go_test_failed && line.ends_with("open : no such file or directory"))
+            });
             let infra_error = oom_killed
                 || killed_by_term_or_kill
                 || code == 124
@@ -1030,7 +1037,7 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
                 || cargo_non_test_failure
                 || no_tests_executed
                 || lower.contains("command not found")
-                || lower.contains("no such file or directory");
+                || missing_file;
             let failure_kind = if oom_killed {
                 ReproFailureKind::OomKilled
             } else if code == 124
@@ -1779,9 +1786,21 @@ new file mode 100644
             "+import \"testing\"\n",
             "+func TestReproCompileErr(t *testing.T) { undefinedSymbol() }\n",
         );
-        for test_patch in [
-            bad_compile_patch.to_string(),
-            bad_compile_patch.replace("undefinedSymbol() }", ""),
+        for (test_patch, expected) in [
+            (bad_compile_patch.to_string(), ReproFailureKind::CompileError),
+            (bad_compile_patch.replace("undefinedSymbol() }", ""), ReproFailureKind::CompileError),
+            (bad_compile_patch.replace(
+                "undefinedSymbol()",
+                r#"t.Fatal("open testdata/input: no such file or directory")"#,
+            ), ReproFailureKind::RunnerInfra),
+            (bad_compile_patch.replace(
+                "undefinedSymbol()",
+                r#"if Add(1, 2) != 3 { go func() { panic("worker failed") }(); select {} }"#,
+            ), ReproFailureKind::Other),
+            (bad_compile_patch.replace(
+                "undefinedSymbol()",
+                r#"if Add(1, 2) != 3 { t.Fatal("open metrics: open : no such file or directory") }"#,
+            ), ReproFailureKind::Other),
         ] {
             let outcome = verify_repro(
                 &repo,
@@ -1799,9 +1818,12 @@ new file mode 100644
                 Duration::from_secs(30),
                 None,
             );
-            assert!(!outcome.verified);
-            assert!(!outcome.infra_error, "compile error must not set infra_error");
-            assert_eq!(outcome.failure_kind, ReproFailureKind::CompileError);
+            assert_eq!(outcome.failure_kind, expected, "{:?}", outcome.failure_reason);
+            assert_eq!(outcome.verified, expected == ReproFailureKind::Other);
+            assert_eq!(outcome.infra_error, expected == ReproFailureKind::RunnerInfra);
+            if expected != ReproFailureKind::CompileError {
+                continue;
+            }
             let reason = outcome.failure_reason.unwrap_or_default();
             assert!(reason.starts_with("repro failed to compile on head"), "reason={reason}");
             assert!(!outcome.evidence.is_empty(), "compile excerpt must be preserved");
