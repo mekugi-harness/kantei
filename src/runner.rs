@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -269,6 +269,24 @@ fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
     }
 }
 
+/// Leave enough time for a useful attempt, including when all slots are busy.
+pub async fn acquire_stage_slot(
+    slots: &Arc<tokio::sync::Semaphore>,
+    deadline: Instant,
+    minimum: Duration,
+) -> Result<Option<(tokio::sync::OwnedSemaphorePermit, u64)>> {
+    let Some(latest_start) = deadline.checked_sub(minimum) else {
+        return Ok(None);
+    };
+    let Ok(acquired) = tokio::time::timeout_at(latest_start.into(), Arc::clone(slots).acquire_owned()).await else {
+        return Ok(None);
+    };
+    let permit = acquired.context("llm semaphore closed")?;
+    // A ready permit can win the timeout even after the cutoff.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    Ok((remaining >= minimum).then_some((permit, remaining.as_millis() as u64)))
+}
+
 pub async fn run_stage(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
     enable_code_mode: bool, profile: ToolProfile, cache_key: String,
@@ -518,6 +536,26 @@ pub fn repo_display(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stage_admission_reserves_work_time_even_under_contention() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let minimum = Duration::from_secs(5);
+        let held = slots.acquire().await.unwrap();
+        let deadline = Instant::now() + minimum + Duration::from_millis(20);
+        let queued = acquire_stage_slot(&slots, deadline, minimum);
+        assert!(tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap().unwrap().is_none());
+        drop(held);
+
+        // Even an immediately available slot cannot revive a stale repair.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        assert!(acquire_stage_slot(&slots, deadline, Duration::from_secs(20)).await.unwrap().is_none());
+        let (permit, time_ms) = acquire_stage_slot(&slots, deadline, minimum).await.unwrap().unwrap();
+        assert!((5_000..=15_000).contains(&time_ms));
+        assert_eq!(slots.available_permits(), 0);
+        drop(permit);
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[test]
     fn test_runtime_provider_config_serialization_openai_vs_claude() {

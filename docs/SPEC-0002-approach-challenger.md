@@ -106,9 +106,18 @@ Each Stage A candidate spawns an independent Stage B agent in parallel with a cl
 
 ### 4.3 Budget & Latency Guardrails
 
-- Stage A: max `6` Code Mode turns, `60s` timeout.
-- Stage B: max `8` Code Mode turns per candidate (up to 2 in parallel), `60s` timeout.
-- Total Approach Challenger wall-clock cap: `120s`.
+With the default 420-second review budget and default turn limits:
+
+- Stage A gets up to 12 turns.
+- Stage B gets up to 14 turns per candidate, with at most two in parallel.
+- Each stage gets up to 140 seconds, within a shared 280-second budget.
+  Waiting for a model slot counts against that budget. A stage needs
+  at least five seconds left to start.
+
+These defaults scale with the review limits. Override them in `[budgets]`
+with `approach_stage_a_steps`, `approach_stage_b_steps`,
+`approach_stage_timeout_secs` and `approach_total_timeout_secs`.
+The remaining review time always limits the Approach Challenger.
 
 ## 5. Output Contract (`approach_findings[]`)
 

@@ -1180,12 +1180,11 @@ impl AuxiliaryStages {
         max_steps: usize,
         enable_code_mode: bool,
     ) -> Result<Option<T>> {
-        let rem_ms = self.deadline.saturating_duration_since(std::time::Instant::now()).as_millis();
-        if rem_ms < 5_000 {
+        let Some((_permit, timeout_ms)) = runner::acquire_stage_slot(
+            &self.llm_sem, self.deadline, Duration::from_secs(5),
+        ).await? else {
             return Ok(None);
-        }
-        let _permit = self.llm_sem.acquire().await.context("llm semaphore closed")?;
-        let rem_ms = self.deadline.saturating_duration_since(std::time::Instant::now()).as_millis();
+        };
         let cfg = StageConfig {
             stage: stage.into(),
             auth: self.auth,
@@ -1193,7 +1192,7 @@ impl AuxiliaryStages {
             service_tier: self.service_tier,
             thinking_effort: plan.thinking_effort,
             max_steps,
-            timeout_ms: rem_ms.max(5_000) as u64,
+            timeout_ms,
             initial_turn_state,
         };
         let output = runner::run_stage(
@@ -2733,89 +2732,86 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     | repro::ReproFailureKind::Timeout
                                     | repro::ReproFailureKind::OomKilled
                             )
+                            && let Ok(Some((repair_permit, repair_rem_ms))) =
+                                runner::acquire_stage_slot(&l_sem, run_deadline, Duration::from_secs(20)).await
                         {
-                            let repair_rem_ms = run_deadline
-                                .saturating_duration_since(std::time::Instant::now())
-                                .as_millis() as u64;
-                            if repair_rem_ms >= 20_000
-                                && let Ok(_repair_permit) = l_sem.clone().acquire_owned().await
-                            {
-                                let repair_cfg = StageConfig {
-                                    stage: format!("falsifier_{cand_idx}"),
-                                    auth: auth.clone(),
-                                    model: f_model.clone(),
-                                    service_tier,
-                                    thinking_effort: f_effort.clone(),
-                                    max_steps: 4,
-                                    timeout_ms: repair_rem_ms.min(60_000),
-                                    initial_turn_state: out.turn_state.clone(),
-                                };
-                                let failure_summary = outcome
-                                    .failure_reason
-                                    .as_deref()
-                                    .unwrap_or("repro failed on head");
-                                let repair_input = match outcome.failure_kind {
-                                    repro::ReproFailureKind::PatchApply => format!(
-                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
-                                        cand.file, cand.lines[0], parsed.test_patch
-                                    ),
-                                    repro::ReproFailureKind::CompileError => format!(
-                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
-                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
-                                    ),
-                                    repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
-                                        "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) triggered an external runner timeout or OOM kill ({failure_summary}). Kantei rejects external timeouts and OOM kills as unverified_repro.\n\nTest output:\n{}\n\nPrevious test_patch:\n{}\n\nRewrite test_patch so the test fails cleanly and quickly (<5s) via an assertion, panic, or short in-test watchdog timeout / bounded check instead of hanging or exhausting memory. Return ONLY a corrected raw JSON object matching the Falsifier schema.\nSchema:\n{fschema}",
-                                        cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
-                                    ),
-                                    _ => unreachable!(),
-                                };
-                                if let Ok(rep_out) = runner::run_stage(
-                                    &repair_cfg,
-                                    Arc::clone(&rctx),
-                                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                                    repair_input,
-                                    true,
-                                    runner::ToolProfile::FullReadOnly,
-                                    format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
-                                )
-                                .await
+                            let repair_cfg = StageConfig {
+                                stage: format!("falsifier_{cand_idx}"),
+                                auth: auth.clone(),
+                                model: f_model.clone(),
+                                service_tier,
+                                thinking_effort: f_effort.clone(),
+                                max_steps: 4,
+                                timeout_ms: repair_rem_ms.min(60_000),
+                                initial_turn_state: out.turn_state.clone(),
+                            };
+                            let failure_summary = outcome
+                                .failure_reason
+                                .as_deref()
+                                .unwrap_or("repro failed on head");
+                            let repair_input = match outcome.failure_kind {
+                                repro::ReproFailureKind::PatchApply => format!(
+                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed git apply:\n{failure_summary}\n\nPrevious test_patch:\n{}\n\nInspect the exact target lines with tools.read_file and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch (accurate @@ line counts and context lines).\nSchema:\n{fschema}",
+                                    cand.file, cand.lines[0], parsed.test_patch
+                                ),
+                                repro::ReproFailureKind::CompileError => format!(
+                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) failed to compile ({failure_summary}).\n\nCompiler/test output:\n{}\n\nPrevious test_patch:\n{}\n\nInspect the package symbols, imports, and types with tools.read_file/tools.rg and return ONLY a corrected raw JSON object matching the Falsifier schema with a valid unified diff in test_patch that compiles cleanly and fails on the defect.\nSchema:\n{fschema}",
+                                    cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                ),
+                                repro::ReproFailureKind::Timeout | repro::ReproFailureKind::OomKilled => format!(
+                                    "Your previous repro test_patch for candidate #{cand_idx} ({}:{}) triggered an external runner timeout or OOM kill ({failure_summary}). Kantei rejects external timeouts and OOM kills as unverified_repro.\n\nTest output:\n{}\n\nPrevious test_patch:\n{}\n\nRewrite test_patch so the test fails cleanly and quickly (<5s) via an assertion, panic, or short in-test watchdog timeout / bounded check instead of hanging or exhausting memory. Return ONLY a corrected raw JSON object matching the Falsifier schema.\nSchema:\n{fschema}",
+                                    cand.file, cand.lines[0], outcome.evidence, parsed.test_patch
+                                ),
+                                _ => unreachable!(),
+                            };
+                            let reply = runner::run_stage(
+                                &repair_cfg,
+                                Arc::clone(&rctx),
+                                prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                                repair_input,
+                                true,
+                                runner::ToolProfile::FullReadOnly,
+                                format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
+                            )
+                            .await;
+                            drop(repair_permit);
+                            if let Ok(rep_out) = reply
                                 && let Ok(rep_parsed) = FalsifierResponse::parse(&rep_out.text)
                                 && rep_parsed.decision == "survived"
                                 && rep_parsed.proof_type == "repro_test"
-                                {
-                                    let repro_budget2 = run_deadline
-                                        .saturating_duration_since(std::time::Instant::now())
-                                        .saturating_sub(Duration::from_secs(5))
-                                        .min(repro_timeout);
-                                    if repro_budget2 >= Duration::from_secs(10) {
-                                        let rep_proposal = ReproProposal {
-                                            finding_id: format!("C-{:03}", cand_idx + 1),
-                                            target_file: cand.file.clone(),
-                                            target_lines: cand.lines,
-                                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                            test_patch: rep_parsed.test_patch,
-                                        };
-                                        let repo_r2 = repo_c.clone();
-                                        let bsha2 = base_sha_c.clone();
-                                        let hsha2 = head_sha_c.clone();
-                                        let sb_img2 = sandbox_image.clone();
-                                        let kagami_r2 = rctx.kagami.clone();
-                                        if let Ok(o2) = tokio::task::spawn_blocking(move || {
-                                            repro::verify_repro(
-                                                &repo_r2,
-                                                &bsha2,
-                                                &hsha2,
-                                                &rep_proposal,
-                                                sandbox,
-                                                &sb_img2,
-                                                repro_budget2,
-                                                Some(&kagami_r2),
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            outcome = o2;
-                                        }
+                            {
+                                let repro_budget2 = run_deadline
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    .saturating_sub(Duration::from_secs(5))
+                                    .min(repro_timeout);
+                                if repro_budget2 >= Duration::from_secs(10) {
+                                    let rep_proposal = ReproProposal {
+                                        finding_id: format!("C-{:03}", cand_idx + 1),
+                                        target_file: cand.file.clone(),
+                                        target_lines: cand.lines,
+                                        base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                        test_patch: rep_parsed.test_patch,
+                                    };
+                                    let repo_r2 = repo_c.clone();
+                                    let bsha2 = base_sha_c.clone();
+                                    let hsha2 = head_sha_c.clone();
+                                    let sb_img2 = sandbox_image.clone();
+                                    let kagami_r2 = rctx.kagami.clone();
+                                    if let Ok(o2) = tokio::task::spawn_blocking(move || {
+                                        repro::verify_repro(
+                                            &repo_r2,
+                                            &bsha2,
+                                            &hsha2,
+                                            &rep_proposal,
+                                            sandbox,
+                                            &sb_img2,
+                                            repro_budget2,
+                                            Some(&kagami_r2),
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        outcome = o2;
                                     }
                                 }
                             }

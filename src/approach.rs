@@ -976,32 +976,27 @@ async fn run_approach_inner(
         kagami_similar,
     );
     let packet_json = serialize_bounded_packet(&mut packet, MAX_CONTEXT_PACKET_BYTES)?;
-    let stage_a_rem = approach_deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis() as u64;
-    if stage_a_rem < 5_000 {
-        bail!(
-            "Approach Stage A skipped: insufficient time remaining ({stage_a_rem}ms)"
-        );
-    }
     let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
-    let stage_a_cfg = StageConfig {
-        stage: "approach".into(),
-        auth: auth.clone(),
-        model: model.to_string(),
-        service_tier,
-        thinking_effort: thinking_effort.to_string(),
-        max_steps: budget.stage_a_max_steps,
-        timeout_ms: stage_a_rem.min(stage_timeout_ms),
-        initial_turn_state: None,
-    };
+    let minimum = Duration::from_secs(5);
     let schema_a_str = serde_json::to_string(&stage_a_schema())?;
     let stage_a_input = format!(
         "Gate Reasons: {:?}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
         gate_eval.decision.reasons
     );
     let stage_a_out = {
-        let _permit = llm_sem.clone().acquire_owned().await?;
+        let (_permit, remaining) = runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum)
+            .await?
+            .context("Approach Stage A skipped: insufficient time remaining")?;
+        let stage_a_cfg = StageConfig {
+            stage: "approach".into(),
+            auth: auth.clone(),
+            model: model.to_string(),
+            service_tier,
+            thinking_effort: thinking_effort.to_string(),
+            max_steps: budget.stage_a_max_steps,
+            timeout_ms: remaining.min(stage_timeout_ms),
+            initial_turn_state: None,
+        };
         runner::run_stage(
             &stage_a_cfg,
             Arc::clone(&read_ctx),
@@ -1035,15 +1030,10 @@ async fn run_approach_inner(
     let schema_b_str = serde_json::to_string(&stage_b_schema())?;
     let mut handles = tokio::task::JoinSet::new();
     for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
-        let rem_ms = approach_deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if rem_ms < 5_000 {
-            errors.push(format!(
-                "Stage B candidate #{idx} skipped: insufficient time remaining ({rem_ms}ms)"
-            ));
+        let Some((permit, remaining)) = runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await? else {
+            errors.push(format!("Stage B candidate #{idx} skipped: insufficient time remaining"));
             break;
-        }
+        };
         let cfg_b = StageConfig {
             stage: "approach".into(),
             auth: auth.clone(),
@@ -1051,7 +1041,7 @@ async fn run_approach_inner(
             service_tier,
             thinking_effort: thinking_effort.to_string(),
             max_steps: budget.stage_b_max_steps,
-            timeout_ms: rem_ms.min(stage_timeout_ms),
+            timeout_ms: remaining.min(stage_timeout_ms),
             initial_turn_state: None,
         };
         let rctx = Arc::clone(&read_ctx);
@@ -1059,12 +1049,8 @@ async fn run_approach_inner(
         let sb_schema = schema_b_str.clone();
         let cand_json = serde_json::to_string_pretty(&cand)?;
         let head_sha = read_ctx.head_sha.clone();
-        let sem_b = Arc::clone(&llm_sem);
         handles.spawn(async move {
-            let _permit = match sem_b.acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => return (idx, cand, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
-            };
+            let _permit = permit;
             let input_b = format!(
                 "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
             );
