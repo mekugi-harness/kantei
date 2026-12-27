@@ -1169,8 +1169,59 @@ struct AdvisoryOutcome {
     test_quality_findings: Vec<TestQualityFinding>,
 }
 
+// Match the request the model actually saw, not just the diff or the
+// provider's prefix-routing hint. A changed prompt, turn limit or custom
+// endpoint must not resurrect a verdict from a different review.
+fn checkpoint_key(cfg: &StageConfig, ctx: &RepoReadContext, input: &str, pr_context: &str) -> String {
+    compute_cache_key(&StageCacheKeyInput {
+        base_sha: &ctx.base_sha,
+        head_sha: &ctx.head_sha,
+        stage_name: &cfg.stage,
+        payload: &format!("{}\n{}\n{input}", cfg.max_steps, prompts::SHARED_SYSTEM_INSTRUCTIONS),
+        backend: &cfg.auth.checkpoint_provider(),
+        model: &cfg.model,
+        effort: &cfg.thinking_effort,
+        service_tier: cfg.service_tier.as_cli_str(),
+        pr_context,
+    })
+}
+
+async fn run_critic(
+    mut cfg: StageConfig,
+    ctx: Arc<RepoReadContext>,
+    checkpoints: &StageCache,
+    input: String,
+    pr_context: &str,
+    provider_key: String,
+    deadline: std::time::Instant,
+) -> (String, bool, Result<runner::StageOutput>) {
+    let key = checkpoint_key(&cfg, &ctx, &input, pr_context);
+    if let Some(text) = checkpoints.get(&key) {
+        return (key, true, Ok(runner::StageOutput {
+            text,
+            budget_exhausted: false,
+            turn_state: None,
+        }));
+    }
+    cfg.timeout_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+    if cfg.timeout_ms < 5_000 {
+        return (key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before {}", cfg.stage)));
+    }
+    let result = runner::run_stage(
+        &cfg,
+        ctx,
+        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+        input,
+        true,
+        runner::ToolProfile::FullReadOnly,
+        provider_key,
+    ).await;
+    (key, false, result)
+}
+
 #[derive(Clone)]
 struct AuxiliaryStages {
+    checkpoints: Arc<StageCache>,
     auth: auth::ResolvedAuth,
     service_tier: ServiceTier,
     read_ctx: Arc<RepoReadContext>,
@@ -1187,31 +1238,36 @@ impl AuxiliaryStages {
         plan: StagePromptPlan,
         max_steps: usize,
         enable_code_mode: bool,
-    ) -> Result<Option<T>> {
-        // A checkpoint hit, early error or provider without a routing
-        // hint closes the channel. Never reserve a slot while waiting.
-        let initial_turn_state = if plan.shares_shard_prefix {
-            let _ = self.prefix_ready.changed().await;
-            self.prefix_ready.borrow().clone()
-        } else {
-            None
-        };
-        let Some((_permit, timeout_ms)) = runner::acquire_stage_slot(
-            &self.llm_sem, self.deadline, Duration::from_secs(5),
-        ).await? else {
-            return Ok(None);
-        };
-        let cfg = StageConfig {
+    ) -> Result<Option<(T, bool)>> {
+        let mut cfg = StageConfig {
             stage: stage.into(),
             auth: self.auth,
             model,
             service_tier: self.service_tier,
             thinking_effort: plan.thinking_effort,
             max_steps,
-            timeout_ms,
-            initial_turn_state,
+            timeout_ms: 0, // Set on admission, after any wait for the shared prefix.
+            initial_turn_state: None,
             prefix_ready: None,
         };
+        let key = checkpoint_key(&cfg, &self.read_ctx, &plan.user_input, "");
+        if let Some(text) = self.checkpoints.get(&key)
+            && let Ok(parsed) = serde_json::from_str(&text)
+        {
+            return Ok(Some((parsed, true)));
+        }
+        // A checkpoint hit, early error or provider without a routing
+        // hint closes the channel. Never reserve a slot while waiting.
+        if plan.shares_shard_prefix {
+            let _ = self.prefix_ready.changed().await;
+            cfg.initial_turn_state = self.prefix_ready.borrow().clone();
+        }
+        let Some((_permit, timeout_ms)) = runner::acquire_stage_slot(
+            &self.llm_sem, self.deadline, Duration::from_secs(5),
+        ).await? else {
+            return Ok(None);
+        };
+        cfg.timeout_ms = timeout_ms;
         let output = runner::run_stage(
             &cfg,
             self.read_ctx,
@@ -1221,16 +1277,25 @@ impl AuxiliaryStages {
             runner::ToolProfile::FullReadOnly,
             plan.cache_key,
         ).await.context("stage error (fail-open)")?;
-        let parsed = serde_json::from_str(extract_json_object(&output.text))
-            .context("invalid JSON (fail-open)")?;
-        Ok(Some(parsed))
+        let text = extract_json_object(&output.text);
+        let value: serde_json::Value = serde_json::from_str(text).context("invalid JSON (fail-open)")?;
+        // Accept partial advisory results for this run as before, but do
+        // not turn a missing channel into a cached clean bill of health.
+        let complete = stage != "advisory_critic" || [
+            "doc_and_wording_findings", "perf_findings", "test_quality_findings",
+        ].iter().all(|&channel| value[channel].is_array());
+        let parsed = serde_json::from_value(value).context("invalid JSON (fail-open)")?;
+        if complete && !output.budget_exhausted {
+            self.checkpoints.put(&key, stage, text);
+        }
+        Ok(Some((parsed, false)))
     }
 }
 
 async fn finish_auxiliary<T: Default>(
     deadline: tokio::time::Instant,
     stage: &str,
-    task: tokio::task::JoinHandle<Result<Option<T>>>,
+    task: tokio::task::JoinHandle<Result<Option<(T, bool)>>>,
 ) -> (T, StageDiagnostic) {
     let result = match finish_by(deadline, task).await {
         Ok(joined) => joined.context("task join error (fail-open)").and_then(|r| r),
@@ -1242,7 +1307,10 @@ async fn finish_auxiliary<T: Default>(
         }
     };
     let diagnostic = match result {
-        Ok(Some(value)) => return (value, StageDiagnostic::new(stage, "ok", "")),
+        Ok(Some((value, reused))) => {
+            let msg = if reused { "reused from stage cache" } else { "" };
+            return (value, StageDiagnostic::new(stage, "ok", msg));
+        }
         Ok(None) => StageDiagnostic::new(stage, "skipped", "skipped: insufficient remaining deadline"),
         Err(e) => StageDiagnostic::new(stage, "error", format!("{e:#}")),
     };
@@ -1490,7 +1558,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         effective_max_falsifier_steps,
         effective_timeout_secs,
     );
-    let stage_cache = Arc::new(StageCache::new(!opts.no_cache));
 
     // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
     // Stage 0 runs on its own bounded preflight budgets so slow gates cannot starve kagami or LLM stages.
@@ -1560,7 +1627,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let sg_skip = opts.no_static_gates;
     let sg_sandbox = opts.sandbox;
     let sg_sandbox_image = opts.sandbox_image.clone();
-    let sg_cache = Arc::clone(&stage_cache);
+    let sg_cache = StageCache::new(!opts.no_cache);
     let sg_deadline = std::time::Instant::now()
         + compute_static_gates_budget(
             kantei_cfg.budgets.static_gates_timeout_secs,
@@ -1648,6 +1715,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         })
         .await??;
 
+    // Local overlays can change under identical Git SHAs. Neither those
+    // nor an unavailable graph are stable inputs to read-only review.
+    let stage_cache = Arc::new(StageCache::new(
+        !opts.no_cache && opts.scip_files.is_empty() && kantei_cfg.kagami.scip_files.is_empty()
+            && kagami_preflight.diagnostic.status == "ok",
+    ));
     stage_diagnostics.push(kagami_preflight.diagnostic);
     if let Some(warn_diag) = evaluate_diff_preflight_guard(
         &shard_plan,
@@ -1851,10 +1924,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let auth = auth.clone();
             let model = model.clone();
             let effort = routing.critic_effort.clone();
-            let backend_str = routing.backend.clone();
-            let tier_str = routing.service_tier.clone();
-            let base_sha = base_sha.clone();
-            let head_sha = head_sha.clone();
             let pr_ctx = pr_context_text.clone();
             let ckey = format!("kantei-{head_sha}-s{shard_id}");
             let ready = shard_ready.take();
@@ -1863,58 +1932,21 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             });
             set.spawn(async move {
                 let _permit = permit;
-                let stage_name = format!("shard_critic_{shard_id}");
-                let cache_key = compute_cache_key(&StageCacheKeyInput {
-                    base_sha: &base_sha,
-                    head_sha: &head_sha,
-                    stage_name: &stage_name,
-                    payload: &input,
-                    backend: &backend_str,
-                    model: &model,
-                    effort: &effort,
-                    service_tier: &tier_str,
-                    pr_context: &pr_ctx,
-                });
-                if let Some(cached_text) = scache.get(&cache_key) {
-                    return (
-                        shard_id,
-                        cache_key,
-                        true,
-                        Ok(runner::StageOutput {
-                            text: cached_text,
-                            budget_exhausted: false,
-                            turn_state: None,
-                        }),
-                    );
-                }
-                let rem_ms = critic_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis() as u64;
-                if rem_ms < 5_000 {
-                    return (shard_id, cache_key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
-                }
                 let cfg = StageConfig {
-                    stage: stage_name,
+                    stage: format!("shard_critic_{shard_id}"),
                     auth,
                     model,
                     service_tier,
                     thinking_effort: effort,
                     max_steps: effective_max_critic_steps,
-                    timeout_ms: rem_ms,
+                    timeout_ms: 0,
                     prefix_ready: ready,
                     initial_turn_state: None,
                 };
-                let res = runner::run_stage(
-                    &cfg,
-                    rctx,
-                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                    input,
-                    true,
-                    runner::ToolProfile::FullReadOnly,
-                    ckey,
-                )
-                .await;
-                (shard_id, cache_key, false, res)
+                let (key, hit, result) = run_critic(
+                    cfg, rctx, &scache, input, &pr_ctx, ckey, critic_deadline,
+                ).await;
+                (shard_id, key, hit, result)
             });
         }
 
@@ -2014,11 +2046,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let auth = auth.clone();
         let model = model.clone();
         let effort = routing.critic_effort.clone();
-        let backend_str = routing.backend.clone();
-        let tier_str = routing.service_tier.clone();
         let max_steps = effective_max_xbound_steps;
-        let base_sha = base_sha.clone();
-        let head_sha = head_sha.clone();
         let pr_ctx = pr_context_text.clone();
         let ckey = format!("kantei-{head_sha}-xbound");
         let input = if xbound_needed {
@@ -2042,64 +2070,20 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let Some((input, _permit)) = input else {
                 return out;
             };
-            let cache_key = compute_cache_key(&StageCacheKeyInput {
-                base_sha: &base_sha,
-                head_sha: &head_sha,
-                stage_name: "xbound_critic",
-                payload: &input,
-                backend: &backend_str,
-                model: &model,
-                effort: &effort,
-                service_tier: &tier_str,
-                pr_context: &pr_ctx,
-            });
-            let (from_cache, stage_res) = if let Some(cached_text) = stage_cache.get(&cache_key) {
-                (
-                    true,
-                    Ok(runner::StageOutput {
-                        text: cached_text,
-                        budget_exhausted: false,
-                        turn_state: None,
-                    }),
-                )
-            } else {
-                let rem_ms = critic_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis() as u64;
-                if rem_ms < 5_000 {
-                    out.had_stage_error = true;
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "xbound_critic",
-                        "error",
-                        "critic stage deadline exhausted",
-                    ));
-                    return out;
-                }
-                let cfg = StageConfig {
-                    stage: "xbound_critic".into(),
-                    auth,
-                    model,
-                    service_tier,
-                    thinking_effort: effort,
-                    max_steps,
-                    timeout_ms: rem_ms,
-                    prefix_ready: None,
-                    initial_turn_state: None,
-                };
-                (
-                    false,
-                    runner::run_stage(
-                        &cfg,
-                        read_ctx,
-                        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                        input,
-                        true,
-                        runner::ToolProfile::FullReadOnly,
-                        ckey,
-                    )
-                    .await,
-                )
+            let cfg = StageConfig {
+                stage: "xbound_critic".into(),
+                auth,
+                model,
+                service_tier,
+                thinking_effort: effort,
+                max_steps,
+                timeout_ms: 0,
+                prefix_ready: None,
+                initial_turn_state: None,
             };
+            let (cache_key, from_cache, stage_res) = run_critic(
+                cfg, read_ctx, &stage_cache, input, &pr_ctx, ckey, critic_deadline,
+            ).await;
             match stage_res {
                 Ok(stage_out) => {
                     out.turn_state = stage_out.turn_state;
@@ -2170,6 +2154,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
 
     let auxiliary = AuxiliaryStages {
+        checkpoints: Arc::clone(&stage_cache),
         auth: auth.clone(),
         service_tier,
         read_ctx: Arc::clone(&read_ctx),
@@ -2182,7 +2167,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let model = model.clone();
         async move {
             let ctx = Arc::clone(&auxiliary.read_ctx);
-            let Some(parsed) = auxiliary.run::<AdvisoryCriticResponse>(
+            let Some((parsed, reused)) = auxiliary.run::<AdvisoryCriticResponse>(
                 "advisory_critic", model, advisory_plan, 6, true,
             ).await? else {
                 return Ok(None);
@@ -2191,7 +2176,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 git::file_exists_at_ref(&ctx.repo, &ctx.head_sha, file)
                     || git::file_exists_at_ref(&ctx.repo, &ctx.base_sha, file)
             };
-            Ok(Some(AdvisoryOutcome {
+            Ok(Some((AdvisoryOutcome {
                 doc_findings: parsed.doc_and_wording_findings.into_iter()
                     .enumerate()
                     .map(|(i, d)| DocWordingFinding {
@@ -2203,18 +2188,18 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     .collect(),
                 perf_findings: filter_perf_findings(parsed.perf_findings, file_exists),
                 test_quality_findings: filter_test_quality_findings(parsed.test_quality_findings, file_exists),
-            }))
+            }, reused)))
         }
     };
     let auditor_fut = {
         let model = auditor_model.clone();
         async move {
-            let Some(parsed) = auxiliary.run::<AuditorResponse>(
+            let Some((parsed, reused)) = auxiliary.run::<AuditorResponse>(
                 "subtractive_auditor", model, auditor_plan, 2, false,
             ).await? else {
                 return Ok(None);
             };
-            Ok(Some(parsed.bloat_candidates.into_iter()
+            let candidates = parsed.bloat_candidates.into_iter()
                 .enumerate()
                 .map(|(i, b)| BloatCandidate {
                     id: format!("B-{:03}", i + 1),
@@ -2225,7 +2210,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     rationale: b.rationale,
                     estimated_loc_saved: b.estimated_loc_saved,
                 })
-                .collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            Ok(Some((candidates, reused)))
         }
     };
 

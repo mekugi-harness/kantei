@@ -75,6 +75,25 @@ impl ResolvedAuth {
             ResolvedAuth::Claude { .. } => Backend::Claude,
         }
     }
+
+    // Only non-credential routing inputs belong in the checkpoint key.
+    // Claude aliases and cloud selection can come from both a profile
+    // and the inherited environment of the sidecar.
+    pub fn checkpoint_provider(&self) -> String {
+        match self {
+            Self::Openai { base_url, .. } => format!("openai:{base_url}"),
+            Self::Claude { claude_executable, base_url, provider_env, .. } => {
+                let mut routing = provider_env.clone();
+                for &key in CLAUDE_SETTINGS_EXTRA_ENV_ALLOWLIST {
+                    // buildClaudeQueryOptions fills only missing or empty values.
+                    if let Ok(value) = std::env::var(key) && !value.is_empty() {
+                        routing.insert(key.to_owned(), value);
+                    }
+                }
+                format!("claude:{claude_executable:?}:{base_url:?}:{routing:?}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

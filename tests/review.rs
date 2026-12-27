@@ -50,7 +50,7 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("OPENAI_API_KEY", "test")
         .args(["run", "--base", "HEAD^", "--head", "HEAD", "--no-approach",
-               "--no-cache", "--format", "json", "--base-url", "http://127.0.0.1:1"])
+               "--format", "json", "--base-url", "http://127.0.0.1:1"])
         .args(args)
         .output().unwrap();
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
@@ -444,21 +444,87 @@ esac
 }
 
 #[test]
+fn claude_checkpoints_follow_the_model_behind_the_alias() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *'"CLAUDE_CODE_USE_VERTEX":"1"'*) model=vertex;;
+  *'"ANTHROPIC_DEFAULT_OPUS_MODEL":"second"'*) model=second;;
+  *'"ANTHROPIC_DEFAULT_OPUS_MODEL":"first"'*) model=first;;
+  *) exit 1;;
+esac
+printf '{"type":"result","text":"{\\"candidates\\":[],\\"bloat_candidates\\":[],\\"doc_and_wording_findings\\":[{\\"file\\":\\"one.rs\\",\\"lines\\":[1,1],\\"summary\\":\\"%s\\"}],\\"perf_findings\\":[],\\"test_quality_findings\\":[]}","tool_calls":0}\n' "$model"
+"#).unwrap();
+    let run = |alias: &str, vertex: &str, expected: &str, calls: usize| {
+        let settings = serde_json::json!({
+            "model": "opus",
+            "env": {
+                "ANTHROPIC_API_KEY": "test",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": alias,
+                "CLAUDE_CODE_USE_VERTEX": vertex,
+            }
+        });
+        write_files(dir, &[(".claude/review.settings.json", &settings.to_string())]);
+        let report = review(&repo, &["--backend", "claude", "--claude-bin", "bun", "-p", "review"], 0);
+        assert_eq!(report["doc_and_wording_findings"][0]["summary"], expected);
+        assert_eq!(report["usage"]["stage_calls"], calls);
+    };
+    run("first", "0", "first", 3);
+    run("first", "0", "first", 0);
+    run("second", "0", "second", 3);
+    run("second", "1", "vertex", 3);
+}
+
+#[test]
 fn invalid_advisory_reply_keeps_the_completed_audit() {
     let repo = fixture(20);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
 IFS= read -r request
 case "$request" in
-  *ACTIVE\ STAGE:\ ADVISORY*) text='not JSON';;
+  *ACTIVE\ STAGE:\ ADVISORY*) cat "$HOME/advisory"; exit;;
   *ACTIVE\ STAGE:\ AUDITOR*) text='{\"bloat_candidates\":[{\"file\":\"two.rs\",\"lines\":[1,1],\"source\":\"subtractive_auditor\",\"kind\":\"duplicate\",\"rationale\":\"unused copy\",\"estimated_loc_saved\":20}]}';;
   *) text='{\"candidates\":[]}';;
 esac
 printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
 "#).unwrap();
+    let reply = |text: &str, exhausted: bool| {
+        let msg = serde_json::json!({
+            "type": "result", "text": text, "tool_calls": 0, "budget_exhausted": exhausted
+        });
+        fs::write(repo.path().join("advisory"), format!("{msg}\n")).unwrap();
+    };
+    reply("not JSON", false);
     let report = review(&repo, &[], 0);
     assert_eq!(report["bloat_candidates"][0]["file"], "two.rs");
     let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
     assert!(rows.iter().any(|d| d["stage"] == "advisory_critic" && d["status"] == "error"));
+
+    // Keep successful peers, but ask again after invalid, partial or
+    // exhausted output. The tolerant parser accepts a missing channel.
+    reply(r#"{"perf_findings":[]}"#, false);
+    assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 1);
+    let complete = r#"{"doc_and_wording_findings":[{"file":"guide.md","lines":[1,1],"summary":"stale"}],"perf_findings":[],"test_quality_findings":[]}"#;
+    for exhausted in [true, false] {
+        reply(complete, exhausted);
+        let retry = review(&repo, &[], 0);
+        assert_eq!(retry["usage"]["stage_calls"], 1);
+        assert_eq!(retry["bloat_candidates"], report["bloat_candidates"]);
+    }
+    let warm = review(&repo, &[], 0);
+    assert_eq!(warm["usage"]["stage_calls"], 0);
+    assert_eq!(warm["doc_and_wording_findings"][0]["summary"], "stale");
+    assert_eq!(warm["bloat_candidates"], report["bloat_candidates"]);
+    let stages = warm["coverage"]["stage_diagnostics"].as_array().unwrap();
+    assert_eq!(stages.iter().filter(|d| d["message"] == "reused from stage cache").count(), 3);
+
+    assert_eq!(review(&repo, &["--max-critic-steps", "4"], 0)["usage"]["stage_calls"], 1);
+    assert_eq!(review(&repo, &["--no-cache"], 0)["usage"]["stage_calls"], 3);
+    fs::write(repo.path().join("index.scip.json"), r#"{"documents":[]}"#).unwrap();
+    let overlay = review(&repo, &["--scip", "index.scip.json"], 0);
+    assert_eq!(overlay["coverage"]["stage_diagnostics"][0]["status"], "ok");
+    assert_eq!(overlay["usage"]["stage_calls"], 3);
 }
 
 #[test]
