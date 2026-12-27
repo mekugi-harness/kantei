@@ -217,8 +217,10 @@ source = "src"
   repro verification and static gates run in ephemeral `--network none`
   Docker containers. UI audits and `[togi]` builds always run on the host. Passing static
   gates are cached per `head_sha` and `PATH` for 30 minutes unless you use
-  `--no-cache`. Stage 0 has a separate preflight budget and does not
-  consume the LLM review budget.
+  `--no-cache`. The `--timeout-secs` review budget starts after Stage 0,
+  sharding and Kagami analysis. Preflight adds to total elapsed time.
+  Blocking critics get the first available inference slots. Falsifiers
+  and repro attempts share the remaining review time.
 - **Not a style linter or auto-merger:** Formatting, lint rules, and merge decisions stay outside the LLM review stages.
 
 ## Development Workflow

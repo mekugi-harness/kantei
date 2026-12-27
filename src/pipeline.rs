@@ -1233,16 +1233,12 @@ fn analyze_diff(
     scope: &KagamiDiffScope,
     config: &config::KagamiConfig,
     scip_files: &[PathBuf],
-    review_deadline: Option<std::time::Instant>,
 ) -> (KagamiIndex, KagamiPreflight) {
     let options = KagamiAnalysisOptions::from_config_and_cli(repo, config, scip_files);
-    let mut timeout = config
+    let timeout = config
         .timeout_secs
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_KAGAMI_TIMEOUT);
-    if let Some(deadline) = review_deadline {
-        timeout = timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
-    }
     KagamiIndex::build(
         repo.to_owned(),
         target.head_sha.clone(),
@@ -1548,15 +1544,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     })
     .await?;
 
-    // Start the review stage deadlines AFTER Stage 0 so preflight checks never consume
-    // kagami, critic, or falsifier budget.
-    let review_start = std::time::Instant::now();
-    let (mut critic_deadline, mut run_deadline) = compute_stage_deadlines(
-        review_start,
-        Duration::from_secs(effective_timeout_secs),
-        critic_fraction,
-    );
-
     let mut had_stage_error = static_gates_outcome.infra_error;
     let mut stage_diagnostics: Vec<StageDiagnostic> = Vec::new();
     if static_gates_outcome.infra_error {
@@ -1600,7 +1587,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 &kagami_scope,
                 &prep_kagami_cfg,
                 &prep_scip_files,
-                Some(run_deadline),
             );
             let gate_eval = approach_gate::evaluate_gate_for_repo(
                 &prep_repo,
@@ -1766,7 +1752,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // + Stage 1c (Advisory Critic) + Stage 4 (Auditor) + Stage 5 (Approach A->B).
     // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
     // before any shard completes (0 shards completed).
-    let (adv_handle, aud_handle, approach_handle, s1a, mut s1b) = loop {
+    let (adv_handle, aud_handle, approach_handle, s1a, mut s1b, run_deadline) = loop {
     let (advisory_plan, auditor_plan, catalog) = build_auxiliary_prompt_plans(
         &head_sha,
         &base_sha,
@@ -1791,103 +1777,93 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
     let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
 
-    let stage1a_fut = {
-        let llm_sem = Arc::clone(&llm_sem);
-        let stage_cache = Arc::clone(&stage_cache);
-        let read_ctx = Arc::clone(&read_ctx);
-        let auth = auth.clone();
-        let model = model.clone();
-        let effort = routing.critic_effort.clone();
-        let backend_str = routing.backend.clone();
-        let tier_str = routing.service_tier.clone();
-        let max_steps = effective_max_critic_steps;
-        let base_sha = base_sha.clone();
-        let head_sha = head_sha.clone();
-        let pr_ctx = pr_context_text.clone();
-        let mut shared_input = catalog.map(|roles| format!("{roles}{intent_section}\n\nACTIVE STAGE: BLOCKING"));
-        let prefixes = &shard_prefixes;
-        async move {
-            let mut set = JoinSet::new();
-            for (shard_id, prefix) in prefixes.iter().enumerate() {
-                let sem = Arc::clone(&llm_sem);
-                let scache = Arc::clone(&stage_cache);
-                let rctx = Arc::clone(&read_ctx);
-                let auth = auth.clone();
-                let model = model.clone();
-                let effort = effort.clone();
-                let backend_str = backend_str.clone();
-                let tier_str = tier_str.clone();
-                let base_sha = base_sha.clone();
-                let head_sha = head_sha.clone();
-                let pr_ctx = pr_ctx.clone();
-                let ckey = format!("kantei-{head_sha}-s{shard_id}");
-                let input = shared_input.take().unwrap_or_else(|| {
-                    single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
-                });
-                set.spawn(async move {
-                    let stage_name = format!("shard_critic_{shard_id}");
-                    let cache_key = compute_cache_key(&StageCacheKeyInput {
-                        base_sha: &base_sha,
-                        head_sha: &head_sha,
-                        stage_name: &stage_name,
-                        payload: &input,
-                        backend: &backend_str,
-                        model: &model,
-                        effort: &effort,
-                        service_tier: &tier_str,
-                        pr_context: &pr_ctx,
-                    });
-                    if let Some(cached_text) = scache.get(&cache_key) {
-                        return (
-                            shard_id,
-                            cache_key,
-                            true,
-                            Ok(runner::StageOutput {
-                                text: cached_text,
-                                budget_exhausted: false,
-                                turn_state: None,
-                            }),
-                        );
-                    }
-                    let rem_ms = critic_deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis() as u64;
-                    if rem_ms < 5_000 {
-                        return (shard_id, cache_key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
-                    }
-                    let _permit = match sem.acquire_owned().await {
-                        Ok(p) => p,
-                        Err(e) => return (shard_id, cache_key, false, Err(anyhow::anyhow!("llm semaphore closed: {e}"))),
-                    };
-                    let rem_ms = critic_deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis()
-                        .max(5_000) as u64;
-                    let cfg = StageConfig {
-                        stage: stage_name,
-                        auth,
-                        model,
-                        service_tier,
-                        thinking_effort: effort,
-                        max_steps,
-                        timeout_ms: rem_ms,
-                        initial_turn_state: None,
-                    };
-                    let res = runner::run_stage(
-                        &cfg,
-                        rctx,
-                        prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
-                        input,
-                        true,
-                        None,
-                        None,
-                        ckey,
-                    )
-                    .await;
-                    (shard_id, cache_key, false, res)
-                });
-            }
+    // Each backend attempt gets its full budget after preflight and prompt prep.
+    let (critic_deadline, run_deadline) = compute_stage_deadlines(
+        std::time::Instant::now(),
+        Duration::from_secs(effective_timeout_secs),
+        critic_fraction,
+    );
 
+    // Admit blocking critics before optional tasks can queue on the same semaphore.
+    // Start each shard immediately so a seventh critic can wait for the first free slot.
+    let stage1a_fut = {
+        let stage_cache = Arc::clone(&stage_cache);
+        let mut shared_input = catalog.map(|roles| format!("{roles}{intent_section}\n\nACTIVE STAGE: BLOCKING"));
+        let mut set = JoinSet::new();
+        for (shard_id, prefix) in shard_prefixes.iter().enumerate() {
+            let permit = Arc::clone(&llm_sem).acquire_owned().await?;
+            let scache = Arc::clone(&stage_cache);
+            let rctx = Arc::clone(&read_ctx);
+            let auth = auth.clone();
+            let model = model.clone();
+            let effort = routing.critic_effort.clone();
+            let backend_str = routing.backend.clone();
+            let tier_str = routing.service_tier.clone();
+            let base_sha = base_sha.clone();
+            let head_sha = head_sha.clone();
+            let pr_ctx = pr_context_text.clone();
+            let ckey = format!("kantei-{head_sha}-s{shard_id}");
+            let input = shared_input.take().unwrap_or_else(|| {
+                single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
+            });
+            set.spawn(async move {
+                let _permit = permit;
+                let stage_name = format!("shard_critic_{shard_id}");
+                let cache_key = compute_cache_key(&StageCacheKeyInput {
+                    base_sha: &base_sha,
+                    head_sha: &head_sha,
+                    stage_name: &stage_name,
+                    payload: &input,
+                    backend: &backend_str,
+                    model: &model,
+                    effort: &effort,
+                    service_tier: &tier_str,
+                    pr_context: &pr_ctx,
+                });
+                if let Some(cached_text) = scache.get(&cache_key) {
+                    return (
+                        shard_id,
+                        cache_key,
+                        true,
+                        Ok(runner::StageOutput {
+                            text: cached_text,
+                            budget_exhausted: false,
+                            turn_state: None,
+                        }),
+                    );
+                }
+                let rem_ms = critic_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64;
+                if rem_ms < 5_000 {
+                    return (shard_id, cache_key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before shard s{shard_id}")));
+                }
+                let cfg = StageConfig {
+                    stage: stage_name,
+                    auth,
+                    model,
+                    service_tier,
+                    thinking_effort: effort,
+                    max_steps: effective_max_critic_steps,
+                    timeout_ms: rem_ms,
+                    initial_turn_state: None,
+                };
+                let res = runner::run_stage(
+                    &cfg,
+                    rctx,
+                    prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
+                    input,
+                    true,
+                    None,
+                    None,
+                    ckey,
+                )
+                .await;
+                (shard_id, cache_key, false, res)
+            });
+        }
+
+        async move {
             let mut out = Stage1aOutcome {
                 candidates: Vec::new(),
                 shards_completed: 0,
@@ -1978,7 +1954,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
 
     let stage1b_fut = {
-        let llm_sem = Arc::clone(&llm_sem);
         let stage_cache = Arc::clone(&stage_cache);
         let read_ctx = Arc::clone(&read_ctx);
         let auth = auth.clone();
@@ -1991,9 +1966,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let head_sha = head_sha.clone();
         let pr_ctx = pr_context_text.clone();
         let ckey = format!("kantei-{head_sha}-xbound");
-        let input = xbound_needed.then(|| {
-            single_role_critic(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS)
-        });
+        let input = if xbound_needed {
+            Some((
+                single_role_critic(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS),
+                Arc::clone(&llm_sem).acquire_owned().await?,
+            ))
+        } else {
+            None
+        };
         let file_to_shard = file_to_shard.clone();
         let xbound_sort_id = shards_total;
         async move {
@@ -2004,7 +1984,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 diagnostics: Vec::new(),
                 turn_state: None,
             };
-            let Some(input) = input else {
+            let Some((input, _permit)) = input else {
                 return out;
             };
             let cache_key = compute_cache_key(&StageCacheKeyInput {
@@ -2040,22 +2020,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     ));
                     return out;
                 }
-                let _permit = match llm_sem.acquire_owned().await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic::new(
-                            "xbound_critic",
-                            "error",
-                            format!("llm semaphore closed: {e}"),
-                        ));
-                        return out;
-                    }
-                };
-                let rem_ms = critic_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis()
-                    .max(5_000) as u64;
                 let cfg = StageConfig {
                     stage: "xbound_critic".into(),
                     auth,
@@ -2526,14 +2490,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             "warning",
                             msg,
                         ));
-                        let retry_start = std::time::Instant::now();
-                        let (new_critic_dl, new_run_dl) = compute_stage_deadlines(
-                            retry_start,
-                            Duration::from_secs(effective_timeout_secs),
-                            critic_fraction,
-                        );
-                        critic_deadline = new_critic_dl;
-                        run_deadline = new_run_dl;
                         continue;
                     }
                     Err(err) => {
@@ -2561,7 +2517,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         }
     }
 
-    break (adv_handle, aud_handle, approach_handle, s1a, s1b);
+    break (adv_handle, aud_handle, approach_handle, s1a, s1b, run_deadline);
     };
 
     reconcile_xbound_outcome(!s1a.had_stage_error && s1a.shards_completed == shards_total, &mut s1b);

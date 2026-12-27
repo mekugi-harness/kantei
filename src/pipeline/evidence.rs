@@ -39,7 +39,6 @@ impl Evidence {
                 &scope,
                 &config.kagami,
                 scip_files,
-                None,
             )
             .1
         };
