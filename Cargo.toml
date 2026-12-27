@@ -3,6 +3,9 @@ name = "kantei"
 version = "0.10.1"
 edition = "2024"
 
+[profile.dev]
+debug = 1
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
