@@ -391,7 +391,7 @@ pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
 
 // Status, counts and patches must agree on moves. Use Git's standard
 // rename limit and treat copies as additions regardless of local settings.
-pub fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
+fn diff_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut command = vec![
         "--literal-pathspecs",
         "-c", "core.quotepath=false",
@@ -405,11 +405,16 @@ pub fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
         "--no-textconv",
     ];
     command.extend_from_slice(args);
-    git_stdout(repo, &command)
+    command
+}
+
+fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
+    git_stdout(repo, &diff_args(args))
 }
 
 pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashMap<String, String>> {
-    let raw = diff_text(repo, base_sha, head_sha, None)?;
+    let range = format!("{base_sha}..{head_sha}");
+    let raw = diff_stdout(repo, &["--unified=3", &range])?;
     Ok(parse_diff_by_file(&raw))
 }
 
@@ -585,12 +590,12 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
 
 pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
-    let mut args = vec!["--unified=3", &range];
+    let mut args = diff_args(&["--unified=3", &range]);
     if let Some(p) = path {
         args.push("--");
         args.push(p);
     }
-    diff_stdout(repo, &args)
+    git_stdout(repo, &args)
 }
 
 /// Keep the same byte cursor for prompt previews and read-only tool pages.
@@ -676,23 +681,20 @@ pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize
 pub fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usize, end_line: usize) -> Result<String> {
     let spec = format!("{git_ref}:{path}");
     let content = git_stdout(repo, &["show", &spec])?;
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return Ok(String::new());
-    }
-    let start = start_line.saturating_sub(1).min(lines.len());
-    let end = end_line.min(lines.len()).max(start);
-    let max_span = (start + 300).min(end);
+    Ok(numbered_lines(&content, start_line, end_line))
+}
+
+pub fn numbered_lines(content: &str, start_line: usize, end_line: usize) -> String {
+    let start = start_line.saturating_sub(1);
     let mut buf = String::new();
-    for (idx, line) in lines[start..max_span].iter().enumerate() {
-        buf.push_str(&format!("{}: {}
-", start + idx + 1, line));
+    for (i, line) in content.lines().take(end_line).enumerate().skip(start) {
+        if i - start == 300 {
+            buf.push_str("... [truncated to 300 lines] ...\n");
+            break;
+        }
+        buf.push_str(&format!("{}: {}\n", i + 1, line));
     }
-    if max_span < end {
-        buf.push_str("... [truncated to 300 lines] ...
-");
-    }
-    Ok(buf)
+    buf
 }
 
 pub fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glob: Option<&str>, max_matches: usize) -> Result<String> {
