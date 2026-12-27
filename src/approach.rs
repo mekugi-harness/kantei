@@ -15,7 +15,6 @@ use crate::types::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -434,23 +433,23 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     format!("{}...[truncated]", &s[..cut])
 }
 
-pub fn build_new_surface_inventory(
-    added_lines_by_file: &HashMap<String, Vec<String>>,
+fn build_new_surface_inventory<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    diffs: &git::PinnedDiff,
 ) -> NewSurfaceInventory {
     let mut public_types = Vec::new();
     let mut unsafe_and_syscalls = Vec::new();
     let mut routes = Vec::new();
     let mut manifest_deltas = Vec::new();
 
-    let mut files: Vec<&String> = added_lines_by_file.keys().collect();
+    let mut files: Vec<_> = paths.collect();
     files.sort();
 
     for path in files {
-        let lines = &added_lines_by_file[path];
         let is_manifest = path.ends_with("Cargo.toml")
             || path.ends_with("package.json")
             || path.ends_with("go.mod");
-        for raw in lines {
+        for raw in diffs.added_lines(path) {
             let t = raw.trim();
             if t.is_empty() || t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#[")) {
                 continue;
@@ -527,10 +526,8 @@ fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_context_packet(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
+fn build_context_packet(
+    ctx: &RepoReadContext,
     pr_context_text: &str,
     gate_eval: &GateEvaluation,
     kagami_boundaries: Option<&ChangedBoundarySummary>,
@@ -539,7 +536,7 @@ pub fn build_context_packet(
 ) -> ApproachContextPacket {
     let pr_intent = ApproachPrIntent {
         pr_context: bounded_pr_context(pr_context_text),
-        commit_subjects: git::commit_subjects(repo, base_sha, head_sha, 30),
+        commit_subjects: git::commit_subjects(&ctx.repo, &ctx.base_sha, &ctx.head_sha, 30),
     };
     let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();
     let changed_symbol_boundaries = kagami_boundaries.cloned().map(|mut b| {
@@ -555,8 +552,16 @@ pub fn build_context_packet(
         similar_implementations: kagami_similar
             .and_then(SimilarImplementationsSummary::from_kagami_value),
     };
-    let new_surface_inventory = build_new_surface_inventory(&gate_eval.added_lines_by_file);
-    let repo_primitives = collect_repo_primitives(repo, head_sha);
+    // Only a triggered stage needs this inventory. Reuse the eligible paths
+    // from the gate rather than carrying a second copy of every addition.
+    let new_surface_inventory = build_new_surface_inventory(
+        gate_eval
+            .file_summaries
+            .iter()
+            .map(|file| file.path.as_str()),
+        &ctx.diffs,
+    );
+    let repo_primitives = collect_repo_primitives(&ctx.repo, &ctx.head_sha);
 
     ApproachContextPacket {
         pr_intent,
@@ -1005,9 +1010,7 @@ async fn run_approach_inner(
     Vec<String>,
 )> {
     let mut packet = build_context_packet(
-        &read_ctx.repo,
-        &read_ctx.base_sha,
-        &read_ctx.head_sha,
+        &read_ctx,
         pr_context_text,
         gate_eval,
         kagami_boundaries,
@@ -1421,15 +1424,16 @@ mod tests {
 
     #[test]
     fn test_surface_inventory_captures_attribute_routes() {
-        let mut map = HashMap::new();
-        map.insert(
-            "src/http.rs".to_string(),
-            vec![
-                "#[get(\"/api/items\")]".to_string(),
-                "pub struct ItemResponse { id: u64 }".to_string(),
-            ],
+        let diffs = git::PinnedDiff::parse(
+            concat!(
+                "diff --git a/src/http.rs b/src/http.rs\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+#[get(\"/api/items\")]\n",
+                "+pub struct ItemResponse { id: u64 }\n",
+            )
+            .into(),
         );
-        let inv = build_new_surface_inventory(&map);
+        let inv = build_new_surface_inventory(["src/http.rs"].into_iter(), &diffs);
         assert_eq!(inv.routes.len(), 1);
         assert!(inv.routes[0].contains("#[get("));
         assert_eq!(inv.public_types.len(), 1);

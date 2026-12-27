@@ -460,6 +460,14 @@ impl PinnedDiff {
             .map(|range| &self.text[range.clone()])
     }
 
+    pub fn added_lines(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.get(path)
+            .unwrap_or_default()
+            .lines()
+            .skip_while(|line| !line.starts_with("@@ "))
+            .filter_map(|line| line.strip_prefix('+'))
+    }
+
     pub fn unified(&self) -> &str {
         &self.text
     }

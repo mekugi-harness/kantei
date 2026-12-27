@@ -1,7 +1,7 @@
 use crate::git::{self, ChangedFile};
 use crate::types::{ApproachGateDecision, ApproachGateMetrics};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApproachMode {
@@ -35,7 +35,6 @@ pub struct FileGateSummary {
 pub struct GateEvaluation {
     pub decision: ApproachGateDecision,
     pub file_summaries: Vec<FileGateSummary>,
-    pub added_lines_by_file: HashMap<String, Vec<String>>,
 }
 
 // The same production files must feed both gate signals and the bounded
@@ -69,48 +68,19 @@ pub fn evaluate_gate_for_diff(
     diffs: &git::PinnedDiff,
     generated: &HashSet<String>,
 ) -> GateEvaluation {
-    let prod_files = production_changes(files, generated);
-    let mut added_lines_by_file = HashMap::new();
-    if mode != ApproachMode::ForceOff {
-        for file in &prod_files {
-            let Some(patch) = diffs.get(&file.path) else {
-                continue;
-            };
-            let added: Vec<_> = patch
-                .lines()
-                .skip_while(|line| !line.starts_with("@@ "))
-                .filter_map(|line| line.strip_prefix('+').map(str::to_owned))
-                .collect();
-            if !added.is_empty() {
-                added_lines_by_file.insert(file.path.clone(), added);
-            }
-        }
-    }
-    let (decision, file_summaries) = evaluate_signals(mode, &prod_files, &added_lines_by_file);
-    GateEvaluation {
-        decision,
-        file_summaries,
-        added_lines_by_file,
-    }
-}
-
-fn evaluate_signals(
-    mode: ApproachMode,
-    prod_files: &[&ChangedFile],
-    added_lines_by_file: &HashMap<String, Vec<String>>,
-) -> (ApproachGateDecision, Vec<FileGateSummary>) {
     if mode == ApproachMode::ForceOff {
-        return (
-            ApproachGateDecision {
+        return GateEvaluation {
+            decision: ApproachGateDecision {
                 triggered: false,
                 override_mode: mode.as_str().to_string(),
                 reasons: Vec::new(),
                 metrics: ApproachGateMetrics::default(),
             },
-            Vec::new(),
-        );
+            file_summaries: Vec::new(),
+        };
     }
 
+    let prod_files = production_changes(files, generated);
     let prod_added_loc: usize = prod_files.iter().map(|f| f.added).sum();
     let prod_deleted_loc: usize = prod_files.iter().map(|f| f.deleted).sum();
     let prod_net_loc: isize = prod_added_loc as isize - prod_deleted_loc as isize;
@@ -126,11 +96,8 @@ fn evaluate_signals(
         reasons_set.insert("volume_concentration");
     }
 
-    for f in prod_files {
-        let lines = added_lines_by_file
-            .get(&f.path)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+    for f in &prod_files {
+        let lines: Vec<_> = diffs.added_lines(&f.path).collect();
         let mut file_signals: Vec<String> = Vec::new();
 
         // Signal 1: Single-file net-new subsystem concentration
@@ -150,21 +117,21 @@ fn evaluate_signals(
         if density > max_branch_density {
             max_branch_density = density;
         }
-        let has_state_machine_enum = detect_state_machine_enum(lines);
+        let has_state_machine_enum = detect_state_machine_enum(&lines);
         if (f.added >= 150 && density >= 0.14) || has_state_machine_enum {
             reasons_set.insert("branch_density");
             file_signals.push("branch_density".to_string());
         }
 
         // Signal 3: Hand-rolled parser/lexer, low-level OS/FD traversal, or custom infra
-        if f.added >= 60 && detect_custom_mechanism_pattern(lines) {
+        if f.added >= 60 && detect_custom_mechanism_pattern(&lines) {
             custom_mechanism_hits += 1;
             reasons_set.insert("custom_mechanism_pattern");
             file_signals.push("custom_mechanism_pattern".to_string());
         }
 
         // Collect stateful struct/enum definitions (each with >= 3 fields/variants)
-        let new_state_types = extract_stateful_types(lines);
+        let new_state_types = extract_stateful_types(&lines);
         if f.status == "A" && new_state_types.len() >= 3 {
             surface_expansion_candidates.push(f.path.clone());
         }
@@ -232,18 +199,18 @@ fn evaluate_signals(
 
     file_summaries.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.path.cmp(&b.path)));
 
-    (
-        ApproachGateDecision {
+    GateEvaluation {
+        decision: ApproachGateDecision {
             triggered,
             override_mode: mode.as_str().to_string(),
             reasons,
             metrics,
         },
         file_summaries,
-    )
+    }
 }
 
-fn detect_state_machine_enum(lines: &[String]) -> bool {
+fn detect_state_machine_enum(lines: &[&str]) -> bool {
     const STATE_KEYWORDS: [&str; 6] = ["State", "Mode", "Token", "Lexer", "Parser", "Phase"];
     let mut has_big_state_enum = false;
     let mut has_match_or_switch = false;
@@ -268,7 +235,7 @@ fn detect_state_machine_enum(lines: &[String]) -> bool {
     has_big_state_enum && has_match_or_switch
 }
 
-fn detect_custom_mechanism_pattern(lines: &[String]) -> bool {
+fn detect_custom_mechanism_pattern(lines: &[&str]) -> bool {
     // Each category fires when >= 2 distinct indicator groups match within that category.
     let parser_groups: &[&[&str]] = &[
         &[".as_bytes()"],
@@ -307,47 +274,42 @@ fn detect_custom_mechanism_pattern(lines: &[String]) -> bool {
     ];
     let retry_groups: &[&[&str]] = &[
         &["backoff"],
-        &["max_retries", "retry_after", "retry_count", "RetryState"],
+        &["max_retries", "retry_after", "retry_count", "retrystate"],
     ];
     let framing_groups: &[&[&str]] = &[
         &["encode_frame", "decode_frame", "wire_frame"],
         &["frame_header", "frame_len", "magic_bytes"],
     ];
 
-    let code_lines: Vec<String> = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|t| {
-            !t.is_empty() && !t.starts_with("//") && !t.starts_with('#') && !t.starts_with('*')
-        })
-        .map(str::to_string)
-        .collect();
-
-    let count_category = |groups: &[&[&str]], case_insensitive: bool| -> usize {
-        groups
-            .iter()
-            .filter(|alts| {
-                code_lines.iter().any(|line| {
-                    if case_insensitive {
-                        let lower = line.to_ascii_lowercase();
-                        alts.iter()
-                            .any(|pat| lower.contains(&pat.to_ascii_lowercase()))
-                    } else {
-                        alts.iter().any(|pat| line.contains(pat))
+    let mut categories = [
+        (parser_groups, false, None),
+        (cache_groups, false, None),
+        (retry_groups, false, None),
+        (framing_groups, false, None),
+        (os_fd_groups, true, None),
+    ];
+    for line in lines {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with(['#', '*']) || text.starts_with("//") {
+            continue;
+        }
+        let lower = text.to_ascii_lowercase();
+        for (groups, case_sensitive, first) in &mut categories {
+            let haystack = if *case_sensitive { text } else { &lower };
+            for (j, alternatives) in groups.iter().enumerate() {
+                if *first != Some(j) && alternatives.iter().any(|pat| haystack.contains(pat)) {
+                    if first.is_some() {
+                        return true;
                     }
-                })
-            })
-            .count()
-    };
-
-    count_category(parser_groups, true) >= 2
-        || count_category(os_fd_groups, false) >= 2
-        || count_category(cache_groups, true) >= 2
-        || count_category(retry_groups, true) >= 2
-        || count_category(framing_groups, true) >= 2
+                    *first = Some(j);
+                }
+            }
+        }
+    }
+    false
 }
 
-fn extract_stateful_types(lines: &[String]) -> Vec<String> {
+fn extract_stateful_types(lines: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -386,7 +348,7 @@ fn parse_type_decl_name(trimmed: &str, keyword: &str) -> Option<String> {
 
 /// Counts top-level fields/variants inside a { ... } block starting at start_idx.
 /// Returns (member_count, next_index_after_block).
-fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usize) {
+fn count_brace_block_members(lines: &[&str], start_idx: usize) -> (usize, usize) {
     let mut brace_depth: i32 = 0;
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
@@ -504,6 +466,7 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn evaluate_gate(
         mode: ApproachMode,
@@ -515,7 +478,17 @@ mod tests {
             .filter(|f| git::is_generated_or_artifact(&f.path, &[]))
             .map(|f| f.path.clone())
             .collect();
-        evaluate_signals(mode, &production_changes(files, &generated), added).0
+        let mut patch = String::new();
+        for (path, lines) in added {
+            patch.push_str(&format!(
+                "diff --git a/{path} b/{path}\n@@ -0,0 +1,{} @@\n",
+                lines.len()
+            ));
+            for line in lines {
+                patch.push_str(&format!("+{line}\n"));
+            }
+        }
+        evaluate_gate_for_diff(mode, files, &git::PinnedDiff::parse(patch), &generated).decision
     }
 
     fn prod_file(path: &str, status: &str, added: usize, deleted: usize) -> ChangedFile {
@@ -695,18 +668,15 @@ diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
 +++ \"b/src/dir\\tquoted.rs\"\n\
 @@ -0,0 +1,1 @@\n\
 +let x = 1;\n";
-        let files = [
-            prod_file("src/Preview Engine.ts", "M", 2, 0),
-            prod_file("src/dir\tquoted.rs", "A", 1, 0),
-        ];
         let diffs = git::PinnedDiff::parse(raw.into());
-        let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs, &HashSet::new());
         assert_eq!(
-            gate.added_lines_by_file["src/Preview Engine.ts"],
+            diffs
+                .added_lines("src/Preview Engine.ts")
+                .collect::<Vec<_>>(),
             ["const bytes = input.as_bytes();", "const in_quote = false;",]
         );
         assert_eq!(
-            gate.added_lines_by_file["src/dir\tquoted.rs"],
+            diffs.added_lines("src/dir\tquoted.rs").collect::<Vec<_>>(),
             ["let x = 1;"]
         );
     }

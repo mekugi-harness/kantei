@@ -80,7 +80,7 @@ pub struct RepoReadContext {
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
-    diffs: git::PinnedDiff,
+    pub diffs: git::PinnedDiff,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
