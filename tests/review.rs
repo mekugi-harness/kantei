@@ -185,3 +185,34 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     assert!(stage("subtractive_auditor").get("cached_input_tokens").is_none());
     assert!(stage("subtractive_auditor").get("cache_hit_pct").is_none());
 }
+
+#[test]
+fn new_togi_findings_are_reported_without_blocking() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    let config = "[togi]\ndir = \"web\"\ncommand = \"mkdir -p dist\"\nbuild = \"dist\"\nsource = \"src\"\n";
+    for (path, message) in [("web/src/old.tsx", "old ui"), ("web/src/list.tsx", "new ui")] {
+        write_files(dir, &[(".kantei.toml", config), (path, "export {}\n")]);
+        run_git(dir, &["add", ".kantei.toml", "web"]);
+        run_git(dir, &["commit", "-m", message]);
+    }
+    write_files(dir, &[("togi", r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
+[ -d dist ] || exit 2
+[ -f src/list.tsx ] && new=',{"rule":"stray-divider","element":"li","message":"divider","source":"list.tsx:1","state":"list--one","width":390,"text":"","count":1}'
+echo '{"coverage":{"rendered":4,"partial":[],"blank":[],"failed":[]},"findings":[
+{"rule":"empty-box","element":"i","message":"empty","source":"old.tsx:1","state":"list--one","width":390,"text":"","count":1}'"$new"']}'
+"#)]);
+    fs::set_permissions(dir.join("togi"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report = review(&repo, &[], 0);
+    let findings = report["ui_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["id"], "UI-001");
+    assert_eq!(findings[0]["source"], "web/src/list.tsx:1");
+    assert_eq!(report["ui_meta"]["togi"]["existing_findings"], 1);
+
+    let skipped = review(&repo, &["--no-static-gates"], 0);
+    assert_eq!(skipped["ui_meta"]["togi"]["status"], "skipped_by_flag");
+    assert!(skipped["ui_findings"].as_array().unwrap().is_empty());
+}

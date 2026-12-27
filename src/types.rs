@@ -231,7 +231,7 @@ pub struct ApproachFinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiFinding {
     pub id: String,
-    pub kind: String, // "console_error" | "page_error" | "failed_request" | "horizontal_overflow" | "clipped_control" | "low_contrast"
+    pub kind: String, // "console_error" | "page_error" | "failed_request" | "horizontal_overflow" | "clipped_control" | "low_contrast" | a togi rule such as "stray-divider"
     pub severity: String,
     pub route: String,
     pub viewport: String,
@@ -240,6 +240,23 @@ pub struct UiFinding {
     pub selector: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// `path:line` in the repository, known for togi findings only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// What togi looked at in the head. Defects the base already has are only counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TogiMeta {
+    pub status: String, // "skipped_no_ui_changes" | "skipped_by_flag" | "ran"
+    pub states_rendered: usize,
+    pub states_partial: usize,
+    pub states_blank: usize,
+    pub states_failed: usize,
+    pub existing_findings: usize,
+    /// Why the base could not be compared; every finding is then reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +264,9 @@ pub struct UiMeta {
     pub status: String, // "skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" | "ran"
     pub routes_checked: usize,
     pub viewports_checked: usize,
+    /// Present when `.kantei.toml` has a `[togi]` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togi: Option<TogiMeta>,
 }
 
 impl Default for UiMeta {
@@ -255,6 +275,7 @@ impl Default for UiMeta {
             status: "skipped_no_ui_changes".to_string(),
             routes_checked: 0,
             viewports_checked: 0,
+            togi: None,
         }
     }
 }

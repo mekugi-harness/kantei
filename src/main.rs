@@ -15,6 +15,7 @@ mod runner;
 mod shard;
 mod stage_cache;
 mod static_gates;
+mod togi;
 mod types;
 mod ui;
 mod worktree_pool;
@@ -104,7 +105,7 @@ struct RunArgs {
     /// Docker image used when running repro verification and static gates in container mode
     #[arg(long, default_value = "ubuntu:24.04")]
     sandbox_image: String,
-    /// Mark repository static gates as skipped in the report
+    /// Skip repository static gates and the [togi] check
     #[arg(long)]
     no_static_gates: bool,
     /// Skip Playwright browser UI/UX checks even when UI files changed
@@ -456,12 +457,25 @@ fn render_markdown(r: &ReviewReport) -> String {
                 "- **{} [{} / {}]** {} @ {} — {}\n",
                 u.id, u.severity, u.kind, u.route, u.viewport, u.summary
             ));
+            if let Some(source) = &u.source {
+                out.push_str(&format!("  - Source: `{source}`\n"));
+            }
             if let Some(sel) = &u.selector {
                 out.push_str(&format!("  - Selector: `{sel}`\n"));
             }
             if let Some(det) = &u.details {
                 out.push_str(&format!("  - Details: {det}\n"));
             }
+        }
+        out.push('\n');
+    }
+    if let Some(t) = r.ui_meta.togi.as_ref().filter(|t| t.status == "ran") {
+        out.push_str(&format!(
+            "- togi: {} states rendered, {} partly, {} blank, {} failed; {} finding(s) already in the base\n",
+            t.states_rendered, t.states_partial, t.states_blank, t.states_failed, t.existing_findings
+        ));
+        if let Some(err) = &t.base_error {
+            out.push_str(&format!("- togi could not check the base, so all findings are listed: {err}\n"));
         }
         out.push('\n');
     }
@@ -678,8 +692,10 @@ mod tests {
             summary: "Horizontal overflow detected".to_string(),
             selector: None,
             details: Some("scrollWidth=440px".to_string()),
+            source: Some("web/src/list.tsx:7".to_string()),
         });
         let md = render_markdown(&report);
+        assert!(md.contains("Source: `web/src/list.tsx:7`"));
         assert!(md.contains("### UI & Browser Checks"));
         assert!(md.contains("UI-001"));
     }
@@ -928,7 +944,7 @@ mod tests {
             },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.10");
+        assert_eq!(json["schema_version"], "0.11");
         assert_eq!(json["routing"]["backend"], "claude");
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");

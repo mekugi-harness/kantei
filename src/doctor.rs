@@ -1,6 +1,6 @@
 use crate::auth::{self, ResolvedAuth};
 use crate::backend::Backend;
-use crate::ui;
+use crate::{togi, ui};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -98,6 +98,19 @@ pub fn run_doctor(
             passed: c.passed,
             detail: c.detail,
             remediation: c.remediation,
+        });
+    }
+
+    // Only repositories that configure togi need it.
+    let head = crate::git::rev_parse(repo, "HEAD").ok().flatten();
+    let config = head.and_then(|sha| crate::config::load_kantei_config(repo, &sha).ok());
+    if config.is_some_and(|c| c.togi.is_some()) {
+        let found = togi::version("togi");
+        checks.push(DoctorCheck {
+            name: "togi".to_string(),
+            passed: found.is_ok(),
+            remediation: found.is_err().then(|| togi::INSTALL_REMEDIATION.to_string()),
+            detail: found.unwrap_or_else(|err| format!("{err:#}")),
         });
     }
 

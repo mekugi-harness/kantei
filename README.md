@@ -13,6 +13,7 @@ Bare adversarial review by prompting creates a one-way additive ratchet: reviewe
 - **Proof-gated blocking findings:** Drops speculative findings that lack a differential failing-test reproduction or a `kagami`-corroborated reachability trace.
 - **Counter-pressure against bloat:** Pairs a Scoped Critic with parallel Falsifiers, an out-of-band differential Repro Gate, a Subtractive Auditor, an optional trigger-gated Approach Challenger, a round-to-round decision log, and a heuristic-spiral circuit breaker.
 - **Optional UI/UX verification:** Runs Playwright DOM/console/layout checks when UI files change and `[ui]` is configured in `.kantei.toml`.
+- **Optional visual defect check:** Builds the base and the head and reports the layout defects that are new, using [`togi`](https://github.com/mekugi-harness/togi), when UI files change and `[togi]` is configured. No browser needed.
 
 ## Installation
 
@@ -189,6 +190,12 @@ command = "bun run dev"
 ready_url = "http://127.0.0.1:5173"
 ready_timeout_secs = 30
 routes = ["/"]
+
+[togi] # needs togi on PATH
+dir = "web" # defaults to the repository root
+command = "bun install --frozen-lockfile && bunx storybook build -o storybook-static"
+build = "storybook-static"
+source = "src"
 ```
 
 ## Limits & Side Effects
@@ -208,7 +215,7 @@ routes = ["/"]
   build artifacts when no reviews are running to reclaim disk space.
   In CI (`--sandbox auto` with `CI=true/1`, or `--sandbox container`),
   repro verification and static gates run in ephemeral `--network none`
-  Docker containers. UI audits always run on the host. Passing static
+  Docker containers. UI audits and `[togi]` builds always run on the host. Passing static
   gates are cached per `head_sha` and `PATH` for 30 minutes unless you use
   `--no-cache`. Stage 0 has a separate preflight budget and does not
   consume the LLM review budget.

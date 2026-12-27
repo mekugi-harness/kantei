@@ -1,6 +1,7 @@
 use crate::auth::ServiceTier;
 use crate::backend::Backend;
 use crate::git;
+use crate::togi::TogiConfig;
 use crate::ui::{self, UiConfig};
 use anyhow::{Context, Result, bail};
 use kagami::model::Confidence;
@@ -95,6 +96,7 @@ pub struct InferenceConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KanteiConfig {
     raw_ui: Option<toml::Value>,
+    pub togi: Option<TogiConfig>,
     pub inference: InferenceConfig,
     pub diff: DiffConfig,
     pub static_gates: StaticGatesConfig,
@@ -118,6 +120,7 @@ impl KanteiConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct RawKanteiToml {
     ui: Option<toml::Value>,
+    togi: Option<TogiConfig>,
     #[serde(default)]
     inference: InferenceConfig,
     #[serde(default)]
@@ -318,6 +321,7 @@ pub fn parse_kantei_config(raw: &str) -> Result<KanteiConfig> {
 
     Ok(KanteiConfig {
         raw_ui: parsed.ui,
+        togi: parsed.togi.map(TogiConfig::validate).transpose()?,
         inference: parsed.inference,
         diff,
         static_gates,

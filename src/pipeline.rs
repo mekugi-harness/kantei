@@ -21,9 +21,10 @@ use crate::static_gates;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
     DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
-    RoutingInfo, StageDiagnostic, StaticGateReport, TestQualityFinding, UiMeta,
+    RoutingInfo, StageDiagnostic, StaticGateReport, TestQualityFinding, TogiMeta, UiMeta,
     TargetInfo, UsageSummary, Verdict,
 };
+use crate::togi;
 use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -36,7 +37,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "0.10";
+pub const SCHEMA_VERSION: &str = "0.11";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
 const REPRO_CONCURRENCY: usize = 2;
@@ -1428,7 +1429,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
     // Stage 0 runs on its own bounded preflight budgets so slow gates cannot starve kagami or LLM stages.
-    let (ui_findings, ui_meta) = if !ui::has_prod_ui_changes(&files) {
+    let (mut ui_findings, mut ui_meta) = if !ui::has_prod_ui_changes(&files) {
         (Vec::new(), UiRequirement::SkippedNoUiChanges.skipped_meta())
     } else if opts.skip_browser {
         (Vec::new(), UiRequirement::SkippedByFlag.skipped_meta())
@@ -1457,6 +1458,35 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             other => (Vec::new(), other.skipped_meta()),
         }
     };
+
+    if let Some(cfg) = kantei_cfg.togi.clone() {
+        let skipped = |status: &str| TogiMeta {
+            status: status.to_string(),
+            ..TogiMeta::default()
+        };
+        ui_meta.togi = Some(if !ui::has_prod_ui_changes(&files) {
+            skipped("skipped_no_ui_changes")
+        } else if opts.no_static_gates {
+            skipped("skipped_by_flag")
+        } else {
+            togi::version("togi").map_err(|err| {
+                PreflightError(format!(
+                    "[togi] is configured but togi is unavailable: {err:#}\n{}\nPass --no-static-gates to review without it",
+                    togi::INSTALL_REMEDIATION
+                ))
+            })?;
+            let (togi_repo, togi_base, togi_head) = (repo.clone(), base_sha.clone(), head_sha.clone());
+            let (findings, meta) = tokio::task::spawn_blocking(move || {
+                togi::run(&togi_repo, &togi_base, &togi_head, &cfg, "togi")
+            })
+            .await??;
+            ui_findings.extend(findings);
+            meta
+        });
+    }
+    for (i, finding) in ui_findings.iter_mut().enumerate() {
+        finding.id = format!("UI-{:03}", i + 1);
+    }
 
     let sg_repo = repo.clone();
     let sg_head = head_sha.clone();

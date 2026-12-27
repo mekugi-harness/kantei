@@ -37,6 +37,8 @@ Defaults: `--format markdown`, `--repo .`. When `--backend` is omitted, `doctor`
 | `chromium_libs` | On Linux, `ldd <chromium_bin>` reports zero `"not found"` shared libraries | `npx playwright install-deps chromium` |
 | `chromium_launch` | 5-second headless `about:blank` launch probe (cached on disk by `(chromium_mtime, ldd_hash)` for `<10ms` repeat checks) | `npx playwright install chromium && npx playwright install-deps chromium` |
 
+| `togi` | Only when the checked-out commit configures `[togi]`: `togi --version` succeeds | Install `togi` from its GitHub releases |
+
 ### Exit Codes
 
 - `0`: all checks passed.
@@ -84,11 +86,51 @@ When required:
   - `clipped_control`: visible interactive controls that are zero-sized, off-viewport, clipped by an `overflow: hidden|clip` ancestor, or overlapping another interactive control
   - `low_contrast`: WCAG 2.1 AA text contrast violations (`< 4.5:1` normal text, `< 3.0:1` large text)
 
-## 6. Report Schema (`0.3`)
+## 6. Browserless Visual Check (`[togi]`)
 
-`ReviewReport` bumps `schema_version` to `"0.3"` and adds:
+[`togi`](https://github.com/mekugi-harness/togi) lays out a built Storybook or app and reports visual
+defects such as stray dividers, doubled padding and clipped text. It is independent of `[ui]`: use
+either or both.
 
-- `ui_findings: Vec<UiFinding>`
-- `ui_meta: UiMeta` (`status`: `"skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" | "ran"`, `routes_checked`, `viewports_checked`)
+```toml
+[togi]
+dir = "web"
+command = "bun install --frozen-lockfile && bunx storybook build -o storybook-static"
+build = "storybook-static"
+source = "src"
+routes = ["/", "/settings"]
+timeout_secs = 300
+```
 
-Markdown output renders `### UI & Browser Checks` only when `ui_findings` is non-empty.
+- `command` (required): builds the UI in a fresh checkout of each commit. Dependencies are
+  not carried over from your checkout, so install them here.
+- `build` and `source` (required): the build output, and the source tree that findings are traced to.
+- `dir` (default: the repository root): where `command` and togi run. The other paths are relative
+  to it, and togi reads its accepted findings from `togi.toml` there.
+- `routes` (default `["/"]`): only for an app; a Storybook is checked story by story.
+- `timeout_secs` (default `300`): covers building and checking both commits.
+
+It runs in Stage 0 under the same condition as the browser checks: a changed production UI file.
+Kantei builds and checks the head, then the base, both with the head's `[togi]` section.
+Findings that only the head has join `ui_findings` and never block. Findings are matched by rule and
+element, so editing the classes of an element that already had a defect reports it again. The others
+are counted in `ui_meta.togi.existing_findings`. If the base cannot be built or checked, for example
+because it had no Storybook yet or the time ran out, every finding is reported and `ui_meta.togi.base_error` says why.
+
+A missing togi stops the run with exit code `2`. A head that fails to build, times out or renders
+nothing stops it with exit code `3`. Both happen before any tokens are spent. `--no-static-gates`
+skips the check.
+
+## 7. Report Schema
+
+See the [CLI and output contract](CONTRACT-cli-and-output.md) for the full schema. This stage fills:
+
+- `ui_findings`: findings from the browser checks, then from togi. `source` is present only on togi
+  findings whose element could be traced to a line.
+- `ui_meta`: `status` (`"skipped_no_ui_changes" | "skipped_not_configured" | "skipped_by_flag" |
+  "ran"`), `routes_checked` and `viewports_checked` for the browser checks, and `togi` when `[togi]`
+  is configured: `status`, `states_rendered`, `states_partial`, `states_blank`, `states_failed`,
+  `existing_findings` and the optional `base_error`.
+
+Markdown output renders `### UI & Browser Checks` only when `ui_findings` is non-empty, and one line
+of togi coverage whenever togi ran.

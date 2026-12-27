@@ -214,6 +214,7 @@ impl UiRequirement {
             status: status.to_string(),
             routes_checked: 0,
             viewports_checked: 0,
+            togi: None,
         }
     }
 }
@@ -891,9 +892,8 @@ pub fn run_ui_audit(
     let findings = parsed
         .findings
         .into_iter()
-        .enumerate()
-        .map(|(i, f)| UiFinding {
-            id: format!("UI-{:03}", i + 1),
+        .map(|f| UiFinding {
+            id: String::new(),
             kind: f.kind,
             severity: f.severity,
             route: f.route,
@@ -901,6 +901,7 @@ pub fn run_ui_audit(
             summary: f.summary,
             selector: f.selector,
             details: f.details,
+            source: None,
         })
         .collect();
 
@@ -908,6 +909,7 @@ pub fn run_ui_audit(
         status: "ran".to_string(),
         routes_checked: cfg.routes.len(),
         viewports_checked: cfg.viewports.len(),
+        togi: None,
     };
     Ok((findings, meta))
 }

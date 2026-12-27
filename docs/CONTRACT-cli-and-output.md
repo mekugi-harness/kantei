@@ -147,7 +147,7 @@ Check `diagnostic.status` and the process exit code together.
   increase this and the overall `--timeout-secs` budget. Process shutdown
   and cleanup can extend elapsed time beyond these budgets.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
-- `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
+- `--no-static-gates`: Skip repository static checks and the `[togi]` check (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
 - `-p, --profile <name>`: Harness profile name. Loads `${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai` (model, reasoning effort, service tier, and `[model_providers.<provider>]` endpoint/credentials) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude` (model, effort, `ANTHROPIC_BASE_URL`, credentials, and allowlisted provider env). Also supported on `kantei doctor` and via `.kantei.toml` `[inference].profile`.
 - `--model <model>`: Reviewer model for Critic and default for other stages (defaults to `${CODEX_HOME:-~/.codex}/config.toml` `.model` or `gpt-6.3-astra` on `openai`; `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` or `opus` on `claude`).
@@ -211,13 +211,13 @@ Repository config cannot set the API base URL or the Claude executable.
 | `2` | Blocked plan, usage error, configuration error, or invalid Git ref. |
 | `3` | Infrastructure, static gate, provider or evidence analysis failure. |
 
-## 3. JSON Output Schema (`v0.10`)
+## 3. JSON Output Schema (`v0.11`)
 
 This schema and its verdict rules apply to `kantei run`.
 
 ```json
 {
-  "schema_version": "0.10",
+  "schema_version": "0.11",
   "target": {
     "repo": "/path/to/repo",
     "base_ref": "main",
@@ -309,6 +309,32 @@ This schema and its verdict rules apply to `kantei run`.
       "rejection_reason": "unreachable | already_enforced_at_boundary | intentional_pr_scope | contradicts_prior_round | unverified_repro | banned_category | complexity_not_justified"
     }
   ],
+  "ui_findings": [
+    {
+      "id": "UI-001",
+      "kind": "horizontal_overflow | clipped_control | low_contrast | ... | a togi rule",
+      "severity": "medium",
+      "route": "route, or story id from togi",
+      "viewport": "390px",
+      "summary": "Concrete defect description",
+      "selector": "div.row",
+      "details": "seen 2x",
+      "source": "web/src/list.tsx:12"
+    }
+  ],
+  "ui_meta": {
+    "status": "ran | skipped_no_ui_changes | skipped_not_configured | skipped_by_flag",
+    "routes_checked": 0,
+    "viewports_checked": 0,
+    "togi": {
+      "status": "ran | skipped_no_ui_changes | skipped_by_flag",
+      "states_rendered": 120,
+      "states_partial": 0,
+      "states_blank": 0,
+      "states_failed": 0,
+      "existing_findings": 3
+    }
+  },
   "usage": {
     "input_tokens": 12000,
     "cached_input_tokens": 9600,
@@ -339,6 +365,10 @@ This schema and its verdict rules apply to `kantei run`.
   }
 }
 ```
+
+`ui_meta.togi` is present when `[togi]` is configured. Its optional
+`base_error` says why the base could not be checked. `ui_findings` then
+lists all of the head's togi findings, not only the new ones.
 
 The `usage` totals include reported turns from interrupted calls.
 `interrupted_calls` counts sidecars that started but returned no result.
