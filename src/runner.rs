@@ -80,7 +80,7 @@ pub struct RepoReadContext {
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
-    diffs: HashMap<String, String>,
+    diffs: git::PinnedDiff,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
     tool_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -91,7 +91,7 @@ impl RepoReadContext {
         base_sha: String,
         head_sha: String,
         kagami: KagamiIndex,
-        diffs: HashMap<String, String>,
+        diffs: git::PinnedDiff,
     ) -> Self {
         Self {
             repo,
@@ -717,13 +717,17 @@ async fn dispatch_tool(
             // A path-limited git diff can turn a rename into an addition.
             // Page the exact section seen by the reviewer when possible.
             let fetched;
-            let patch = match path.and_then(|p| ctx.diffs.get(p)) {
-                Some(section) => section,
-                None => {
-                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    &fetched
+            let patch = match path {
+                None => ctx.diffs.unified(),
+                Some(path) => {
+                    if let Some(section) = ctx.diffs.get(path) {
+                        section
+                    } else {
+                        fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        &fetched
+                    }
                 }
             };
             if !patch.is_char_boundary(offset) {
@@ -960,7 +964,13 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        let ctx = RepoReadContext::new(dir.clone(), base_sha, head_sha, kagami, HashMap::new());
+        let ctx = RepoReadContext::new(
+            dir.clone(),
+            base_sha,
+            head_sha,
+            kagami,
+            git::PinnedDiff::default(),
+        );
 
         // Git would also match src/i.ts if [id] were a pathspec character class.
         let diff = dispatch_tool(

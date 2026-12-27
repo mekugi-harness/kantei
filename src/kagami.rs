@@ -463,7 +463,7 @@ impl KagamiDiffScope {
     pub fn from_changed_files(
         files: &[ChangedFile],
         generated_set: &HashSet<String>,
-        diffs: &HashMap<String, String>,
+        diffs: &git::PinnedDiff,
     ) -> Self {
         let mut scope = Self::default();
         for f in files {

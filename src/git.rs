@@ -218,7 +218,8 @@ pub fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 pub fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&git_bytes(repo, args)?).into_owned())
+    Ok(String::from_utf8(git_bytes(repo, args)?)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
 pub fn rev_parse(repo: &Path, rev: &str) -> Result<Option<String>> {
@@ -420,38 +421,48 @@ fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
     git_stdout(repo, &diff_args(args))
 }
 
-pub fn diff_by_file(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
-) -> Result<HashMap<String, String>> {
+pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<PinnedDiff> {
     let range = format!("{base_sha}..{head_sha}");
-    let raw = diff_stdout(repo, &["--unified=3", &range])?;
-    Ok(parse_diff_by_file(&raw))
+    Ok(PinnedDiff::parse(diff_stdout(
+        repo,
+        &["--unified=3", &range],
+    )?))
 }
 
-pub fn parse_diff_by_file(raw: &str) -> HashMap<String, String> {
-    let mut sections: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for line in raw.split_inclusive('\n') {
-        if line.starts_with("diff --git ") && !current.is_empty() {
-            sections.push(std::mem::take(&mut current));
+// Each file is a view into the original bytes. Repository-wide cursors
+// use that same text, including the order and generated sections from Git.
+#[derive(Debug, Default)]
+pub struct PinnedDiff {
+    text: String,
+    sections: HashMap<String, std::ops::Range<usize>>,
+}
+
+impl PinnedDiff {
+    pub fn parse(text: String) -> Self {
+        let mut sections = HashMap::new();
+        let mut headers = text
+            .match_indices("diff --git ")
+            .map(|(offset, _)| offset)
+            .filter(|&offset| offset == 0 || text.as_bytes()[offset - 1] == b'\n')
+            .peekable();
+        while let Some(start) = headers.next() {
+            let end = headers.peek().copied().unwrap_or(text.len());
+            if let Some(path) = extract_diff_section_path(&text[start..end]) {
+                sections.insert(path, start..end);
+            }
         }
-        if !current.is_empty() || line.starts_with("diff --git ") {
-            current.push_str(line);
-        }
-    }
-    if !current.is_empty() {
-        sections.push(current);
+        Self { text, sections }
     }
 
-    let mut out = HashMap::with_capacity(sections.len());
-    for sec in sections {
-        if let Some(path) = extract_diff_section_path(&sec) {
-            out.insert(path, sec);
-        }
+    pub fn get(&self, path: &str) -> Option<&str> {
+        self.sections
+            .get(path)
+            .map(|range| &self.text[range.clone()])
     }
-    out
+
+    pub fn unified(&self) -> &str {
+        &self.text
+    }
 }
 
 fn extract_diff_section_path(section: &str) -> Option<String> {
@@ -610,18 +621,9 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
         .is_ok_and(|entry| entry.split_ascii_whitespace().nth(1) == Some("blob"))
 }
 
-pub async fn diff_text(
-    repo: &Path,
-    base_sha: &str,
-    head_sha: &str,
-    path: Option<&str>,
-) -> Result<String> {
+pub async fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: &str) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
-    let mut args = diff_args(&["--unified=3", &range]);
-    if let Some(p) = path {
-        args.push("--");
-        args.push(p);
-    }
+    let args = diff_args(&["--unified=3", &range, "--", path]);
     tool_stdout(repo, &args, usize::MAX).await
 }
 
@@ -647,7 +649,7 @@ pub fn append_diff_page(out: &mut String, text: &str, offset: usize, budget: usi
     out.push_str(&format!("{BEFORE}{}{AFTER}", offset + cut));
 }
 
-pub fn compute_metrics(files: &[ChangedFile], diffs: &HashMap<String, String>) -> DiffMetrics {
+pub fn compute_metrics(files: &[ChangedFile], diffs: &PinnedDiff) -> DiffMetrics {
     let mut m = DiffMetrics {
         files_changed: files.len(),
         ..Default::default()
@@ -881,11 +883,11 @@ mod tests {
             "diff --git a/assets/logo.png b/assets/logo.png\n",
             "Binary files a/assets/logo.png and b/assets/logo.png differ\n",
         );
-        let map = parse_diff_by_file(raw);
-        assert_eq!(map.len(), 3);
-        assert!(map["src/a.rs"].contains("+new"));
-        assert!(map["src/deleted.rs"].contains("-bye"));
-        assert!(map["assets/logo.png"].contains("Binary files"));
+        let map = PinnedDiff::parse(raw.into());
+        assert_eq!(map.sections.len(), 3);
+        assert!(map.get("src/a.rs").unwrap().contains("+new"));
+        assert!(map.get("src/deleted.rs").unwrap().contains("-bye"));
+        assert!(map.get("assets/logo.png").unwrap().contains("Binary files"));
     }
 
     #[test]
@@ -958,7 +960,12 @@ mod tests {
         );
         git(&["config", "diff.external", "false"]);
         let diffs = diff_by_file(&dir, &head_before, &wt_sha).unwrap();
-        assert!(diffs["src/new\tfile.rs"].contains("+pub fn b()"));
+        assert!(
+            diffs
+                .get("src/new\tfile.rs")
+                .unwrap()
+                .contains("+pub fn b()")
+        );
         // The deleted production file follows a test, and the deleted test
         // follows production. Neither inherits its predecessor's classification.
         assert_eq!(compute_metrics(&wt_files, &diffs).branch_delta, -2);

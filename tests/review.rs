@@ -445,9 +445,17 @@ case "$request" in *Shard\ Blocking\ Critic*'-s0"'*)
   for id in 1 2 3 4 5; do
     IFS= read -r reply || exit 1
     printf '%s\n' "$reply" >> "$HOME/replies"
-  done;;
+  done
+  echo '{"type":"tool","id":6,"name":"git_diff","args":{}}'
+  IFS= read -r reply || exit 1
+  printf '%s\n' "$reply" >> "$HOME/replies"
+  offset=$(printf '%s\n' "$reply" | sed -n 's/.*next offset_bytes=\([0-9][0-9]*\).*/\1/p')
+  test -n "$offset" || exit 1
+  printf '{"type":"tool","id":7,"name":"git_diff","args":{"offset_bytes":%s}}\n' "$offset"
+  IFS= read -r reply || exit 1
+  printf '%s\n' "$reply" >> "$HOME/replies";;
 esac
-printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":5}'
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":7}'
 "#).unwrap();
     review(&repo, &[], 0);
     let mut replies = std::collections::BTreeMap::new();
@@ -459,6 +467,17 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
                 .is_none()
         );
     }
+    // Pathless pages include generated files and preserve Git order, not shard order.
+    let (first, _) = replies[&6]["result"]
+        .as_str()
+        .unwrap()
+        .split_once("\n... [diff truncated;")
+        .unwrap();
+    let last = replies[&7]["result"].as_str().unwrap();
+    assert_eq!(
+        format!("{first}{last}"),
+        run_git(dir, &["diff", "HEAD^..HEAD"]) + "\n"
+    );
     let matches = replies[&1]["result"].as_str().unwrap();
     assert_eq!(matches.lines().count(), 2);
     assert!(matches.contains(":one.rs:2:pub const EXPECTED_RESULT_0:"));

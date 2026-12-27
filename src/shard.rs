@@ -133,7 +133,7 @@ pub fn build_shards(
     repo: &Path,
     head_sha: &str,
     files: &[ChangedFile],
-    diffs: &HashMap<String, String>,
+    diffs: &git::PinnedDiff,
     config: &DiffConfig,
 ) -> ShardPlan {
     let mut cache: HashMap<String, bool> = HashMap::new();
@@ -241,7 +241,7 @@ fn sort_prod_items(items: &mut [ProdItem]) {
 
 pub fn build_shards_with_probe<F>(
     files: &[ChangedFile],
-    diffs: &HashMap<String, String>,
+    diffs: &git::PinnedDiff,
     extra_exclude_globs: &[String],
     max_shard_bytes: Option<usize>,
     mut marker_exists: F,
@@ -277,7 +277,7 @@ where
 
     for f in prod_files {
         let root = find_subsystem_root(&f.path, &mut marker_exists);
-        let raw_diff = diffs.get(&f.path).map(String::as_str).unwrap_or_default();
+        let raw_diff = diffs.get(&f.path).unwrap_or_default();
         let diff = if raw_diff.len() > max_bytes {
             truncated_prod_files.push(f.path.clone());
             let mut page = String::with_capacity(max_bytes);
@@ -641,13 +641,17 @@ mod tests {
             cf("server/main.go", false),
             cf("web/src/index.ts", false),
         ];
-        let mut diffs = HashMap::new();
-        diffs.insert("Cargo.lock".to_string(), "x".repeat(50_000));
-        diffs.insert("crates/a/src/lib.rs".to_string(), "a".repeat(20_000));
-        diffs.insert("crates/a/src/helper.rs".to_string(), "b".repeat(15_000));
-        diffs.insert("crates/a/tests/int.rs".to_string(), "t".repeat(10_000));
-        diffs.insert("server/main.go".to_string(), "g".repeat(12_000));
-        diffs.insert("web/src/index.ts".to_string(), "w".repeat(2_000)); // < 8KB, should merge
+        let sizes = [50_000, 20_000, 15_000, 10_000, 12_000, 2_000];
+        let diffs = git::PinnedDiff::parse(
+            files
+                .iter()
+                .zip(sizes)
+                .map(|(file, size)| {
+                    let path = &file.path;
+                    format!("diff --git a/{path} b/{path}\n{}\n", "x".repeat(size))
+                })
+                .collect(),
+        );
 
         let plan = build_shards_with_probe(&files, &diffs, &[], None, |p| {
             matches!(
@@ -673,12 +677,16 @@ mod tests {
     #[test]
     fn test_build_shards_caps_at_max_shards_and_records_overflow() {
         let mut files = Vec::new();
-        let mut diffs = HashMap::new();
+        let mut raw = String::new();
         for i in 0..8 {
             let p = format!("sub{i}/mod.rs");
             files.push(cf(&p, false));
-            diffs.insert(p, "x".repeat(70 * 1024));
+            raw.push_str(&format!(
+                "diff --git a/{p} b/{p}\n{}\n",
+                "x".repeat(70 * 1024)
+            ));
         }
+        let diffs = git::PinnedDiff::parse(raw);
         let plan = build_shards_with_probe(&files, &diffs, &[], Some(80 * 1024), |_| false);
         assert_eq!(plan.shards.len(), MAX_SHARDS);
         assert_eq!(plan.prod_files_included, MAX_SHARDS);
@@ -810,7 +818,8 @@ mod tests {
         }
 
         let files = vec![cf("Cargo.toml", false), cf("src/lib.rs", false)];
-        let plan = build_shards_with_probe(&files, &HashMap::new(), &[], None, |_| false);
+        let plan =
+            build_shards_with_probe(&files, &git::PinnedDiff::default(), &[], None, |_| false);
         assert!(!plan.has_schema_or_protocol_changes);
     }
 }

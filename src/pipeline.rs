@@ -329,7 +329,7 @@ where
 
 fn build_diff_preview(
     ordered: &[&git::ChangedFile],
-    diffs: &HashMap<String, String>,
+    diffs: &git::PinnedDiff,
     budget: usize,
 ) -> String {
     let pieces = ordered
@@ -1821,7 +1821,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         kagami_preflight,
         head_to_base,
         gate_eval,
-        mut diffs,
+        diffs,
         generated_set,
         uninit_repo_submodules,
     ) = analysis?;
@@ -1989,7 +1989,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         preview.push_str(&test_preview);
         preview
     };
-    diffs.retain(|path, _| !generated_set.contains(path));
     let read_ctx = Arc::new(RepoReadContext::new(
         repo.clone(),
         base_sha.clone(),
@@ -3732,7 +3731,11 @@ mod tests {
                 .into_iter()
                 .collect();
 
-        let scope = KagamiDiffScope::from_changed_files(&files, &generated_set, &HashMap::new());
+        let scope = KagamiDiffScope::from_changed_files(
+            &files,
+            &generated_set,
+            &git::PinnedDiff::default(),
+        );
         assert_eq!(
             scope.code_prod_paths,
             vec![

@@ -66,7 +66,7 @@ fn production_changes<'a>(
 pub fn evaluate_gate_for_diff(
     mode: ApproachMode,
     files: &[ChangedFile],
-    diffs: &HashMap<String, String>,
+    diffs: &git::PinnedDiff,
     generated: &HashSet<String>,
 ) -> GateEvaluation {
     let prod_files = production_changes(files, generated);
@@ -699,7 +699,7 @@ diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
             prod_file("src/Preview Engine.ts", "M", 2, 0),
             prod_file("src/dir\tquoted.rs", "A", 1, 0),
         ];
-        let diffs = git::parse_diff_by_file(raw);
+        let diffs = git::PinnedDiff::parse(raw.into());
         let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs, &HashSet::new());
         assert_eq!(
             gate.added_lines_by_file["src/Preview Engine.ts"],
