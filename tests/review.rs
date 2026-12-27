@@ -193,6 +193,84 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
 }
 
 #[test]
+fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
+    let repo = fixture(1400);
+    let dir = repo.path();
+    fs::write(dir.join("zzz.rs"), "pub fn last_consumer() {}\n").unwrap();
+    run_git(dir, &["add", "zzz.rs"]);
+    run_git(dir, &["commit", "--amend", "--no-edit"]);
+    let report = review(&repo, &[], 0);
+    assert_eq!(report["coverage"]["truncated_prod_files"].as_array().unwrap().len(), 2);
+    let mut seen = 0;
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("request-") {
+            continue;
+        }
+        let request: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        let stage = request["cache_key"].as_str().unwrap().rsplit('-').next().unwrap();
+        let input = request["user_input"].as_str().unwrap();
+        assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), stage == "advisory");
+        assert!(!input.contains("GENERATED_LOCK_CONTENT"));
+        if matches!(stage, "advisory" | "auditor" | "xbound") {
+            for path in ["one.rs", "two.rs", "zzz.rs"] {
+                assert!(input.contains(&format!("diff --git a/{path} ")), "{stage}: {path}");
+            }
+            assert!(input.contains("+pub fn last_consumer()"));
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn omitted_rename_hunks_are_readable_without_repeating_the_prefix() {
+    let repo = fixture(8);
+    let dir = repo.path();
+    let mut body = "unchanged record\n".repeat(6000);
+    fs::write(dir.join("old.txt"), &body).unwrap();
+    run_git(dir, &["add", "old.txt"]);
+    run_git(dir, &["commit", "-m", "old name"]);
+    run_git(dir, &["mv", "old.txt", "new.txt"]);
+    body.push_str(&"例".repeat(24000));
+    body.push_str("\nlast record\n");
+    fs::write(dir.join("new.txt"), body).unwrap();
+    run_git(dir, &["commit", "-am", "rename and append"]);
+    // Follow the actual shard cursor. Recomputing a path-limited diff
+    // would instead count the unchanged records as additions.
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *Shard\ Blocking\ Critic*)
+    printf '%s\n' "$request" > "$HOME/first"
+    offset=0
+    while true; do
+      next=$(printf '%s\n' "$request" | sed -n 's/.*next offset_bytes=\([0-9][0-9]*\).*/\1/p')
+      test -n "$next" || break
+      test "$next" -gt "$offset" || exit 1
+      offset=$next
+      printf '{"type":"tool","id":1,"name":"git_diff","args":{"path":"new.txt","offset_bytes":%s}}\n' "$next"
+      IFS= read -r request
+      printf '%s\n' "$request" >> "$HOME/pages"
+    done;;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+"#).unwrap();
+    review(&repo, &[], 0);
+    let first: Value = serde_json::from_slice(&fs::read(dir.join("first")).unwrap()).unwrap();
+    let marker = "\n... [diff truncated;";
+    let mut text = first["user_input"].as_str().unwrap().split_once(marker).unwrap().0.to_owned();
+    for row in fs::read_to_string(dir.join("pages")).unwrap().lines() {
+        let packet: Value = serde_json::from_str(row).unwrap();
+        let page = packet["result"].as_str().unwrap();
+        // text(await tools.git_diff(...)) must fit a Code Mode turn.
+        assert!(page.len() <= 20 * 1024, "page of {} bytes", page.len());
+        text.push_str(page.split(marker).next().unwrap());
+    }
+    assert!(text.contains("rename from old.txt"));
+    assert!(text.contains(&format!("+{}\n+last record", "例".repeat(24000))));
+}
+
+#[test]
 fn preflight_does_not_spend_critic_or_review_time() {
     let repo = fixture(280);
     let dir = repo.path();

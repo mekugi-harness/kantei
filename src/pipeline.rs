@@ -319,26 +319,34 @@ fn build_diff_preview(
     diffs: &HashMap<String, String>,
     budget: usize,
 ) -> String {
+    let pieces = ordered.iter()
+        .filter_map(|f| diffs.get(&f.path))
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>();
+    // Small patches fit in full. Share the rest among large patches, so
+    // one interface cannot hide all its consumers later in the manifest.
+    let mut sizes: Vec<_> = pieces.iter().map(|p| p.len()).collect();
+    sizes.sort_unstable();
+    let mut remaining = budget;
+    let mut cap = budget;
+    for (idx, &size) in sizes.iter().enumerate() {
+        let share = remaining / (sizes.len() - idx);
+        if size > share {
+            // Leave room for the file header and at least part of a hunk.
+            cap = share.max(512);
+            break;
+        }
+        remaining -= size;
+    }
+
     let mut out = String::new();
-    for f in ordered {
-        let Some(piece) = diffs.get(&f.path) else {
-            continue;
-        };
-        let remaining = budget.saturating_sub(out.len());
-        if remaining < 512 {
+    for piece in pieces {
+        let allowance = cap.min(budget - out.len());
+        if allowance < 512 && piece.len() > allowance {
             break;
         }
-        if piece.len() > remaining {
-            let mut cut = remaining;
-            while cut > 0 && !piece.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.push_str(&piece[..cut]);
-            out.push_str("\n... [diff truncated; use tools.git_diff({ path })] ...\n");
-            break;
-        }
-        out.push_str(piece);
-        if !out.ends_with('\n') {
+        git::append_diff_page(&mut out, piece, 0, allowance);
+        if out.len() < budget && !out.ends_with('\n') {
             out.push('\n');
         }
     }
@@ -1599,7 +1607,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         kagami_preflight,
         head_to_base,
         gate_eval,
-        diffs,
+        mut diffs,
         shard_plan,
         generated_set,
         uninit_repo_submodules,
@@ -1669,9 +1677,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
         None => String::new(),
     };
-    let read_ctx = Arc::new(RepoReadContext::new(
-        repo.clone(), base_sha.clone(), head_sha.clone(), kagami.clone(),
-    ));
 
     if !shard_plan.overflow_prod_files.is_empty() {
         had_stage_error = true;
@@ -1721,8 +1726,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         prefix.push_str("\n\n");
         prefix.push_str(&map);
     }
-    // The single-shard advisory already has production hunks in its prefix.
-    // Otherwise both previews start with production, interfaces first.
+    // Prioritize interfaces within each preview.
     let (mut prod, mut tests): (Vec<_>, Vec<_>) = files.iter()
         .filter(|f| !generated_set.contains(&f.path))
         .partition(|f| !f.is_test);
@@ -1739,16 +1743,30 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     } else {
         String::new()
     };
-    let auditor_diff_preview = build_diff_preview(&prod, &diffs, 80 * 1024);
+    const PREVIEW_BYTES: usize = 80 * 1024;
+    let auditor_diff_preview = build_diff_preview(&prod, &diffs, PREVIEW_BYTES);
+    tests.sort_by(|a, b| a.path.cmp(&b.path));
     let advisory_diff_preview = if shards_total == 1 {
-        tests.sort_by(|a, b| a.path.cmp(&b.path));
-        build_diff_preview(&tests, &diffs, 80 * 1024)
+        // Production hunks already appear in the shared prefix.
+        build_diff_preview(&tests, &diffs, PREVIEW_BYTES)
     } else {
-        tests.sort_by_cached_key(|f| !shard::is_interface_or_entry(&f.path));
-        prod.extend(tests);
-        build_diff_preview(&prod, &diffs, 80 * 1024)
+        // Reserve a quarter for tests, returning spare space in either
+        // direction. Keep test code out of the auditor and blocking prompts.
+        let test_budget = (PREVIEW_BYTES - auditor_diff_preview.len()).max(PREVIEW_BYTES / 4);
+        let test_preview = build_diff_preview(&tests, &diffs, test_budget);
+        let prod_budget = PREVIEW_BYTES - test_preview.len();
+        let mut preview = if auditor_diff_preview.len() <= prod_budget {
+            auditor_diff_preview.clone()
+        } else {
+            build_diff_preview(&prod, &diffs, prod_budget)
+        };
+        preview.push_str(&test_preview);
+        preview
     };
-    drop(diffs);
+    diffs.retain(|path, _| !generated_set.contains(path));
+    let read_ctx = Arc::new(RepoReadContext::new(
+        repo.clone(), base_sha.clone(), head_sha.clone(), kagami.clone(), diffs,
+    ));
 
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
     let intent = approach::bounded_pr_context(&pr_context_text);

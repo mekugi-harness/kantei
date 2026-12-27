@@ -22,7 +22,9 @@ In addition, exposing raw single-call tools (`read_file`, `rg`, `kagami`) burns 
   - `tools.read_file({ path, start_line, end_line })` (scoped to `base` or `head` commit/worktree, byte-capped)
   - `tools.rg({ pattern, path_glob?, max_matches? })`
   - `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })` (`symbol` optional for `.md`/`.markdown`, defaults to `<doc>`)
-  - `tools.git_diff({ path? })`
+  - `tools.git_diff({ path?, offset_bytes? })` uses the byte offset shown
+    at truncation to continue the same diff without splitting UTF-8.
+    One page fits the 20 KiB Code Mode output limit.
 - **Zero shell, zero filesystem write, zero network** exist inside the Code Mode runtime. A Critic or Falsifier can batch 5–10 cross-file contract lookups in a single turn with minimal token overhead while remaining read-only by construction.
 - The **Subtractive Auditor** can run single-shot (0 Code Mode turns) when `diff` + `kagami dead`/`similar` already contains full context.
 

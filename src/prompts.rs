@@ -8,12 +8,12 @@ Available Code Mode API:
 - `tools.read_file({ path, start_line?, end_line?, ref? })`: read lines `[start_line..end_line]` at `ref` (`'head'` or `'base'`; default window is 120 lines from `start_line`).
 - `tools.rg({ pattern, path_glob?, ref?, max_matches? })`: regex search at `ref` (`'head'` or `'base'`).
 - `tools.kagami_blast_radius({ file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? })`: cross-language callers, callees, wire-contract, and optional env bridges at `ref` (`'head'` or `'base'`; `symbol` optional for `.md`/`.markdown`, defaults to `<doc>`; `direction`: `'callers' | 'callees' | 'both'`).
-- `tools.git_diff({ path? })`: unified diff between base and head (withheld in Approach Stage A).
+- `tools.git_diff({ path?, offset_bytes? })`: one page of unified diff, up to 20 KiB. Continue using the same path and printed offset_bytes (withheld in Approach Stage A).
 - `tools.list_files({ prefix?, limit? })`: list tracked repository files at head.
 - `text(value)`: append text evidence to the tool output (non-strings are `JSON.stringify`'d).
 
 Code Mode discipline:
-- Locate relevant symbols before reading bodies (`tools.rg`, `tools.list_files`, `tools.kagami_blast_radius`); read only the line ranges needed for the next decision rather than whole files.
+- Use supplied hunks and pinned caller excerpts first. They are samples, not proof that other callers are absent. Locate missing symbols before reading bodies; read only the ranges needed for the next decision.
 - Batch independent read-only calls in one `exec` call with `await Promise.all(...)` or `await Promise.allSettled(...)`.
 - Filter, slice, and select only the fields, lines, or diff hunks needed in JavaScript before calling `text(...)`.
 - Fit all emitted evidence within the 20 KiB per-turn output budget.
@@ -38,7 +38,7 @@ Trace each independent behavior through the user or agent task, comparing base t
 - For previews and filters, compare the actual set displayed with the set validated and acted on. Include items filtered out of the display.
 A missing or disabled action for normal inputs, a misleading result or lost work is a real defect.
 
-Systematically inspect EVERY production file in your shard (and fetch any truncated file in your shard via tools.git_diff({ path })) across these prioritized defect classes:
+Systematically inspect EVERY production file in your shard (continue truncated files via tools.git_diff({ path, offset_bytes })) across these prioritized defect classes:
 1. cross_file_contract: RPC/wire/schema field mismatches across Rust/Go/TS/Svelte, missing required fields, wrong JSON/serde field names, broken callers/callees, mismatched behavior against specs/ADRs.
 2. security: auth/allowlist bypasses, symlink/path traversal (e.g. directory eviction/deletion following symlinks), credential leaks, sandbox/seccomp/SIP escapes, command injection, CI supply-chain risks.
 3. concurrency_lifecycle: races (e.g. cleanup/close erasing state before readers consume it, concurrent eviction deleting active files), deadlocks, signal/PTY/process teardown bugs, lost state on reconnect/reload.

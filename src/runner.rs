@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use kagami::graph::blast::Direction;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -75,13 +75,17 @@ pub struct RepoReadContext {
     pub base_sha: String,
     pub head_sha: String,
     pub kagami: KagamiIndex,
+    diffs: HashMap<String, String>,
     runtime: tokio::sync::OnceCell<TempRuntimeFile>,
 }
 
 impl RepoReadContext {
-    pub fn new(repo: PathBuf, base_sha: String, head_sha: String, kagami: KagamiIndex) -> Self {
+    pub fn new(
+        repo: PathBuf, base_sha: String, head_sha: String, kagami: KagamiIndex,
+        diffs: HashMap<String, String>,
+    ) -> Self {
         Self {
-            repo, base_sha, head_sha, kagami,
+            repo, base_sha, head_sha, kagami, diffs,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
         }
@@ -529,7 +533,30 @@ fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: 
         }
         "git_diff" => {
             let path = args.get("path").and_then(Value::as_str);
-            git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path, 48 * 1024).map(Value::String).map_err(|e| e.to_string())
+            let offset = match args.get("offset_bytes") {
+                None => 0,
+                Some(n) => n.as_u64().and_then(|i| usize::try_from(i).ok())
+                    .ok_or("offset_bytes must be a nonnegative integer")?,
+            };
+            // A path-limited git diff can turn a rename into an addition.
+            // Page the exact section seen by the reviewer when possible.
+            let fetched;
+            let patch = match path.and_then(|p| ctx.diffs.get(p)) {
+                Some(section) => section,
+                None => {
+                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path)
+                        .map_err(|e| e.to_string())?;
+                    &fetched
+                }
+            };
+            if !patch.is_char_boundary(offset) {
+                return Err("use offset_bytes from the previous diff page".to_string());
+            }
+            let mut page = String::new();
+            // A single page, including its cursor, must fit text(...) in
+            // the Code Mode sandbox without losing the continuation.
+            git::append_diff_page(&mut page, patch, offset, 20 * 1024);
+            Ok(Value::String(page))
         }
         "list_files" => {
             let prefix = args.get("prefix").and_then(Value::as_str);
@@ -730,7 +757,7 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        let ctx = RepoReadContext::new(dir.clone(), base_sha, head_sha, kagami);
+        let ctx = RepoReadContext::new(dir.clone(), base_sha, head_sha, kagami, HashMap::new());
 
         // Git would also match src/i.ts if [id] were a pathspec character class.
         let diff = dispatch_tool(

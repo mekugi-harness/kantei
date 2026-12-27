@@ -230,18 +230,6 @@ fn two_level_prefix(path: &str) -> String {
     }
 }
 
-fn truncate_diff_utf8(raw: &str, max_bytes: usize) -> String {
-    let marker = "\n... [diff truncated; use tools.read_file({ path, start_line, end_line }) to inspect omitted ranges] ...\n";
-    let cap = max_bytes.saturating_sub(marker.len());
-    let mut cut = cap.min(raw.len());
-    while cut > 0 && !raw.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = raw[..cut].to_string();
-    out.push_str(marker);
-    out
-}
-
 fn sort_prod_items(items: &mut [ProdItem]) {
     items.sort_by(|a, b| {
         b.is_interface
@@ -292,7 +280,9 @@ where
         let raw_diff = diffs.get(&f.path).map(String::as_str).unwrap_or_default();
         let diff = if raw_diff.len() > max_bytes {
             truncated_prod_files.push(f.path.clone());
-            truncate_diff_utf8(raw_diff, max_bytes)
+            let mut page = String::with_capacity(max_bytes);
+            git::append_diff_page(&mut page, raw_diff, 0, max_bytes);
+            page
         } else {
             raw_diff.to_owned()
         };

@@ -409,8 +409,7 @@ pub fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashMap<String, String>> {
-    let range = format!("{base_sha}..{head_sha}");
-    let raw = diff_stdout(repo, &["--unified=3", &range])?;
+    let raw = diff_text(repo, base_sha, head_sha, None)?;
     Ok(parse_diff_by_file(&raw))
 }
 
@@ -584,25 +583,36 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
         .is_ok_and(|entry| entry.split_ascii_whitespace().nth(1) == Some("blob"))
 }
 
-pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>, max_bytes: usize) -> Result<String> {
+pub fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
     let mut args = vec!["--unified=3", &range];
     if let Some(p) = path {
         args.push("--");
         args.push(p);
     }
-    let mut out = diff_stdout(repo, &args)?;
-    if out.len() > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push_str("
-... [diff truncated; use tools.git_diff({ path }) for specific files] ...
-");
+    diff_stdout(repo, &args)
+}
+
+/// Keep the same byte cursor for prompt previews and read-only tool pages.
+/// Prefer whole lines, but make progress even on a single very long line.
+pub fn append_diff_page(out: &mut String, text: &str, offset: usize, budget: usize) {
+    let remaining = &text[offset..];
+    if remaining.len() <= budget {
+        out.push_str(remaining);
+        return;
     }
-    Ok(out)
+    const BEFORE: &str = "\n... [diff truncated; next offset_bytes=";
+    const AFTER: &str = "] ...\n";
+    let available = budget - BEFORE.len() - AFTER.len();
+    let digits = (offset + available).ilog10() as usize + 1;
+    let end = remaining.floor_char_boundary(available - digits);
+    let cut = remaining[..end]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .filter(|&i| i >= end / 2)
+        .unwrap_or(end);
+    out.push_str(&remaining[..cut]);
+    out.push_str(&format!("{BEFORE}{}{AFTER}", offset + cut));
 }
 
 pub fn compute_metrics(files: &[ChangedFile], diffs: &HashMap<String, String>) -> DiffMetrics {
