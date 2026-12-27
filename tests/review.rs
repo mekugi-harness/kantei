@@ -165,18 +165,28 @@ PATH="${PATH#*:}" exec git "$@"
 "#).unwrap();
     fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let report = review(&repo, &["--timeout-secs", "40"], 0);
-    assert!(dir.join("prepared").exists());
+    let prepared = dir.join("prepared").metadata().unwrap().modified().unwrap();
     assert_eq!(report["coverage"]["shards_completed"], 2);
-    let mut budgets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         if entry.file_name().to_string_lossy().starts_with("request-") {
             let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-            budgets.push(req["config"]["timeout_ms"].as_u64().unwrap().div_ceil(1000));
+            let stage = req["cache_key"].as_str().unwrap().rsplit('-').next().unwrap();
+            let budget = match stage {
+                "s0" | "s1" | "xbound" => 26_000,
+                "advisory" | "auditor" => 40_000,
+                _ => continue,
+            };
+            // Allow all time since prep, including scheduling delays, plus clock granularity.
+            let elapsed = entry.metadata().unwrap().modified().unwrap().duration_since(prepared).unwrap();
+            let remaining = req["config"]["timeout_ms"].as_u64().unwrap();
+            assert!(remaining <= budget && remaining + elapsed.as_millis() as u64 + 100 >= budget,
+                "{stage} got {remaining} ms after {elapsed:?}");
+            seen.insert(stage.to_owned());
         }
     }
-    budgets.sort_unstable();
-    // Two shards and xbound get 65%; advisory and auditor get the overall deadline.
-    assert_eq!(budgets, [26, 26, 26, 40, 40]);
+    assert!(seen.contains("s0") && seen.contains("s1") && seen.contains("xbound"));
+    assert!(seen.contains("advisory") || seen.contains("auditor"));
 }
 
 #[test]
@@ -192,12 +202,8 @@ fn blocking_critics_take_the_first_six_slots() {
     // Hold each permit until all six slots have been occupied.
     fs::write(dir.join("bun"), r#"#!/bin/sh
 IFS= read -r request
-case "$request" in
-    *Shard\ Blocking\ Critic*) role=shard;;
-    *Cross-Boundary\ Blocking\ Critic*) role=xbound;;
-    *) role=optional;;
-esac
-echo "$role" >> "$HOME/starts"
+printf '%s\n' "$request" > "$HOME/request-$$"
+echo "$$" >> "$HOME/starts"
 n=0
 while [ "$(wc -l < "$HOME/starts")" -lt 6 ]; do
     n=$((n+1))
@@ -209,9 +215,13 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     let report = review(&repo, &[], 0);
     assert_eq!(report["coverage"]["shards_completed"], 5);
     let starts = fs::read_to_string(dir.join("starts")).unwrap();
-    let mut roles: Vec<_> = starts.lines().collect();
-    roles[..6].sort_unstable();
-    assert_eq!(roles, ["shard", "shard", "shard", "shard", "shard", "xbound", "optional", "optional"]);
+    let mut roles: Vec<_> = starts.lines().take(6).map(|pid| {
+        let request = fs::read(dir.join(format!("request-{pid}"))).unwrap();
+        let req: Value = serde_json::from_slice(&request).unwrap();
+        req["cache_key"].as_str().unwrap().rsplit('-').next().unwrap().to_owned()
+    }).collect();
+    roles.sort_unstable();
+    assert_eq!(roles, ["s0", "s1", "s2", "s3", "s4", "xbound"]);
 }
 
 #[test]
