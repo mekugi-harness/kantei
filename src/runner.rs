@@ -102,22 +102,17 @@ struct RuntimeProviderConfig {
     service_tier: String,
     thinking_effort: String,
     timeout_ms: u64,
-    max_steps: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     initial_turn_state: Option<String>,
 }
 
 #[derive(Serialize)]
-struct RuntimeToolDef { name: &'static str, description: &'static str }
-
-#[derive(Serialize)]
-struct TextFormat { name: String, schema: Value, strict: bool }
+struct RuntimeToolDef { name: &'static str }
 
 #[derive(Serialize)]
 struct StartPayload {
     config: RuntimeProviderConfig, instructions: String, user_input: String,
     tools: Vec<RuntimeToolDef>, allow_tool_calls: bool, cache_key: String, max_steps: usize, final_prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")] text_format: Option<TextFormat>,
 }
 
 #[derive(Deserialize)]
@@ -210,22 +205,12 @@ pub enum ToolProfile {
     ApproachStageA,
 }
 
-pub fn tool_defs_for_profile(profile: ToolProfile) -> Vec<(&'static str, &'static str)> {
-    match profile {
-        ToolProfile::FullReadOnly => vec![
-            ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
-            ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract/EnvKey bridges via kagami at ref ('head' or 'base'). Args: { file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? } (symbol optional for .md/.markdown, defaults to <doc>)"),
-            ("git_diff", "Unified diff between base and head, optionally scoped to one file. Args: { path? }"),
-            ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
-        ],
-        ToolProfile::ApproachStageA => vec![
-            ("read_file", "Read lines [start_line..end_line] of a file at ref ('head' or 'base'). Args: { path, start_line?, end_line?, ref? }"),
-            ("rg", "Regex search across files at ref ('head' or 'base'). Args: { pattern, path_glob?, ref?, max_matches? }"),
-            ("kagami_blast_radius", "Cross-language callers/callees/WireContract/EnvKey bridges via kagami at ref ('head' or 'base'). Args: { file, symbol?, depth?, direction?, include_env?, no_tests?, no_docs?, no_cross_lang?, ref? } (symbol optional for .md/.markdown, defaults to <doc>)"),
-            ("list_files", "List tracked repo files at head under optional path prefix. Args: { prefix?, limit? }"),
-        ],
-    }
+fn tool_defs_for_profile(profile: ToolProfile) -> Vec<RuntimeToolDef> {
+    ["read_file", "rg", "kagami_blast_radius", "git_diff", "list_files"]
+        .into_iter()
+        .filter(|name| profile == ToolProfile::FullReadOnly || *name != "git_diff")
+        .map(|name| RuntimeToolDef { name })
+        .collect()
 }
 
 fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
@@ -246,7 +231,6 @@ fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
             service_tier: cfg.service_tier.as_openai_api_str().to_string(),
             thinking_effort: cfg.thinking_effort.clone(),
             timeout_ms: cfg.timeout_ms,
-            max_steps: cfg.max_steps,
             initial_turn_state: cfg.initial_turn_state.clone(),
         },
         ResolvedAuth::Claude {
@@ -268,24 +252,14 @@ fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
             service_tier: cfg.service_tier.as_cli_str().to_string(),
             thinking_effort: cfg.thinking_effort.clone(),
             timeout_ms: cfg.timeout_ms,
-            max_steps: cfg.max_steps,
             initial_turn_state: None,
         },
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn run_stage(
     cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
-    enable_code_mode: bool, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
-) -> Result<StageOutput> {
-    run_stage_with_profile(cfg, ctx, instructions, user_input, enable_code_mode, ToolProfile::FullReadOnly, schema_name, schema, cache_key).await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_stage_with_profile(
-    cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
-    enable_code_mode: bool, profile: ToolProfile, schema_name: Option<&str>, schema: Option<Value>, cache_key: String,
+    enable_code_mode: bool, profile: ToolProfile, cache_key: String,
 ) -> Result<StageOutput> {
     let temp_dir = resolve_abs_temp_dir()?;
     let runtime_file = write_temp_runtime(&temp_dir)?;
@@ -308,19 +282,11 @@ pub async fn run_stage_with_profile(
     let mut guard = SidecarGuard::new(child);
 
     // Keep tool schema consistent per profile so (instructions + tools) prefix stays cache-identical across stages
-    let allowed_defs = tool_defs_for_profile(profile);
-    let tools: Vec<RuntimeToolDef> = allowed_defs
-        .into_iter()
-        .map(|(name, description)| RuntimeToolDef { name, description })
-        .collect();
     let start = StartPayload {
         config: build_runtime_provider_config(cfg),
-        instructions, user_input, tools, allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
+        instructions, user_input, tools: tool_defs_for_profile(profile),
+        allow_tool_calls: enable_code_mode, cache_key, max_steps: cfg.max_steps,
         final_prompt: "Turn budget reached. Emit your final strict JSON output now using only the evidence already gathered.".to_string(),
-        text_format: match (schema_name, schema) {
-            (Some(name), Some(s)) => Some(TextFormat { name: name.to_string(), schema: s, strict: true }),
-            _ => None,
-        },
     };
     let start_line = serde_json::to_string(&start)? + "\n";
     stdin.write_all(start_line.as_bytes()).await?;

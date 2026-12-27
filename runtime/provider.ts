@@ -3,7 +3,6 @@ import { Stream } from 'openai/core/streaming';
 
 export interface ToolDef {
   name: string;
-  description: string;
 }
 
 export interface OpenAIProviderConfig {
@@ -15,7 +14,6 @@ export interface OpenAIProviderConfig {
   service_tier: string;
   thinking_effort: string;
   timeout_ms: number;
-  max_steps: number;
   initial_turn_state?: string;
 }
 
@@ -30,7 +28,6 @@ export interface ClaudeProviderConfig {
   service_tier: string;
   thinking_effort: string;
   timeout_ms: number;
-  max_steps: number;
 }
 
 export type ProviderConfig = OpenAIProviderConfig | ClaudeProviderConfig;
@@ -44,11 +41,6 @@ export interface StartMessage {
   cache_key: string;
   max_steps: number;
   final_prompt: string;
-  text_format?: {
-    name: string;
-    schema: Record<string, unknown>;
-    strict: boolean;
-  };
 }
 
 export interface BackendContext {

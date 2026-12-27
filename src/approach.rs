@@ -1002,15 +1002,13 @@ async fn run_approach_inner(
     );
     let stage_a_out = {
         let _permit = llm_sem.clone().acquire_owned().await?;
-        runner::run_stage_with_profile(
+        runner::run_stage(
             &stage_a_cfg,
             Arc::clone(&read_ctx),
             STAGE_A_SYSTEM_INSTRUCTIONS.to_string(),
             stage_a_input,
             true,
             ToolProfile::ApproachStageA,
-            None,
-            None,
             format!("kantei-approach-a-{}", read_ctx.head_sha),
         )
         .await
@@ -1070,15 +1068,13 @@ async fn run_approach_inner(
             let input_b = format!(
                 "Zoom-Out Context Packet:\n{pjson}\n\nStage A Candidate #{idx} to Steelman / Falsify:\n{cand_json}\n\nInspect the actual diff (tools.git_diff), callers, and tests to defend the PR author's design. Return ONLY a raw JSON object matching this schema:\n{sb_schema}"
             );
-            let out = runner::run_stage_with_profile(
+            let out = runner::run_stage(
                 &cfg_b,
                 rctx,
                 STAGE_B_SYSTEM_INSTRUCTIONS.to_string(),
                 input_b,
                 true,
                 ToolProfile::FullReadOnly,
-                None,
-                None,
                 format!("kantei-approach-b-{head_sha}-{idx}"),
             )
             .await;

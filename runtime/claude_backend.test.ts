@@ -67,7 +67,7 @@ test('createClaudeTurnBudgetGuard allows first turn at max_steps=1 and groups pa
   expect(guard.isBudgetExhausted()).toBe(true);
 });
 
-test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, outputFormat, and env', () => {
+test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, and env', () => {
   const config: ClaudeProviderConfig = {
     backend: 'claude',
     claude_executable: '/usr/local/bin/claude',
@@ -79,22 +79,16 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, outputForma
     service_tier: 'fast',
     thinking_effort: 'xhigh',
     timeout_ms: 60_000,
-    max_steps: 12,
   };
   const start: StartMessage = {
     config,
     instructions: 'kantei system prompt',
     user_input: 'diff payload',
-    tools: [{ name: 'read_file', description: 'read file' }],
+    tools: [{ name: 'read_file' }],
     allow_tool_calls: true,
     cache_key: 'kantei-abc-s0',
     max_steps: 12,
     final_prompt: 'Emit final JSON',
-    text_format: {
-      name: 'critic',
-      schema: { type: 'object', properties: { candidates: { type: 'array' } } },
-      strict: true,
-    },
   };
   const dummyServer = createSdkMcpServer({
     name: 'kantei',
@@ -119,10 +113,6 @@ test('buildClaudeQueryOptions enforces read-only lockdown, fastMode, outputForma
   expect(opts.effort).toBe('xhigh');
   expect(opts.pathToClaudeCodeExecutable).toBe('/usr/local/bin/claude');
   expect(opts.settings).toEqual({ fastMode: true });
-  expect(opts.outputFormat).toEqual({
-    type: 'json_schema',
-    schema: start.text_format!.schema,
-  });
   expect(opts.env?.ANTHROPIC_BASE_URL).toBe('https://anthropic-proxy.example.com');
   expect(opts.env?.ANTHROPIC_API_KEY).toBe('sk-ant-test');
   expect(opts.env?.ANTHROPIC_AUTH_TOKEN).toBe('tok-test');
@@ -139,7 +129,6 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
     service_tier: 'default',
     thinking_effort: 'high',
     timeout_ms: 60_000,
-    max_steps: 2,
   };
   const start: StartMessage = {
     config,
@@ -159,7 +148,6 @@ test('buildClaudeQueryOptions omits fastMode, MCP server, and allowedTools for t
   expect(opts.allowedTools).toEqual([]);
   expect(opts.mcpServers).toBeUndefined();
   expect(opts.settings).toBeUndefined();
-  expect(opts.outputFormat).toBeUndefined();
   expect(opts.persistSession).toBe(false);
   expect(opts.maxTurns).toBe(2);
 });
@@ -172,13 +160,12 @@ test('buildClaudeQueryOptions preserves MCP server, allowedTools, and PreToolUse
     service_tier: 'default',
     thinking_effort: 'high',
     timeout_ms: 60_000,
-    max_steps: 2,
   };
   const start: StartMessage = {
     config,
     instructions: 'kantei system prompt',
     user_input: 'diff payload',
-    tools: [{ name: 'read_file', description: 'read file' }],
+    tools: [{ name: 'read_file' }],
     allow_tool_calls: false,
     cache_key: 'kantei-abc-s0',
     max_steps: 2,
@@ -260,7 +247,6 @@ rl.on('line', line => {
         service_tier: 'default',
         thinking_effort: 'high',
         timeout_ms: 15_000,
-        max_steps: 2,
       },
       instructions: 'system prompt',
       user_input: 'hello',
@@ -475,8 +461,8 @@ rl.on('line', line => {
 
     const hooksPayload: StartMessage = {
       ...startPayload,
-      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeHooks, max_steps: 1 },
-      tools: [{ name: 'read_file', description: 'read file' }],
+      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeHooks },
+      tools: [{ name: 'read_file' }],
       allow_tool_calls: true,
       max_steps: 1,
     };
@@ -566,8 +552,8 @@ rl.on('line', line => {
 
     const disabledPayload: StartMessage = {
       ...startPayload,
-      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeDisabledTools, max_steps: 2 },
-      tools: [{ name: 'read_file', description: 'read file' }],
+      config: { ...startPayload.config, backend: 'claude', claude_executable: fakeClaudeDisabledTools },
+      tools: [{ name: 'read_file' }],
       allow_tool_calls: false,
       max_steps: 2,
     };

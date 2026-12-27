@@ -51,22 +51,12 @@ export async function runOpenAIBackend(
     },
   });
 
-  const outputType = start.text_format
-    ? {
-        type: 'json_schema' as const,
-        name: start.text_format.name,
-        schema: start.text_format.schema as any,
-        strict: start.text_format.strict,
-      }
-    : undefined;
-
   const makeAgent = (withTools: boolean) =>
     new Agent({
       name: 'kantei',
       model: config.model,
       instructions: start.instructions,
       tools: start.tools.length > 0 ? [execTool] : [],
-      outputType,
       modelSettings: {
         store: false,
         parallelToolCalls: false,

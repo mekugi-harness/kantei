@@ -1854,8 +1854,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                     input,
                     true,
-                    None,
-                    None,
+                    runner::ToolProfile::FullReadOnly,
                     ckey,
                 )
                 .await;
@@ -2038,8 +2037,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                         input,
                         true,
-                        None,
-                        None,
+                        runner::ToolProfile::FullReadOnly,
                         ckey,
                     )
                     .await,
@@ -2174,8 +2172,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                 input,
                 true,
-                None,
-                None,
+                runner::ToolProfile::FullReadOnly,
                 ckey,
             )
             .await
@@ -2285,8 +2282,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                 input,
                 false,
-                None,
-                None,
+                runner::ToolProfile::FullReadOnly,
                 ckey,
             )
             .await
@@ -2702,8 +2698,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                     f_input,
                     true,
-                    None,
-                    None,
+                    runner::ToolProfile::FullReadOnly,
                     cache_key,
                 )
                 .await
@@ -2924,8 +2919,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     prompts::SHARED_SYSTEM_INSTRUCTIONS.to_string(),
                                     repair_input,
                                     true,
-                                    None,
-                                    None,
+                                    runner::ToolProfile::FullReadOnly,
                                     format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
                                 )
                                 .await

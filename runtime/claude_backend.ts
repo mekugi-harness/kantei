@@ -156,14 +156,6 @@ export function buildClaudeQueryOptions(
     pathToClaudeCodeExecutable: config.claude_executable,
     ...(config.service_tier === 'fast' ? { settings: { fastMode: true } } : {}),
     env,
-    ...(start.text_format
-      ? {
-          outputFormat: {
-            type: 'json_schema' as const,
-            schema: start.text_format.schema,
-          },
-        }
-      : {}),
     // Allow up to maxSteps evidence turns plus a final answer turn (and 1 extra turn if a
     // tool call on turn maxSteps+1 is denied by PreToolUse to elicit final JSON cleanly).
     // When tools are registered only for prompt-cache prefix parity (allowTools=false), keep
