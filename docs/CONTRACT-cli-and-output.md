@@ -137,9 +137,10 @@ Check `diagnostic.status` and the process exit code together.
   executable repro, the next review stops before inference. On
   `circuit_breaker`, stop automatic edits and reassess the evidence.
 - `--format <json|markdown>`: Output format (default: `json`).
-- `--repro-timeout <seconds>`: Limit each differential attempt, including
-  setup, head and base (default 90, minimum 10). For cold builds, increase
-  this and `--timeout-secs`, which still caps the entire review pipeline.
+- `--repro-timeout <seconds>`: Budget per differential attempt, shared
+  by checkout, head and base (default 90, minimum 10). For cold builds,
+  increase this and the overall `--timeout-secs` budget. Process shutdown
+  and cleanup can extend elapsed time beyond these budgets.
 - `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
 - `--no-static-gates`: Skip repository static checks (useful when CI already ran them).
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).

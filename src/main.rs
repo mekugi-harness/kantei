@@ -8,6 +8,7 @@ mod doctor;
 mod git;
 mod kagami;
 mod pipeline;
+mod process;
 mod prompts;
 mod repro;
 mod runner;

@@ -93,10 +93,16 @@ A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
 
 ### 4.2 Timeouts & Guaranteed Cleanup
 
-- **Wall-clock limit:** `90s` per differential attempt, including setup,
-  head and base. Override with `--repro-timeout` for cold builds. Both
-  the initial attempt and a single repair share the review deadline.
-- **Termination sequence:** `SIGTERM` to the entire process group (or `docker stop --time 5`), followed by `SIGKILL` / `docker kill` after `5s`.
+- **Execution budget:** `90s` per differential attempt. Checkout,
+  container startup and tests on both revisions draw from that budget.
+  Override with `--repro-timeout` for cold builds. The initial attempt
+  and one repair share the review deadline. Local metadata operations
+  and cleanup are not subject to a hard wall-clock limit.
+- **Worktree timeout:** `timeout` sends `SIGTERM` to the test process
+  group and escalates to `SIGKILL` after five seconds if needed.
+- **Container timeout:** At the host deadline, Kantei sends `SIGKILL`
+  to the Docker CLI process group without a grace period. After checking
+  for an out-of-memory kill, it attempts `docker rm --force`.
 - **Guaranteed teardown:** `SIGINT`, `SIGTERM`, and normal exit handlers MUST:
   1. Kill any remaining child process groups.
   2. Remove all run-owned containers (`docker rm --force`) and verify absence.

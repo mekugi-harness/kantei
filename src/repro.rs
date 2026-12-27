@@ -1,4 +1,6 @@
 use crate::kagami::{KagamiIndex, TargetSymbolNewness};
+use crate::process::group_output;
+use crate::worktree_pool;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,58 +46,13 @@ pub struct ReproOutcome {
     pub failure_reason: Option<String>,
 }
 
-enum ReproWorktree {
-    Pooled(crate::worktree_pool::WorktreeLease),
-    Ephemeral(WorktreeGuard),
-}
-
-impl ReproWorktree {
-    fn cargo_target(&self) -> Option<PathBuf> {
-        match self {
-            Self::Pooled(lease) => lease.build_cache(),
-            Self::Ephemeral(_) => None,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        match self {
-            ReproWorktree::Pooled(lease) => lease.path(),
-            ReproWorktree::Ephemeral(guard) => &guard.path,
-        }
-    }
-}
-
-fn acquire_repro_worktree(
-    repo: &Path,
-    wt_root: &Path,
-    effective_sandbox: SandboxMode,
-    run_id: u128,
-    finding_id: &str,
-    side: &str,
-    sha: &str,
-) -> Result<ReproWorktree> {
-    if effective_sandbox == SandboxMode::Container {
-        std::fs::create_dir_all(wt_root).context("create .worktrees dir")?;
-        let path = wt_root.join(format!("kantei-{run_id}-{}-{side}", sanitize_id(finding_id)));
-        create_detached_worktree(repo, &path, sha).map(ReproWorktree::Ephemeral)
-    } else {
-        let kind = format!("repro-{side}");
-        crate::worktree_pool::acquire_slot(repo, &kind, sha).map(ReproWorktree::Pooled)
-    }
-}
-
-struct WorktreeGuard { repo: PathBuf, path: PathBuf }
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("git").arg("-C").arg(&self.repo).args(["worktree", "remove", "--force"]).arg(&self.path).output();
-        if self.path.exists() { let _ = std::fs::remove_dir_all(&self.path); }
-    }
-}
-
 struct ContainerGuard(String);
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "--force", &self.0]).output();
+        let _ = group_output(
+            Command::new("docker").args(["rm", "--force", &self.0]),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
     }
 }
 
@@ -120,20 +77,19 @@ pub fn verify_repro(
     let is_ci = std::env::var("CI").is_ok_and(|v| v == "true" || v == "1");
     let effective_sandbox = resolve_effective_sandbox(sandbox, is_ci);
     let run_id = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let wt_root = repo.join(".worktrees");
-    let head_guard = match acquire_repro_worktree(
-        repo,
-        &wt_root,
-        effective_sandbox,
-        run_id,
-        &proposal.finding_id,
-        "head",
-        head_sha,
-    ) {
+    let checkout = |side: &str, sha: &str| {
+        let kind = format!("repro-{side}");
+        if effective_sandbox == SandboxMode::Container {
+            worktree_pool::acquire_ephemeral_in(repo, &repo.join(".worktrees"), &kind, sha, Some(repro_deadline))
+        } else {
+            worktree_pool::acquire_slot_until(repo, &kind, sha, Some(repro_deadline))
+        }
+    };
+    let head_guard = match checkout("head", head_sha) {
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: String::new(), failure_reason: Some(format!("create head worktree: {e}")) },
     };
-    let uninit_head_submodules = try_hydrate_submodules_offline(repo, head_guard.path());
+    let uninit_head_submodules = try_hydrate_submodules_offline(repo, head_guard.path(), repro_deadline);
     if !uninit_head_submodules.is_empty() {
         return ReproOutcome {
             verified: false,
@@ -167,7 +123,7 @@ pub fn verify_repro(
         };
     }
     let head_container = container_name(run_id, &proposal.finding_id, "head");
-    let head_res = run_test_command(head_guard.path(), head_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, head_budget, &head_container);
+    let head_res = run_test_command(head_guard.path(), head_guard.build_cache(), &cmd_str, effective_sandbox, sandbox_image, head_budget, &head_container);
     if head_res.infra_or_compile_error {
         let reason = match head_res.failure_kind {
             ReproFailureKind::CompileError => {
@@ -210,19 +166,11 @@ pub fn verify_repro(
         };
     }
     // Differential check on base: fail closed if base worktree cannot be created (F-003)
-    let base_guard = match acquire_repro_worktree(
-        repo,
-        &wt_root,
-        effective_sandbox,
-        run_id,
-        &proposal.finding_id,
-        "base",
-        base_sha,
-    ) {
+    let base_guard = match checkout("base", base_sha) {
         Ok(g) => g,
         Err(e) => return ReproOutcome { verified: false, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra, evidence: head_res.excerpt, failure_reason: Some(format!("create base worktree failed: {e}")) },
     };
-    let uninit_base_submodules = try_hydrate_submodules_offline(repo, base_guard.path());
+    let uninit_base_submodules = try_hydrate_submodules_offline(repo, base_guard.path(), repro_deadline);
     if !uninit_base_submodules.is_empty() {
         return ReproOutcome {
             verified: false,
@@ -278,7 +226,7 @@ pub fn verify_repro(
             };
         }
         let base_container = container_name(run_id, &proposal.finding_id, "base");
-        let base_res = run_test_command(base_guard.path(), base_guard.cargo_target(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
+        let base_res = run_test_command(base_guard.path(), base_guard.build_cache(), &cmd_str, effective_sandbox, sandbox_image, base_cmd_budget, &base_container);
         if base_res.exit_code == 0 && !base_res.infra_or_compile_error {
             "passed on base".to_string()
         } else if base_res.failure_kind == ReproFailureKind::CompileError
@@ -306,6 +254,20 @@ pub fn verify_repro(
     // test file/function, verify unpatched head passes the same suite so an unrelated pre-existing
     // test failure cannot forge a blocker.
     if used_inapplicable_new_code && !narrowed_to_patch {
+        for args in [&["checkout", "--", "."][..], &["clean", "-fd"]] {
+            if !group_output(
+                worktree_pool::git_cmd(head_guard.path()).args(args), Some(repro_deadline),
+            ).is_ok_and(|out| out.status.success())
+            {
+                return ReproOutcome {
+                    verified: false,
+                    infra_error: true,
+                    failure_kind: ReproFailureKind::RunnerInfra,
+                    evidence: head_res.excerpt,
+                    failure_reason: Some("failed to restore unpatched head".into()),
+                };
+            }
+        }
         let remaining = repro_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || (timeout >= MIN_CMD_TIMEOUT && remaining < MIN_CMD_TIMEOUT) {
             return ReproOutcome {
@@ -318,27 +280,17 @@ pub fn verify_repro(
                 ),
             };
         }
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(head_guard.path())
-            .args(["checkout", "--", "."])
-            .output();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(head_guard.path())
-            .args(["clean", "-fd"])
-            .output();
         let unpatched_container = container_name(run_id, &proposal.finding_id, "head-clean");
         let unpatched_res = run_test_command(
             head_guard.path(),
-            head_guard.cargo_target(),
+            head_guard.build_cache(),
             &cmd_str,
             effective_sandbox,
             sandbox_image,
             remaining,
             &unpatched_container,
         );
-        if unpatched_res.exit_code != 0 {
+        if unpatched_res.exit_code != 0 || unpatched_res.infra_or_compile_error {
             return ReproOutcome {
                 verified: false,
                 infra_error: unpatched_res.infra_error,
@@ -476,7 +428,7 @@ fn submodule_name_for_path(worktree: &Path, sub_path: &str) -> String {
 /// Attempts to populate uninitialized submodules in `worktree` strictly offline from
 /// already-initialized checkouts in `parent_repo`. Returns any submodule paths that
 /// remain uninitialized after the offline attempt.
-pub(crate) fn try_hydrate_submodules_offline(parent_repo: &Path, worktree: &Path) -> Vec<String> {
+pub(crate) fn try_hydrate_submodules_offline(parent_repo: &Path, worktree: &Path, deadline: Instant) -> Vec<String> {
     let uninit = detect_uninitialized_submodules(worktree);
     if uninit.is_empty() {
         return Vec::new();
@@ -492,20 +444,12 @@ pub(crate) fn try_hydrate_submodules_offline(parent_repo: &Path, worktree: &Path
         }
         let sub_name = submodule_name_for_path(worktree, sub_path);
         let url_override = format!("submodule.{sub_name}.url={}", parent_sub.display());
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["-c", "protocol.file.allow=always", "-c", &url_override, "submodule", "update", "--init", "--"])
-            .arg(sub_path)
-            .output();
+        let mut git = worktree_pool::git_cmd(worktree);
+        git.args(["-c", "protocol.file.allow=always", "-c", &url_override, "submodule", "update", "--init", "--"])
+            .arg(sub_path);
+        let _ = group_output(&mut git, Some(deadline));
     }
     detect_uninitialized_submodules(worktree)
-}
-
-fn create_detached_worktree(repo: &Path, path: &Path, sha: &str) -> Result<WorktreeGuard> {
-    let out = Command::new("git").arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach"]).arg(path).arg(sha).output().context("spawn git worktree add")?;
-    if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr).trim()); }
-    Ok(WorktreeGuard { repo: repo.to_path_buf(), path: path.to_path_buf() })
 }
 
 fn apply_patch(worktree: &Path, patch: &str) -> Result<()> {
@@ -868,71 +812,6 @@ fn has_nonzero_cargo_running(lower: &str) -> bool {
     })
 }
 
-fn run_timeout_command_reaping_pgid(
-    worktree: &Path,
-    cargo_target: Option<PathBuf>,
-    secs: &str,
-    cmd_str: &str,
-) -> std::io::Result<std::process::Output> {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    let mut cmd = Command::new("timeout");
-    if cmd_str.contains("cargo test") && let Some(target) = cargo_target {
-        cmd.env("CARGO_TARGET_DIR", target);
-    }
-    cmd.args(["--kill-after=5", secs, "sh", "-c", cmd_str])
-        .current_dir(worktree)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn()?;
-    let child_pid = child.id();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let status = child.wait()?;
-    #[cfg(unix)]
-    {
-        // Reap any surviving grandchildren holding stdout/stderr pipes open (e.g. if the
-        // outer `sh` died on SIGTERM before `--kill-after` while a descendant trapped TERM).
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{child_pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child_pid;
-
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
 fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &str, sandbox: SandboxMode, sandbox_image: &str, timeout: Duration, container_name: &str) -> CmdRunResult {
     let effective_secs = timeout.as_secs().max(5);
     let effective_timeout = Duration::from_secs(effective_secs);
@@ -942,20 +821,30 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
     let output = match sandbox {
         SandboxMode::Container => {
             let _guard = ContainerGuard(container_name.to_string());
-            let out = Command::new("docker").args([
+            let mut docker = Command::new("docker");
+            docker.args([
                 "run", "--name", container_name, "--network", "none", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "4g",
                 "--entrypoint", "",
                 "-v", &format!("{}:/work:rw", worktree.display()), "-w", "/work",
                 sandbox_image, "timeout", &secs, "sh", "-c", cmd_str,
-            ]).output();
-            if let Ok(insp) = Command::new("docker").args(["inspect", "--format", "{{.State.OOMKilled}}", container_name]).output() {
+            ]);
+            let out = group_output(&mut docker, Some(cmd_start + effective_timeout));
+            if let Ok(insp) = group_output(
+                Command::new("docker").args(["inspect", "--format", "{{.State.OOMKilled}}", container_name]),
+                Some(Instant::now() + Duration::from_secs(5)),
+            ) {
                 oom_killed = String::from_utf8_lossy(&insp.stdout).trim() == "true";
             }
             out
         }
         SandboxMode::Auto | SandboxMode::Worktree => {
-            run_timeout_command_reaping_pgid(worktree, cargo_target, &secs, cmd_str)
+            let mut cmd = Command::new("timeout");
+            if cmd_str.contains("cargo test") && let Some(target) = cargo_target {
+                cmd.env("CARGO_TARGET_DIR", target);
+            }
+            cmd.args(["--kill-after=5", &secs, "sh", "-c", cmd_str]).current_dir(worktree);
+            group_output(&mut cmd, None)
         }
     };
     let elapsed = cmd_start.elapsed();
@@ -1058,6 +947,10 @@ fn run_test_command(worktree: &Path, cargo_target: Option<PathBuf>, cmd_str: &st
             };
             CmdRunResult { exit_code: code, excerpt, infra_or_compile_error: infra_error || compile_error, infra_error, failure_kind }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CmdRunResult {
+            exit_code: 124, excerpt: e.to_string(), infra_or_compile_error: true, infra_error: true,
+            failure_kind: ReproFailureKind::Timeout,
+        },
         Err(e) => CmdRunResult { exit_code: 127, excerpt: format!("spawn test runner failed: {e}"), infra_or_compile_error: true, infra_error: true, failure_kind: ReproFailureKind::RunnerInfra },
     }
 }
@@ -1638,12 +1531,11 @@ new file mode 100644
         )
         .trim()
         .to_string();
-        let wt_path = root.join("wt-head");
-        let wt = create_detached_worktree(&parent, &wt_path, &head_sha).unwrap();
-        assert_eq!(detect_uninitialized_submodules(&wt.path), vec!["wiki".to_string()]);
-        let remaining = try_hydrate_submodules_offline(&parent, &wt.path);
+        let wt = worktree_pool::acquire_ephemeral_in(&parent, &root, "test", &head_sha, None).unwrap();
+        assert_eq!(detect_uninitialized_submodules(wt.path()), vec!["wiki".to_string()]);
+        let remaining = try_hydrate_submodules_offline(&parent, wt.path(), Instant::now() + Duration::from_secs(30));
         assert!(remaining.is_empty(), "expected offline hydration to populate wiki, remaining={remaining:?}");
-        assert!(wt.path.join("wiki/guide.md").exists());
+        assert!(wt.path().join("wiki/guide.md").exists());
         drop(wt);
 
         // 4. Clone without initializing submodules -> verify_repro skips cleanly without infra_error

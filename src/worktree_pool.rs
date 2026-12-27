@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_POOL_SLOTS: usize = 16;
 
@@ -81,7 +81,7 @@ fn remove_checkout(repo: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_cmd(dir: &Path) -> Command {
+pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for var in GIT_LOCAL_ENV_VARS {
         cmd.env_remove(var);
@@ -109,21 +109,27 @@ fn resolve_pool_root(repo: &Path) -> Option<PathBuf> {
     Some(cache_root.join("worktrees").join(repo_hash))
 }
 
-fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str) -> Result<()> {
+fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str, deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        bail!("repro timeout before checkout");
+    }
     // Replace a missing checkout's stale registration without pruning other worktrees.
-    let out = git_cmd(repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "worktree",
-            "add",
-            "--detach",
-            "--force",
-        ])
+    let mut git = git_cmd(repo);
+    git.args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--force"])
         .arg(wt_path)
-        .arg(sha)
-        .output()
-        .context("spawn git worktree add")?;
+        .arg(sha);
+    let out = match deadline {
+        Some(end) => crate::process::group_output(&mut git, Some(end)),
+        None => git.output(),
+    };
+    if out.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut) {
+        // An interrupted add can leave our checkout locked as "initializing".
+        // Only unlock the path we just created, while still holding its lease.
+        let _ = git_cmd(repo).args(["worktree", "unlock"]).arg(wt_path).output();
+        remove_checkout(repo, wt_path)?;
+        bail!("repro timed out during checkout");
+    }
+    let out = out.context("spawn git worktree add")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -138,12 +144,16 @@ fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str) -> Result
 /// removed on drop if all pool slots are simultaneously locked or no cache dir
 /// is available.
 pub fn acquire_slot(repo: &Path, kind: &str, sha: &str) -> Result<WorktreeLease> {
+    acquire_slot_until(repo, kind, sha, None)
+}
+
+pub fn acquire_slot_until(repo: &Path, kind: &str, sha: &str, deadline: Option<Instant>) -> Result<WorktreeLease> {
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     if let Some(pool_root) = resolve_pool_root(&repo_canon) {
-        return acquire_slot_in(&repo_canon, &pool_root, kind, sha);
+        return acquire_slot_in(&repo_canon, &pool_root, kind, sha, deadline);
     }
     let wt_root = repo_canon.join(".worktrees");
-    acquire_ephemeral_in(&repo_canon, &wt_root, kind, sha)
+    acquire_ephemeral_in(&repo_canon, &wt_root, kind, sha, deadline)
 }
 
 pub fn acquire_slot_in(
@@ -151,6 +161,7 @@ pub fn acquire_slot_in(
     pool_root: &Path,
     kind: &str,
     sha: &str,
+    deadline: Option<Instant>,
 ) -> Result<WorktreeLease> {
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     std::fs::create_dir_all(pool_root)
@@ -175,7 +186,7 @@ pub fn acquire_slot_in(
                 if slot_path.symlink_metadata().is_ok() {
                     remove_checkout(&repo_canon, &slot_path)?;
                 }
-                create_detached_worktree_at(&repo_canon, &slot_path, sha)?;
+                create_detached_worktree_at(&repo_canon, &slot_path, sha, deadline)?;
                 return Ok(WorktreeLease {
                     repo: repo_canon,
                     path: slot_path,
@@ -187,14 +198,15 @@ pub fn acquire_slot_in(
         }
     }
 
-    acquire_ephemeral_in(&repo_canon, pool_root, kind, sha)
+    acquire_ephemeral_in(&repo_canon, pool_root, kind, sha, deadline)
 }
 
-fn acquire_ephemeral_in(
+pub(crate) fn acquire_ephemeral_in(
     repo_canon: &Path,
     wt_root: &Path,
     kind: &str,
     sha: &str,
+    deadline: Option<Instant>,
 ) -> Result<WorktreeLease> {
     std::fs::create_dir_all(wt_root).with_context(|| format!("create {}", wt_root.display()))?;
     let run_id = SystemTime::now()
@@ -202,7 +214,7 @@ fn acquire_ephemeral_in(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let wt_path = wt_root.join(format!("kantei-{kind}-tmp-{}-{run_id}", std::process::id()));
-    create_detached_worktree_at(repo_canon, &wt_path, sha)?;
+    create_detached_worktree_at(repo_canon, &wt_path, sha, deadline)?;
     Ok(WorktreeLease {
         repo: repo_canon.to_path_buf(),
         path: wt_path,
@@ -264,7 +276,9 @@ pub(crate) mod tests {
         let cache = first_path.join(".cache-dir");
         let stale = cache.join("stale-runner");
 
-        let lease = acquire_slot_in(&repo, &pool_root, "repro-head", &sha1).unwrap();
+        assert!(acquire_slot_until(&repo, "repro-head", &sha1, Some(Instant::now())).is_err());
+        assert!(!first_path.exists());
+        let lease = acquire_slot_in(&repo, &pool_root, "repro-head", &sha1, None).unwrap();
         assert_eq!(lease.path(), first_path);
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(&stale, "old").unwrap();
@@ -277,16 +291,16 @@ pub(crate) mod tests {
         // Also exercise cleanup on acquisition if a previous run left files behind.
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(&stale, "left behind").unwrap();
-        let lease2 = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2).unwrap();
+        let lease2 = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2, None).unwrap();
         assert_eq!(lease2.path(), first_path.as_path());
         assert!(!stale.try_exists().unwrap());
         drop(inherited);
         drop(lease2);
 
         // A removed directory can still have a Git registration.
-        create_detached_worktree_at(&repo, &first_path, &sha1).unwrap();
+        create_detached_worktree_at(&repo, &first_path, &sha1, None).unwrap();
         std::fs::remove_dir_all(&first_path).unwrap();
-        let recovered = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2).unwrap();
+        let recovered = acquire_slot_in(&repo, &pool_root, "repro-head", &sha2, None).unwrap();
         assert_eq!(recovered.path(), first_path);
         drop(recovered);
 
@@ -298,8 +312,8 @@ pub(crate) mod tests {
         let (repo, sha1, sha2) = make_temp_repo("concurrent");
         let pool_root = repo.join(".worktrees");
 
-        let lease0 = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
-        let lease1 = acquire_slot_in(&repo, &pool_root, "gates", &sha2).unwrap();
+        let lease0 = acquire_slot_in(&repo, &pool_root, "gates", &sha1, None).unwrap();
+        let lease1 = acquire_slot_in(&repo, &pool_root, "gates", &sha2, None).unwrap();
         assert!(lease0.path().ends_with("kantei-gates-slot-0"));
         assert!(lease1.path().ends_with("kantei-gates-slot-1"));
         assert_ne!(lease0.path(), lease1.path());
@@ -309,7 +323,7 @@ pub(crate) mod tests {
 
         drop(lease0);
         assert!(lease1.path().join("src/lib.rs").is_file());
-        let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2).unwrap();
+        let lease_reused = acquire_slot_in(&repo, &pool_root, "gates", &sha2, None).unwrap();
         assert!(lease_reused.path().ends_with("kantei-gates-slot-0"));
         assert_eq!(Some(cache), lease_reused.build_cache());
         drop(lease_reused);
@@ -326,7 +340,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&corrupt_slot).unwrap();
         std::fs::write(corrupt_slot.join("junk.txt"), "broken").unwrap();
 
-        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
+        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1, None).unwrap();
         assert_eq!(lease.path(), corrupt_slot.as_path());
         assert!(!corrupt_slot.join("junk.txt").exists());
         assert!(corrupt_slot.join("src/lib.rs").exists());
@@ -345,7 +359,7 @@ pub(crate) mod tests {
         std::fs::write(repo.join("untracked-user-work.txt"), "keep me").unwrap();
         std::os::unix::fs::symlink(&repo, &slot).unwrap();
 
-        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1).unwrap();
+        let lease = acquire_slot_in(&repo, &pool_root, "gates", &sha1, None).unwrap();
         assert!(!slot.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(
             std::fs::read_to_string(repo.join("untracked-user-work.txt")).unwrap(),
