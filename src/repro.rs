@@ -1726,17 +1726,10 @@ new file mode 100644
 
     #[cfg(unix)]
     #[test]
-    fn test_forced_sigkill_timeout_and_verify_repro_deadline_before_base() {
-        let dir = std::env::temp_dir().join(format!(
-            "kantei-repro-forced-timeout-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // 1. Real GNU timeout --kill-after=5 killing a SIGTERM-ignoring process via SIGKILL
+    fn forced_sigkill_after_timeout_is_not_an_oom() {
+        // Real GNU timeout --kill-after=5 killing a SIGTERM-ignoring process via SIGKILL
         let forced = run_test_command(
-            &dir,
+            &std::env::temp_dir(),
             None,
             "trap \"\" TERM; while true; do sleep 1; done",
             SandboxMode::Worktree,
@@ -1748,10 +1741,14 @@ new file mode 100644
         assert!(forced.infra_error);
         assert!(forced.infra_or_compile_error);
         assert_eq!(forced.exit_code, 137);
+    }
 
-        // 1b. Grandchild trapping SIGTERM must also be reaped after `timeout` exits 124 (no pipe hang)
+    #[cfg(unix)]
+    #[test]
+    fn timeout_reaps_grandchildren_holding_pipes_open() {
+        // Grandchild trapping SIGTERM must also be reaped after `timeout` exits 124 (no pipe hang)
         let nested_forced = run_test_command(
-            &dir,
+            &std::env::temp_dir(),
             None,
             // An explicit wait keeps the outer shell from exec'ing the child.
             "sh -c 'trap \"\" TERM; while true; do sleep 1; done' & wait",
@@ -1764,8 +1761,19 @@ new file mode 100644
         assert!(nested_forced.infra_error);
         assert!(nested_forced.infra_or_compile_error);
         assert_eq!(nested_forced.exit_code, 124);
+    }
 
-        // 2. verify_repro aborts before starting base when head consumes the deadline budget
+    #[cfg(unix)]
+    #[test]
+    fn verify_repro_checks_base_applicability_before_charging_command_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "kantei-repro-forced-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // verify_repro aborts before starting base when head consumes the deadline budget
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let git = |args: &[&str]| {
@@ -1829,7 +1837,7 @@ new file mode 100644
         let reason = outcome.failure_reason.unwrap_or_default();
         assert!(reason.contains("before base verification"), "reason={reason}");
 
-        // 3. New-code repro with <5s remaining still succeeds via base patch non-applicability
+        // New-code repro with <5s remaining still succeeds via base patch non-applicability
         std::fs::write(repo.join("src/new_only.js"), "export const ok = false;\n").unwrap();
         std::fs::write(repo.join("src/cases.json"), "[]\n").unwrap();
         git(&["add", "."]);
