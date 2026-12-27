@@ -1559,6 +1559,19 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         effective_timeout_secs,
     );
 
+    // Reject uncovered diffs before starting browsers, checks or either
+    // graph. Planning only needs the pinned diff and repository markers.
+    let shard_repo = repo.clone();
+    let shard_head = head_sha.clone();
+    let shard_cfg = kantei_cfg.diff.clone();
+    let (files, diffs, shard_plan) = tokio::task::spawn_blocking(move || {
+        let plan = shard::build_shards(&shard_repo, &shard_head, &files, &diffs, &shard_cfg);
+        (files, diffs, plan)
+    }).await?;
+    let diff_warning = evaluate_diff_preflight_guard(
+        &shard_plan, &files, kantei_cfg.diff.max_truncated_prod_files, opts.diff.allow_oversized_diff,
+    )?;
+
     // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
     // Stage 0 runs on its own bounded preflight budgets so slow gates cannot starve kagami or LLM stages.
     let (mut ui_findings, mut ui_meta) = if !ui::has_prod_ui_changes(&files) {
@@ -1634,7 +1647,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             opts.timeout_secs,
             effective_timeout_secs,
         );
-    let static_gates_outcome = tokio::task::spawn_blocking(move || {
+    let checks = tokio::task::spawn_blocking(move || {
         static_gates::run_static_gates(
             &sg_repo,
             &sg_head,
@@ -1646,11 +1659,46 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             sg_deadline,
             &sg_cache,
         )
-    })
-    .await?;
+    });
 
+    let prep_repo = repo.clone();
+    let prep_target = target.clone();
+    let prep_files = files.clone();
+    let prep_approach_mode = opts.approach_mode;
+    let prep_kagami_cfg = kantei_cfg.kagami;
+    let prep_scip_files = opts.scip_files;
+    let has_overlay = !prep_scip_files.is_empty() || !prep_kagami_cfg.scip_files.is_empty();
+    let generated: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
+    let analyze = move || -> Result<_> {
+        let mut scope = KagamiDiffScope::from_changed_files(&prep_files, &generated, &diffs);
+        scope.review_excludes = Some(kantei_cfg.diff.exclude_globs);
+        let (index, evidence) = analyze_diff(
+            &prep_repo, &prep_target, &scope, &prep_kagami_cfg, &prep_scip_files,
+        );
+        let gate = approach_gate::evaluate_gate_for_repo(
+            &prep_repo,
+            &prep_target.base_sha,
+            &prep_target.head_sha,
+            prep_approach_mode,
+            &prep_files,
+        )?;
+        let submodules = repro::detect_uninitialized_submodules(&prep_repo);
+        Ok((index, evidence, scope.head_to_base, gate, diffs, generated, submodules))
+    };
+
+    // Checks run in isolated worktrees. Pinned Git objects are independent
+    // of them, unlike on-disk SCIP indexes a gate may be producing. Always
+    // observe both workers before propagating errors or starting inference.
+    let (checks, analysis) = if has_overlay {
+        (checks.await, tokio::task::spawn_blocking(analyze).await)
+    } else {
+        tokio::join!(checks, tokio::task::spawn_blocking(analyze))
+    };
+    let static_gates_outcome = checks?;
+    let (kagami, kagami_preflight, head_to_base, gate_eval, mut diffs, generated_set,
+        uninit_repo_submodules) = analysis??;
     let mut had_stage_error = static_gates_outcome.infra_error;
-    let mut stage_diagnostics: Vec<StageDiagnostic> = Vec::new();
+    let mut stage_diagnostics = Vec::new();
     if static_gates_outcome.infra_error {
         stage_diagnostics.push(StageDiagnostic::new(
             "static_gates",
@@ -1659,75 +1707,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ));
     }
 
-    // Blocking prep off the async runtime: sharding + in-memory kagami + approach_gate
-    let prep_repo = repo.clone();
-    let prep_target = target.clone();
-    let prep_files = files.clone();
-    let prep_approach_mode = opts.approach_mode;
-    let max_truncated_files = kantei_cfg.diff.max_truncated_prod_files;
-    let prep_diff = kantei_cfg.diff;
-    let prep_kagami_cfg = kantei_cfg.kagami.clone();
-    let prep_scip_files = opts.scip_files.clone();
-
-    let (
-        kagami,
-        kagami_preflight,
-        head_to_base,
-        gate_eval,
-        mut diffs,
-        shard_plan,
-        generated_set,
-        uninit_repo_submodules,
-    ) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let shard_plan = shard::build_shards(
-                &prep_repo, &prep_target.head_sha, &prep_files, &diffs, &prep_diff,
-            );
-            let generated_set: HashSet<String> = shard_plan.generated_files.iter().cloned().collect();
-            let mut kagami_scope =
-                KagamiDiffScope::from_changed_files(&prep_files, &generated_set, &diffs);
-            kagami_scope.review_excludes = Some(prep_diff.exclude_globs);
-            let (kagami, kagami_preflight) = analyze_diff(
-                &prep_repo,
-                &prep_target,
-                &kagami_scope,
-                &prep_kagami_cfg,
-                &prep_scip_files,
-            );
-            let gate_eval = approach_gate::evaluate_gate_for_repo(
-                &prep_repo,
-                &prep_target.base_sha,
-                &prep_target.head_sha,
-                prep_approach_mode,
-                &prep_files,
-            )?;
-            let uninit_repo_submodules = repro::detect_uninitialized_submodules(&prep_repo);
-            Ok((
-                kagami,
-                kagami_preflight,
-                kagami_scope.head_to_base,
-                gate_eval,
-                diffs,
-                shard_plan,
-                generated_set,
-                uninit_repo_submodules,
-            ))
-        })
-        .await??;
-
     // Local overlays can change under identical Git SHAs. Neither those
     // nor an unavailable graph are stable inputs to read-only review.
     let stage_cache = Arc::new(StageCache::new(
-        !opts.no_cache && opts.scip_files.is_empty() && kantei_cfg.kagami.scip_files.is_empty()
-            && kagami_preflight.diagnostic.status == "ok",
+        !opts.no_cache && !has_overlay && kagami_preflight.diagnostic.status == "ok",
     ));
     stage_diagnostics.push(kagami_preflight.diagnostic);
-    if let Some(warn_diag) = evaluate_diff_preflight_guard(
-        &shard_plan,
-        &files,
-        max_truncated_files,
-        opts.diff.allow_oversized_diff,
-    )? {
+    if let Some(warn_diag) = diff_warning {
         eprintln!("kantei preflight warning: {}", warn_diag.message);
         stage_diagnostics.push(warn_diag);
     }

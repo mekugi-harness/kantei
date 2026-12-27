@@ -39,9 +39,9 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     repo
 }
 
-fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
+fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
     let dir = repo.path();
-    let out = Command::new(env!("CARGO_BIN_EXE_kantei"))
+    Command::new(env!("CARGO_BIN_EXE_kantei"))
         .current_dir(dir)
         .env_clear()
         .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
@@ -52,7 +52,11 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
         .args(["run", "--base", "HEAD^", "--head", "HEAD", "--no-approach",
                "--format", "json", "--base-url", "http://127.0.0.1:1"])
         .args(args)
-        .output().unwrap();
+        .output().unwrap()
+}
+
+fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
+    let out = invoke(repo, args);
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
 }
@@ -283,10 +287,33 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 
 #[test]
 fn preflight_does_not_spend_critic_or_review_time() {
-    let repo = fixture(280);
+    let repo = fixture(500);
     let dir = repo.path();
+    // The independent job and graph read must both start before either
+    // finishes. A rejected diff must run neither.
+    fs::write(dir.join(".kantei.toml"), r#"
+[diff]
+max_shard_bytes = 16384
+exclude_globs = [".kantei.toml"]
+[[static_gates.checks]]
+name = "gate"
+command = 'sh "$HOME/meet" gate graph'
+"#).unwrap();
+    run_git(dir, &["commit", "-am", "configure independent gate", "--amend"]);
+    fs::write(dir.join("meet"), r#"
+touch "$HOME/$1"
+n=0
+until test -f "$HOME/$2"; do
+    n=$((n+1))
+    test "$n" -lt 300 || exit 1
+    sleep 0.01
+done
+"#).unwrap();
     // Charge a known second to the last blocking prep operation.
     fs::write(dir.join("git"), r#"#!/bin/sh
+if [ "$3 $4" = "ls-tree --full-tree" ]; then
+    sh "$HOME/meet" graph gate || exit 1
+fi
 if [ "$3 $4" = "submodule status" ]; then
     sleep 1
     touch "$HOME/prepared"
@@ -294,7 +321,13 @@ fi
 PATH="${PATH#*:}" exec git "$@"
 "#).unwrap();
     fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let report = review(&repo, &["--timeout-secs", "40"], 0);
+    let blocked = invoke(&repo, &["--max-truncated-files", "0", "--sandbox", "worktree"]);
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("truncated (limit: 0)"));
+    assert!(!dir.join("graph").exists() && !dir.join("gate").exists());
+    let report = review(&repo, &["--timeout-secs", "40", "--sandbox", "worktree"], 0);
+    assert_eq!(report["static_gates"]["status"], "passed");
+    assert_eq!(report["coverage"]["stage_diagnostics"][0]["status"], "ok");
     let prepared = dir.join("prepared").metadata().unwrap().modified().unwrap();
     assert_eq!(report["coverage"]["shards_completed"], 2);
     let mut seen = std::collections::HashSet::new();
