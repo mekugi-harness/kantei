@@ -2437,9 +2437,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let s_turn_states = Arc::clone(&shard_turn_states_arc);
         let xb_turn_state = Arc::clone(&xbound_turn_state_arc);
         let head_to_base_c = Arc::clone(&head_to_base_arc);
-        let head_sha_c = head_sha.clone();
-        let base_sha_c = base_sha.clone();
-        let repo_c = repo.clone();
         let verify_repro = opts.verify_repro;
         let repro_timeout = opts.repro_timeout;
         let sandbox = opts.sandbox;
@@ -2449,6 +2446,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
         stage23_set.spawn(async move {
 
+            let head_sha_c = &rctx.head_sha;
             let (diff_prefix, cache_key, inherited_turn_state) = match cand.origin_shard_id {
                 Some(sid) if sid < prefixes.len() => (
                     prefixes[sid].as_str(),
@@ -2671,22 +2669,34 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             }
                         };
                         let norm_cand_file = shard::normalize_repo_path(&cand.file);
-                        let proposal = ReproProposal {
-                            finding_id: format!("C-{:03}", cand_idx + 1),
-                            target_file: cand.file.clone(),
-                            target_lines: cand.lines,
-                            base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                            test_patch: parsed.test_patch.clone(),
-                        };
-                        let repo_r = repo_c.clone();
-                        let bsha = base_sha_c.clone();
-                        let hsha = head_sha_c.clone();
-                        let sb_img = sandbox_image.clone();
-                        let kagami_r = rctx.kagami.clone();
-                        let repro_budget = run_deadline
+                        let remaining_budget = || run_deadline
                             .saturating_duration_since(std::time::Instant::now())
                             .saturating_sub(Duration::from_secs(5))
                             .min(repro_timeout);
+                        let verify_patch = |test_patch, budget| {
+                            let proposal = ReproProposal {
+                                finding_id: format!("C-{:03}", cand_idx + 1),
+                                target_file: cand.file.clone(),
+                                target_lines: cand.lines,
+                                base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
+                                test_patch,
+                            };
+                            let ctx = Arc::clone(&rctx);
+                            let image = sandbox_image.clone();
+                            tokio::task::spawn_blocking(move || {
+                                repro::verify_repro(
+                                    &ctx.repo,
+                                    &ctx.base_sha,
+                                    &ctx.head_sha,
+                                    &proposal,
+                                    sandbox,
+                                    &image,
+                                    budget,
+                                    Some(&ctx.kagami),
+                                )
+                            })
+                        };
+                        let repro_budget = remaining_budget();
                         let mut outcome = if repro_budget < Duration::from_secs(5) {
                             repro::ReproOutcome {
                                 verified: false,
@@ -2698,20 +2708,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 ),
                             }
                         } else {
-                            match tokio::task::spawn_blocking(move || {
-                                repro::verify_repro(
-                                    &repo_r,
-                                    &bsha,
-                                    &hsha,
-                                    &proposal,
-                                    sandbox,
-                                    &sb_img,
-                                    repro_budget,
-                                    Some(&kagami_r),
-                                )
-                            })
-                            .await
-                            {
+                            match verify_patch(parsed.test_patch.clone(), repro_budget).await {
                                 Ok(o) => o,
                                 Err(e) => repro::ReproOutcome {
                                     verified: false,
@@ -2780,39 +2777,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 && rep_parsed.decision == "survived"
                                 && rep_parsed.proof_type == "repro_test"
                             {
-                                let repro_budget2 = run_deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .saturating_sub(Duration::from_secs(5))
-                                    .min(repro_timeout);
-                                if repro_budget2 >= Duration::from_secs(10) {
-                                    let rep_proposal = ReproProposal {
-                                        finding_id: format!("C-{:03}", cand_idx + 1),
-                                        target_file: cand.file.clone(),
-                                        target_lines: cand.lines,
-                                        base_target_file: head_to_base_c.get(&norm_cand_file).cloned(),
-                                        test_patch: rep_parsed.test_patch,
-                                    };
-                                    let repo_r2 = repo_c.clone();
-                                    let bsha2 = base_sha_c.clone();
-                                    let hsha2 = head_sha_c.clone();
-                                    let sb_img2 = sandbox_image.clone();
-                                    let kagami_r2 = rctx.kagami.clone();
-                                    if let Ok(o2) = tokio::task::spawn_blocking(move || {
-                                        repro::verify_repro(
-                                            &repo_r2,
-                                            &bsha2,
-                                            &hsha2,
-                                            &rep_proposal,
-                                            sandbox,
-                                            &sb_img2,
-                                            repro_budget2,
-                                            Some(&kagami_r2),
-                                        )
-                                    })
-                                    .await
-                                    {
-                                        outcome = o2;
-                                    }
+                                let retry_budget = remaining_budget();
+                                if retry_budget >= Duration::from_secs(10)
+                                    && let Ok(retry) = verify_patch(rep_parsed.test_patch, retry_budget).await
+                                {
+                                    outcome = retry;
                                 }
                             }
                         }
@@ -2852,9 +2821,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     ));
                 }
                 verify_reachability_trace(
-                    &repo_c,
-                    &base_sha_c,
-                    &head_sha_c,
+                    &rctx.repo,
+                    &rctx.base_sha,
+                    &rctx.head_sha,
                     &cand.channel,
                     &cand.file,
                     &parsed.evidence,

@@ -277,6 +277,53 @@ esac
 }
 
 #[test]
+fn repaired_patch_must_reproduce_on_head_but_not_base() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    write_files(dir, &[("package.json", "{}"), ("value.js", "export const value = 1;\n")]);
+    run_git(dir, &["add", "package.json", "value.js"]);
+    run_git(dir, &["commit", "-m", "working value"]);
+    fs::write(dir.join("value.js"), "export const value = 2;\n").unwrap();
+    run_git(dir, &["commit", "-am", "regress value"]);
+
+    // Pass test invocations through to Bun. Only inference is simulated.
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+if [ "$1" != "--no-env-file" ]; then
+    PATH="${PATH#*:}" exec bun "$@"
+fi
+IFS= read -r request
+case "$request" in
+  *-f0-repair*) cat "$HOME/repair";;
+  *Candidate\ \#0:*) cat "$HOME/invalid";;
+  *ACTIVE\ STAGE:\ BLOCKING*)
+    printf '%s\n' '{"type":"result","text":"{\"candidates\":[{\"file\":\"value.js\",\"lines\":[1,1],\"channel\":\"local_control_flow\",\"category\":\"logic\",\"severity\":\"high\",\"summary\":\"wrong value\",\"initial_evidence\":\"expected 1\"}]}","tool_calls":0}';;
+  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}';;
+esac
+"#).unwrap();
+    let reply = |name: &str, patch: &str| {
+        let body = serde_json::json!({"decision":"survived","proof_type":"repro_test","test_patch":patch});
+        let event = serde_json::json!({"type":"result","text":body.to_string(),"tool_calls":0});
+        fs::write(dir.join(name), format!("{event}\n")).unwrap();
+    };
+    reply("invalid", "not a patch");
+    let patch = concat!(
+        "--- /dev/null\n+++ b/value.test.js\n@@ -0,0 +1,3 @@\n",
+        "+import { test, expect } from 'bun:test';\n",
+        "+import { value } from './value.js';\n",
+        "+test('value', () => expect(value).toBe(1));\n",
+    );
+    let args = ["--sandbox", "worktree"];
+    reply("repair", patch);
+    let report = review(&repo, &args, 1);
+    assert_eq!(report["blocking_findings"][0]["proof"]["verified"], true);
+
+    reply("repair", &patch.replace("toBe(1)", "toBe(0)"));
+    let preexisting = review(&repo, &args, 0);
+    assert_eq!(preexisting["rejected_findings"][0]["rejection_reason"], "unverified_repro");
+    assert!(preexisting["rejected_findings"][0]["notes"].as_str().unwrap().contains("base"));
+}
+
+#[test]
 fn invalid_advisory_reply_keeps_the_completed_audit() {
     let repo = fixture(20);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
