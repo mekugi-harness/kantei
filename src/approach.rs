@@ -399,6 +399,10 @@ fn promote_stage_b_candidate(
     })
 }
 
+pub(crate) fn bounded_pr_context(text: &str) -> String {
+    truncate_utf8(text.trim(), MAX_PR_CONTEXT_BYTES)
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -515,7 +519,7 @@ pub fn build_context_packet(
     kagami_similar: Option<&Value>,
 ) -> ApproachContextPacket {
     let pr_intent = ApproachPrIntent {
-        pr_context: truncate_utf8(pr_context_text.trim(), MAX_PR_CONTEXT_BYTES),
+        pr_context: bounded_pr_context(pr_context_text),
         commit_subjects: git::commit_subjects(repo, base_sha, head_sha, 30),
     };
     let file_concentration = gate_eval.file_summaries.iter().take(25).cloned().collect();

@@ -83,7 +83,7 @@ enum Commands {
 struct RunArgs {
     #[command(flatten)]
     diff: DiffOptions,
-    /// Path to a JSON or Markdown file describing PR intent and scope for the Falsifier
+    /// Task and scope file in JSON or Markdown (blocking critics read up to 4 KiB)
     #[arg(long)]
     pr_context: Option<PathBuf>,
     /// Path to the JSON decision log persisting prior-round trade-offs and findings

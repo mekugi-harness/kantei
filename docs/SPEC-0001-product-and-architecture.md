@@ -58,6 +58,11 @@ Each stage runs in a fresh context with a narrow, counter-balanced mandate:
    - *Rationale:* In the 616-thread `mekugi` audit, `cross_file_contract` achieved a 69.8% valid-bug rate (6.4% noise), while missing stacked-PR context drove a large share of false positives.
 
 3. **Scoped Critic (Read-Only, Split Channels)**
+   - For a new feature, checks whether a user or agent can find it,
+     complete the intended task, tell what happened and recover from an
+     ordinary failure. Without explicit intent, relies on the interface,
+     documentation and real callers. Lost work and forced repetition
+     can be defects; interaction preferences are not.
    - Runs prioritized passes for **cross-file contracts**, **security boundaries**, and **concurrency/lifecycle** before a strictly proof-taxed local control-flow pass.
    - `0 findings` is the explicit default outcome.
    - Routes **doc/changelog/wording** checks and **simplification** ideas into separate non-blocking channels so they never dilute blocking defect verdicts.

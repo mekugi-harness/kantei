@@ -131,7 +131,12 @@ Check `diagnostic.status` and the process exit code together.
 - `--base <ref>`: Base git ref for comparison (default: repository default branch, or `HEAD` for `--staged`, `--working-tree`, and `--patch`).
 - `--head <ref>`: Head git ref for comparison (default: `HEAD`).
 - `--patch <path|->`: Apply a unified diff/patch file (or `-` to read from stdin, e.g. `mchanges amber1..amber3 | kantei run --patch -`) into an unreferenced ephemeral git commit without modifying the index or working tree. Conflicts with `--staged` and `--working-tree`. When `--base` is omitted and forward application onto `HEAD` fails on a dirty working tree, Kantei reverse-applies the patch onto an ephemeral working-tree snapshot to preserve the exact diff range and surrounding context.
-- `--pr-context <path>`: Optional JSON/Markdown file describing PR intent, intentional removals, and stacked-PR boundaries for the Falsifier.
+- `--pr-context <path>`: Optional JSON or Markdown file. Lead with the
+  user or agent task and its expected result. Name non-goals, intentional
+  removals and what belongs to a different PR in the stack. Blocking
+  critics see the first 4 KiB after trimming whitespace. The Falsifier
+  sees the full file. The Approach Challenger can shorten or omit the
+  text to fit its budget.
 - `--decision-log <path>`: Reuse one log per change across rounds.
   If each of the last three rounds reported the same file without an
   executable repro, the next review stops before inference. On

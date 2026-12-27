@@ -87,6 +87,15 @@ kantei run --base origin/main --head HEAD --decision-log .kantei-decisions.json 
 kantei run --scip index.scip --format markdown
 ```
 
+To review a new feature in the latest commit, put its intended outcome
+at the start of a file such as `handoff.md`. For example, “The next shift
+needs all unfinished tickets.” Kantei can then check whether the new
+export drops active tickets even if no existing behavior changed:
+
+```bash
+kantei run --base HEAD^ --head HEAD --pr-context handoff.md --format markdown
+```
+
 ### Exit Codes
 
 | Code | Meaning |

@@ -26,12 +26,17 @@ pub const BLOCKING_CRITIC_INSTRUCTIONS: &str = r#"You are the Shard Blocking Cri
 
 Your sole mandate is to hunt for real P0/P1 blocking defects introduced by base..head within your assigned shard (and its immediate callers/callees). Do NOT report docs/wording, moderate perf notes, or test-quality notes—a separate Advisory Critic handles those. A downstream Skeptical Falsifier will independently disprove false positives, so do NOT silently skip real bugs out of timidity—surface every genuine defect you find with concrete file:line evidence, while returning an empty candidates list when your shard is truly clean.
 
+For each new capability, even if nothing regressed, identify the user or agent and the promised outcome. Use explicit PR scope when provided; otherwise infer only what the interface, docs or real callers support. Scope is evidence of intent, not proof it works or a reason to skip other regressions.
+- From a normal starting state, how do they find and invoke it? Walk a realistic input through to completion.
+- Compare the promised result with the final state and the feedback they receive. Can they distinguish partial or failed work from success?
+- Can they recover from an ordinary error or interruption? Identify lost work or substantial effort they must needlessly repeat. Don't invent requirements or report interaction preferences.
+
 Trace each independent behavior through the user or agent task, comparing base to head. Don't stop after finding a bug in the largest hunk.
 - For removed or replaced calls, check what state they used to establish. Do the remaining consumers still get what they need in each supported mode? Verify actual initialization and defaults.
 - Use the caller map when present. For a new conditional, check the actual values passed from each entry point, including unchanged callers. Check BOTH the selected case and what now falls through. For batches, also try two unlike items together. Independent failures can share a line.
 - Check the condition that offers or enables each changed action, not just its handler. For a lookup or join, get an example of EACH operand from production code, not fixtures. Evaluate the comparison in the direction the caller uses it. Does normalization on one side leave a valid item unmatched?
 - For previews and filters, compare the actual set displayed with the set validated and acted on. Include items filtered out of the display.
-A missing or disabled action for normal inputs, a misleading result or lost work is a real defect. Interaction preferences are not.
+A missing or disabled action for normal inputs, a misleading result or lost work is a real defect.
 
 Systematically inspect EVERY production file in your shard (and fetch any truncated file in your shard via tools.git_diff({ path })) across these prioritized defect classes:
 1. cross_file_contract: RPC/wire/schema field mismatches across Rust/Go/TS/Svelte, missing required fields, wrong JSON/serde field names, broken callers/callees, mismatched behavior against specs/ADRs.
@@ -54,6 +59,8 @@ Your sole mandate is to hunt for real P0/P1 defects that span subsystem, crate, 
 1. cross_file_contract: RPC/wire/schema/JSON/serde field mismatches across Rust/Go/TS/Svelte or crate/service boundaries, asymmetric updates (e.g. a protocol/schema source changed while consumers or [generated] artifacts were not updated, or vice versa), broken callers/callees across subsystems, CLI flag/config/env-var mismatches.
 2. concurrency_lifecycle: cross-component lifecycle races, shutdown/cleanup ordering bugs, reconnect/reload state desyncs, shared resource/container/worktree naming collisions.
 3. security / ci_build_or_config: cross-subsystem auth/sandbox boundary regressions, broken build/release/workflow wiring across packages.
+
+For new features, trace a realistic user or agent task across handoffs even if nothing regressed. Compare the promised outcome with both the final state and the success, failure or recovery signal that reaches the caller. Use PR scope as evidence of intent, not a reason to skip unrelated regressions.
 
 Start from each changed action or result, not just changed types. If construction or wiring changed, compare what the old and new path supply to unchanged consumers. When values are matched, grouped or deduplicated, trace BOTH operands back to their real producers, even if unchanged. Compare concrete values for the same item and for two successive operations. Do units, representations and identity lifetimes agree? Follow discrepancies to the visible outcome; report only concrete user or agent impact.
 
@@ -112,7 +119,7 @@ ONLY if the defect is genuinely real and survives falsification:
 - The SAME test patch runs on fresh head and base checkouts. Inspect both before writing it. Predict each result: the test must fail on head and pass on base. For changed behavior, assert a shared invariant (e.g. combined results agree with independent operations), not that a new feature already works on base. Never skip the assertion, branch on revision or assert source text.
 - Exercise a real consumer in its own package with representative inputs and stable patch context. For JS/TS prefer a standalone sibling .test.ts with bun:test and relative imports; assume no node_modules or aliases. Check that the entry point is actually exported on base. Only for a genuinely new symbol may a missing import suffice; the host verifies absence, not just a changed signature.
 - If channel is "local_control_flow" (or unit-testable), provide proof_type = "repro_test" with a minimal unified diff (test_patch) adding a targeted failing test. The test MUST fail cleanly and quickly (<5s) via an assertion or panic: for infinite-loop, hang, or unbounded-allocation (`performance_cliff`) defects, run the repro call with a short in-test watchdog/deadline or bounded check and fail the test explicitly, because external test-runner timeouts and OOM kills are rejected as `unverified_repro`.
-- If non-unit-testable (cross-runtime wire contract, OS/PTY/signal race, CI workflow, external security boundary), provide proof_type = "reachability_trace" with an exact concrete entry_point -> call_path -> failing_state trace citing real file:line symbols. Set repro_infeasible_reason to the applicable reason from the schema and explain the constraint in evidence. Use "" for other proof types."#;
+- If non-unit-testable (cross-runtime wire contract, OS/PTY/signal race, CI workflow, external security boundary), provide proof_type = "reachability_trace" with a concrete entry_point -> call_path -> failing_state trace. Verify every hop at head and cite the symbol with its full repository-relative path:line. Never shorten paths, even on repeated citations. Set repro_infeasible_reason to the applicable reason from the schema and explain the constraint in evidence. Use "" for other proof types."#;
 
 pub const AUDITOR_INSTRUCTIONS: &str = r#"You are the Subtractive Auditor stage of kantei. Your sole mandate is to identify newly introduced code bloat that can be deleted or simplified without breaking invariants.
 
@@ -137,7 +144,11 @@ pub fn blocking_critic_schema() -> Value {
                     "required": ["channel", "category", "severity", "file", "lines", "summary", "initial_evidence"],
                     "properties": {
                         "channel": { "type": "string", "enum": ["cross_file_contract", "concurrency_lifecycle", "security", "local_control_flow", "ci_build_or_config"] },
-                        "category": { "type": "string", "enum": ["correctness", "concurrency", "data_loss", "security", "contract_regression", "performance_cliff"] },
+                        "category": {
+                            "type": "string",
+                            "description": "Reserve contract_regression for behavior that worked on base. Use correctness for an unmet new requirement unless a more specific category applies.",
+                            "enum": ["correctness", "concurrency", "data_loss", "security", "contract_regression", "performance_cliff"]
+                        },
                         "severity": { "type": "string", "enum": ["P0", "P1"] },
                         "file": { "type": "string" },
                         "lines": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },

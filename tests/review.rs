@@ -55,7 +55,8 @@ fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
 #[test]
 fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     let repo = fixture(80);
-    fs::write(repo.path().join("scope.md"), "Retain legacy batch semantics").unwrap();
+    let intent = "Retain legacy batch semantics";
+    fs::write(repo.path().join("scope.md"), intent).unwrap();
     let report = review(&repo, &["--pr-context", "scope.md"], 0);
     assert_eq!(report["coverage"]["shards_completed"], 1);
     let mut inputs = std::collections::BTreeMap::new();
@@ -73,13 +74,20 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
         inputs.insert(role.to_owned(), input.to_owned());
     }
     assert_eq!(inputs.len(), 3);
-    let common = &inputs["BLOCKING"];
-    assert!(common.contains("EXPECTED_RESULT_79"));
-    // This caller is unchanged, so it can only arrive through graph evidence.
-    assert!(common.contains("driver.rs"));
-    assert!(!common.contains("Retain legacy batch semantics"));
-    assert!(inputs["ADVISORY"].starts_with(common));
-    assert!(inputs["AUDITOR"].starts_with(common));
+    let blocking = &inputs["BLOCKING"];
+    assert!(blocking.contains(intent));
+    for role in ["ADVISORY", "AUDITOR"] {
+        assert!(!inputs[role].contains(intent));
+        let shared: String = blocking.chars().zip(inputs[role].chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch)
+            .collect();
+        assert!(shared.contains("EXPECTED_RESULT_79"));
+        // This unchanged caller can only arrive through graph evidence.
+        assert!(shared.contains("driver.rs"));
+        // The shared prefix must reach the auditor schema, not just the diff.
+        assert!(shared.contains("estimated_loc_saved"));
+    }
 }
 
 #[test]
@@ -108,12 +116,16 @@ fn repeated_reports_stop_before_inference_but_not_after_a_gap_or_repro() {
 }
 
 #[test]
-fn critic_turn_limits_reach_the_right_sidecars() {
+fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
     for (args, shard, cross) in [
         (vec![], 24, 36),
-        (vec!["--max-critic-steps", "4", "--max-xbound-steps", "2"], 4, 2),
+        (vec!["--pr-context", "scope.md", "--max-critic-steps", "4", "--max-xbound-steps", "2"], 4, 2),
     ] {
         let repo = fixture(280);
+        // 4095 bytes fit. Keeping the next character would exceed 4 KiB.
+        let prefix = "例".repeat(1365);
+        let scope = format!("{prefix}外");
+        fs::write(repo.path().join("scope.md"), &scope).unwrap();
         let report = review(&repo, &args, 0);
         assert_eq!(report["coverage"]["shards_completed"], 2);
         let mut critics = Vec::new();
@@ -131,6 +143,8 @@ fn critic_turn_limits_reach_the_right_sidecars() {
                 continue;
             };
             assert_eq!(req["max_steps"], expected);
+            assert_eq!(role.contains(&prefix), args.contains(&"--pr-context"));
+            assert!(!role.contains(&scope));
             critics.push(expected);
         }
         assert_eq!(critics.len(), 3);

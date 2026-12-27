@@ -42,11 +42,16 @@ Borrowing directly from `codex-setup-ab/judge-boundary.ts`:
 
 ## 3. Context Partitioning & Information Asymmetry
 
-Each stage sees only the inputs required for its mandate. Deliberate asymmetry prevents the Critic from rationalizing away real bugs via PR prose while giving the Falsifier the exact evidence needed to kill false positives.
+Scoped Critics inspect the `base..head` diff, bounded source reads and
+`kagami` evidence (callers, callees and cross-language bridges). Only
+the blocking critics also get a bounded excerpt of `--pr-context`.
+It tells them what a new feature should accomplish, not whether it works.
+The Falsifier checks each candidate against the full scope and prior
+decisions.
 
 | Stage | Inputs Visible | Explicitly Blinded To | Mandate |
 | --- | --- | --- | --- |
-| **Scoped Critic** | `base..head` unified diff, bounded source reads, `kagami blast-radius --format json` (callers, callees, `WireContract`/`ExecTarget`/`EnvKey` bridges) | `--pr-context` narrative, `--decision-log`, other channels' draft findings | Emit candidate defects per channel; `0 findings` is the explicit default. |
+| **Scoped Critic** | Diff, graph, task | Decisions, peer drafts | Candidates |
 | **Skeptical Falsifier** | `base..head` diff, `kagami blast-radius --format json`, `--pr-context` (intent, non-goals, intentional deprecations, stacked-PR boundaries), `--decision-log`, **one candidate finding at a time** | Critic chain-of-thought, Critic model identity, other candidate findings in the same round | Disprove the candidate first; only if falsification fails, produce a concrete `repro_test` or `reachability_trace`. |
 | **Subtractive Auditor** | `base..head` diff, `kagami dead --format json`, `kagami similar --format json`, `diff_metrics` | Critic candidate findings, Falsifier verdicts | Identify deletable/simplifiable code (`bloat_candidates`) with `estimated_loc_saved`. |
 
@@ -168,7 +173,11 @@ Before locking v0.1 defaults or shipping prompt changes, run an offline calibrat
 
 1. **Single-prompt Critic + Self-Check:** Rejected because a single context cannot reliably falsify its own framing; it collapses into polite restatement of the original finding.
 2. **3+ Model Debate / Majority-Vote Panel:** Rejected due to 3x–5x token cost, high latency, and well-documented sycophantic convergence toward *"add a defensive check just in case."*
-3. **Passing `--pr-context` and `--decision-log` to the Critic:** Rejected because author prose anchors the Critic and suppresses legitimate contract regressions; keeping the Critic blind to PR intent and placing scope/history filtering in the Falsifier preserves recall while eliminating noise.
+3. **Withholding all intent from the Critic:** A new feature can return
+   a plausible but incomplete result without breaking existing callers.
+   The Critic needs the intended task to spot that omission. It must
+   still check for regressions outside the author's description. Prior
+   decisions stay out of the Critic to avoid biasing that search.
 4. **Coupling routing to a single local CLI (`claude` or `codex`):** Rejected because `codex` is not installed on the `netcup` host `PATH` and cross-family routing requires clean, auditable per-stage provider adapters.
 
 ## 8. Concrete Invariants
