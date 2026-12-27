@@ -350,7 +350,7 @@ struct StagePromptPlan {
     cache_key: String,
     user_input: String,
     thinking_effort: String,
-    defer_after_stage1a: bool,
+    shares_shard_prefix: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,7 +432,7 @@ fn build_auxiliary_prompt_plans(
             // Match Shard 0's reasoning effort when sharing its prompt cache key: OpenAI/Codex
             // bakes reasoning.effort into the system preamble, so mismatched effort busts KV cache.
             thinking_effort: critic_effort.to_string(),
-            defer_after_stage1a: true,
+            shares_shard_prefix: true,
         }
     } else {
         StagePromptPlan {
@@ -442,7 +442,7 @@ fn build_auxiliary_prompt_plans(
                 prompts::ADVISORY_CRITIC_INSTRUCTIONS
             ),
             thinking_effort: critic_effort.to_string(),
-            defer_after_stage1a: false,
+            shares_shard_prefix: false,
         }
     };
 
@@ -459,7 +459,7 @@ fn build_auxiliary_prompt_plans(
                 ),
             },
             thinking_effort: auditor_effort.to_string(),
-            defer_after_stage1a: true,
+            shares_shard_prefix: true,
         }
     } else {
         StagePromptPlan {
@@ -469,7 +469,7 @@ fn build_auxiliary_prompt_plans(
                 prompts::AUDITOR_INSTRUCTIONS
             ),
             thinking_effort: auditor_effort.to_string(),
-            defer_after_stage1a: false,
+            shares_shard_prefix: false,
         }
     };
 
@@ -1168,18 +1168,26 @@ struct AuxiliaryStages {
     read_ctx: Arc<RepoReadContext>,
     llm_sem: Arc<Semaphore>,
     deadline: std::time::Instant,
+    prefix_ready: tokio::sync::watch::Receiver<Option<String>>,
 }
 
 impl AuxiliaryStages {
     async fn run<T: serde::de::DeserializeOwned>(
-        self,
+        mut self,
         stage: &str,
         model: String,
         plan: StagePromptPlan,
-        initial_turn_state: Option<String>,
         max_steps: usize,
         enable_code_mode: bool,
     ) -> Result<Option<T>> {
+        // A checkpoint hit, early error or provider without a routing
+        // hint closes the channel. Never reserve a slot while waiting.
+        let initial_turn_state = if plan.shares_shard_prefix {
+            let _ = self.prefix_ready.changed().await;
+            self.prefix_ready.borrow().clone()
+        } else {
+            None
+        };
         let Some((_permit, timeout_ms)) = runner::acquire_stage_slot(
             &self.llm_sem, self.deadline, Duration::from_secs(5),
         ).await? else {
@@ -1194,6 +1202,7 @@ impl AuxiliaryStages {
             max_steps,
             timeout_ms,
             initial_turn_state,
+            prefix_ready: None,
         };
         let output = runner::run_stage(
             &cfg,
@@ -1799,8 +1808,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         &routing.auditor_effort,
         (routing.backend == Backend::Openai.as_str()).then_some(blocking_schema_str.as_str()),
     );
-    let defer_adv_after_stage1a = advisory_plan.defer_after_stage1a;
-    let defer_aud_after_stage1a = auditor_plan.defer_after_stage1a;
+    // Only the sole OpenAI shard can pass a routing hint to the
+    // auxiliary stages. Keep it local to this provider attempt.
+    let (tx, prefix_ready) = tokio::sync::watch::channel(None);
+    let mut shard_ready = (shards_total == 1 && auth.backend() == Backend::Openai).then_some(tx);
 
     // Each backend attempt gets its full budget after preflight and prompt prep.
     let (critic_deadline, run_deadline) = compute_stage_deadlines(
@@ -1828,6 +1839,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let head_sha = head_sha.clone();
             let pr_ctx = pr_context_text.clone();
             let ckey = format!("kantei-{head_sha}-s{shard_id}");
+            let ready = shard_ready.take();
             let input = shared_input.take().unwrap_or_else(|| {
                 single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
             });
@@ -1871,6 +1883,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: effort,
                     max_steps: effective_max_critic_steps,
                     timeout_ms: rem_ms,
+                    prefix_ready: ready,
                     initial_turn_state: None,
                 };
                 let res = runner::run_stage(
@@ -2052,6 +2065,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: effort,
                     max_steps,
                     timeout_ms: rem_ms,
+                    prefix_ready: None,
                     initial_turn_state: None,
                 };
                 (
@@ -2143,14 +2157,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         read_ctx: Arc::clone(&read_ctx),
         llm_sem: Arc::clone(&llm_sem),
         deadline: run_deadline,
+        prefix_ready,
     };
-    let make_advisory_fut = {
+    let advisory_fut = {
         let auxiliary = auxiliary.clone();
         let model = model.clone();
-        move |initial_turn_state| async move {
+        async move {
             let ctx = Arc::clone(&auxiliary.read_ctx);
             let Some(parsed) = auxiliary.run::<AdvisoryCriticResponse>(
-                "advisory_critic", model, advisory_plan, initial_turn_state, 6, true,
+                "advisory_critic", model, advisory_plan, 6, true,
             ).await? else {
                 return Ok(None);
             };
@@ -2173,11 +2188,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             }))
         }
     };
-    let make_auditor_fut = {
+    let auditor_fut = {
         let model = auditor_model.clone();
-        move |initial_turn_state| async move {
+        async move {
             let Some(parsed) = auxiliary.run::<AuditorResponse>(
-                "subtractive_auditor", model, auditor_plan, initial_turn_state, 2, false,
+                "subtractive_auditor", model, auditor_plan, 2, false,
             ).await? else {
                 return Ok(None);
             };
@@ -2269,41 +2284,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let approach_handle = tokio::spawn(approach_fut);
 
-    // Only stages sharing shard 0 wait for its turn state. The auditor
-    // can share only when advisory also shares (one production shard).
-    let (adv_handle, aud_handle, s1a, s1b) = if defer_adv_after_stage1a {
-        let s1b_handle = tokio::spawn(stage1b_fut);
-        let (s1a, aud_handle) = if defer_aud_after_stage1a {
-            let s1a = stage1a_fut.await;
-            let state = s1a.shard_turn_states.get(&0).cloned();
-            (s1a, tokio::spawn(make_auditor_fut(state)))
-        } else {
-            let aud_handle = tokio::spawn(make_auditor_fut(None));
-            (stage1a_fut.await, aud_handle)
-        };
-        let state = s1a.shard_turn_states.get(&0).cloned();
-        let adv_handle = tokio::spawn(make_advisory_fut(state));
-        let s1b = match s1b_handle.await {
-            Ok(v) => v,
-            Err(e) => Stage1bOutcome {
-                candidates: Vec::new(),
-                had_stage_error: true,
-                budget_exhausted_only: false,
-                diagnostics: vec![StageDiagnostic::new(
-                    "xbound_critic",
-                    "error",
-                    format!("xbound task join error: {e}"),
-                )],
-                turn_state: None,
-            },
-        };
-        (adv_handle, aud_handle, s1a, s1b)
-    } else {
-        let adv_handle = tokio::spawn(make_advisory_fut(None));
-        let aud_handle = tokio::spawn(make_auditor_fut(None));
-        let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
-        (adv_handle, aud_handle, s1a, s1b)
-    };
+    let adv_handle = tokio::spawn(advisory_fut);
+    let aud_handle = tokio::spawn(auditor_fut);
+    let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
 
     if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
         let fb = fallback_backend.take().unwrap();
@@ -2341,6 +2324,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             "warning",
                             msg,
                         ));
+                        let _ = tokio::join!(adv_handle, aud_handle, approach_handle);
                         continue;
                     }
                     Err(err) => {
@@ -2526,6 +2510,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     thinking_effort: f_effort.clone(),
                     max_steps: max_f_steps,
                     timeout_ms: rem_ms,
+                    prefix_ready: None,
                     initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
@@ -2740,6 +2725,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                 thinking_effort: f_effort.clone(),
                                 max_steps: 4,
                                 timeout_ms: repair_rem_ms.min(60_000),
+                                prefix_ready: None,
                                 initial_turn_state: out.turn_state.clone(),
                             };
                             let failure_summary = outcome
@@ -3292,8 +3278,8 @@ mod tests {
         assert_eq!(aud.cache_key, "kantei-deadbeef-s0");
         assert_eq!(adv.thinking_effort, "xhigh");
         assert_eq!(aud.thinking_effort, "xhigh");
-        assert!(adv.defer_after_stage1a);
-        assert!(aud.defer_after_stage1a);
+        assert!(adv.shares_shard_prefix);
+        assert!(aud.shares_shard_prefix);
 
         let expected_prefix = format!("{shard0_prefix}\n\n=== STAGE ROLE ===\n");
         assert!(adv.user_input.starts_with(&expected_prefix));
@@ -3337,8 +3323,8 @@ mod tests {
         assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
         assert_eq!(adv.thinking_effort, "xhigh");
         assert_eq!(aud.thinking_effort, "xhigh");
-        assert!(!adv.defer_after_stage1a);
-        assert!(!aud.defer_after_stage1a);
+        assert!(!adv.shares_shard_prefix);
+        assert!(!aud.shares_shard_prefix);
         assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
         assert!(!adv.user_input.contains("kagami doc health diagnostics (deterministic Markdown"));
         assert!(aud.user_input.contains("COMBINED_AUDITOR_DIFF"));
@@ -3370,10 +3356,10 @@ mod tests {
         );
         assert!(blocking.is_none());
         assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
-        assert!(adv.defer_after_stage1a);
+        assert!(adv.shares_shard_prefix);
         assert_eq!(aud.cache_key, "kantei-deadbeef-auditor");
         assert_eq!(aud.thinking_effort, "medium");
-        assert!(!aud.defer_after_stage1a);
+        assert!(!aud.shares_shard_prefix);
         assert!(aud.user_input.contains("FULL_AUDITOR_PREVIEW"));
 
         // Truncated 1-shard prod diff: auditor keeps standalone 80 KiB preview so hunks are not lost
@@ -3399,10 +3385,10 @@ mod tests {
         );
         assert!(blocking.is_none());
         assert_eq!(adv_trunc.cache_key, "kantei-deadbeef-s0");
-        assert!(adv_trunc.defer_after_stage1a);
+        assert!(adv_trunc.shares_shard_prefix);
         assert_eq!(aud_trunc.cache_key, "kantei-deadbeef-auditor");
         assert_eq!(aud_trunc.thinking_effort, "xhigh");
-        assert!(!aud_trunc.defer_after_stage1a);
+        assert!(!aud_trunc.shares_shard_prefix);
         assert!(aud_trunc.user_input.contains("FULL_AUDITOR_PREVIEW"));
     }
 

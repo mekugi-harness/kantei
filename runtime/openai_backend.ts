@@ -32,6 +32,7 @@ export async function runOpenAIBackend(
   let calls = 0;
   let step = 0;
   let budgetExhausted = false;
+  let prefixReady = false;
 
   const execTool = tool({
     name: 'exec',
@@ -89,7 +90,17 @@ export async function runOpenAIBackend(
         },
       });
       for await (const event of result) {
-        if (event.type === 'raw_model_stream_event' && event.data.type === 'response_done') {
+        if (event.type !== 'raw_model_stream_event') continue;
+        // Once decoding starts, peers can reuse the prefix and routing
+        // hint without waiting for the rest of this reviewer's tool loop.
+        if (!prefixReady && (
+          (event.data.type === 'model' && event.data.event?.type === 'response.output_item.added') ||
+          event.data.type === 'output_text_delta' || event.data.type === 'response_done'
+        )) {
+          prefixReady = true;
+          ctx.emit({ type: 'prefix_ready', turn_state: getTurnState() || undefined });
+        }
+        if (event.data.type === 'response_done') {
           ctx.emit({ type: 'usage', step, usage: event.data.response.usage });
         }
       }

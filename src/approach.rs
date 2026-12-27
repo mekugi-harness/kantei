@@ -995,6 +995,7 @@ async fn run_approach_inner(
             thinking_effort: thinking_effort.to_string(),
             max_steps: budget.stage_a_max_steps,
             timeout_ms: remaining.min(stage_timeout_ms),
+            prefix_ready: None,
             initial_turn_state: None,
         };
         runner::run_stage(
@@ -1042,6 +1043,7 @@ async fn run_approach_inner(
             thinking_effort: thinking_effort.to_string(),
             max_steps: budget.stage_b_max_steps,
             timeout_ms: remaining.min(stage_timeout_ms),
+            prefix_ready: None,
             initial_turn_state: None,
         };
         let rctx = Arc::clone(&read_ctx);

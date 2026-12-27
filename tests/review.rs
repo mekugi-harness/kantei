@@ -98,6 +98,37 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
 }
 
 #[test]
+fn auxiliary_calls_start_on_the_warm_prefix_not_the_final_verdict() {
+    let repo = fixture(8);
+    // Make the critic wait for both peers. Neither can get the routing
+    // hint from the final result, and no success depends on wall time.
+    fs::write(repo.path().join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *'"initial_turn_state":"first-turn"'*)
+    case "$request" in
+      *'"allow_tool_calls":true'*) touch "$HOME/advisory";;
+      *'"allow_tool_calls":false'*) touch "$HOME/auditor";;
+      *) exit 1;;
+    esac;;
+  *)
+    echo '{"type":"prefix_ready","turn_state":"first-turn"}'
+    count=0
+    until test -f "$HOME/advisory" && test -f "$HOME/auditor"; do
+        count=$((count + 1))
+        test "$count" -lt 300 || exit 1
+        sleep 0.01
+    done;;
+esac
+printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
+"#).unwrap();
+    let report = review(&repo, &[], 0);
+    assert_eq!(report["usage"]["stage_calls"], 3);
+    assert!(repo.path().join("advisory").is_file());
+    assert!(repo.path().join("auditor").is_file());
+}
+
+#[test]
 fn repeated_reports_stop_before_inference_but_not_after_a_gap_or_repro() {
     let repo = fixture(20);
     let path = repo.path().join("log.json");

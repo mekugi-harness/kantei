@@ -26,6 +26,7 @@ pub struct StageConfig {
     pub max_steps: usize,
     pub timeout_ms: u64,
     pub initial_turn_state: Option<String>,
+    pub prefix_ready: Option<tokio::sync::watch::Sender<Option<String>>>,
 }
 
 // The report owns these counters, not the stage futures. A deadline can
@@ -130,6 +131,7 @@ struct StartPayload {
 #[serde(tag = "type")]
 enum RuntimeEvent {
     #[serde(rename = "tool")] Tool { id: u64, name: String, args: Value },
+    #[serde(rename = "prefix_ready")] PrefixReady { turn_state: Option<String> },
     #[serde(rename = "usage")] Usage { usage: Value, #[serde(default)] cumulative: bool },
     #[serde(rename = "result")] Result {
         text: String,
@@ -338,6 +340,7 @@ pub async fn run_stage(
     let mut final_text: Option<String> = None;
     let mut budget_exhausted = false;
     let mut turn_state: Option<String> = None;
+    let mut prefix_ready = cfg.prefix_ready.as_ref();
     let timeout = Duration::from_millis(cfg.timeout_ms.max(1_000));
     let loop_res = tokio::time::timeout(timeout, async {
         while let Some(line) = reader.next_line().await? {
@@ -357,6 +360,11 @@ pub async fn run_stage(
                             let _ = tx_clone.send(line + "\n");
                         }
                     });
+                }
+                RuntimeEvent::PrefixReady { turn_state } => {
+                    if let Some(tx) = prefix_ready.take() {
+                        let _ = tx.send(turn_state.filter(|s| !s.is_empty()));
+                    }
                 }
                 RuntimeEvent::Usage { usage: u, cumulative } => {
                     let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
@@ -390,6 +398,9 @@ pub async fn run_stage(
                     calls[call].1.interrupted_calls = 0;
                     budget_exhausted = exhausted;
                     turn_state = ts.filter(|s| !s.is_empty());
+                    if let Some(tx) = prefix_ready.take() {
+                        let _ = tx.send(turn_state.clone());
+                    }
                     final_text = Some(text);
                     break;
                 }
@@ -571,6 +582,7 @@ mod tests {
             thinking_effort: "xhigh".to_string(),
             max_steps: 12,
             timeout_ms: 60_000,
+            prefix_ready: None,
             initial_turn_state: Some("ts-1".to_string()),
         };
         let openai_json = serde_json::to_value(build_runtime_provider_config(&openai_cfg)).unwrap();
@@ -594,6 +606,7 @@ mod tests {
             thinking_effort: "high".to_string(),
             max_steps: 12,
             timeout_ms: 60_000,
+            prefix_ready: None,
             initial_turn_state: Some("should-not-forward".to_string()),
         };
         let claude_json = serde_json::to_value(build_runtime_provider_config(&claude_cfg)).unwrap();
