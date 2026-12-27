@@ -87,22 +87,36 @@ impl TargetOptions {
                 let base_sha = resolve_ref("base", explicit_base)?;
                 let head_sha =
                     git::apply_patch_to_commit(&self.repo, &base_sha, &patch_bytes, false)
-                        .map_err(|e| PreflightError(format!("apply patch onto {explicit_base}: {e}")))?;
-                (explicit_base.clone(), base_sha, "PATCH".to_string(), head_sha)
+                        .map_err(|e| {
+                            PreflightError(format!("apply patch onto {explicit_base}: {e}"))
+                        })?;
+                (
+                    explicit_base.clone(),
+                    base_sha,
+                    "PATCH".to_string(),
+                    head_sha,
+                )
             } else {
                 let head_commit = resolve_ref("base", "HEAD")?;
                 match git::apply_patch_to_commit(&self.repo, &head_commit, &patch_bytes, false) {
-                    Ok(patched_sha) => {
-                        ("HEAD".to_string(), head_commit, "PATCH".to_string(), patched_sha)
-                    }
+                    Ok(patched_sha) => (
+                        "HEAD".to_string(),
+                        head_commit,
+                        "PATCH".to_string(),
+                        patched_sha,
+                    ),
                     Err(forward_err) => {
                         let wt_sha = git::materialize_ephemeral_commit(
                             &self.repo,
                             EphemeralHeadMode::WorkingTree,
                         )?;
                         if wt_sha != head_commit {
-                            match git::apply_patch_to_commit(&self.repo, &wt_sha, &patch_bytes, true)
-                            {
+                            match git::apply_patch_to_commit(
+                                &self.repo,
+                                &wt_sha,
+                                &patch_bytes,
+                                true,
+                            ) {
                                 Ok(reverse_base_sha) => (
                                     "PATCH_BASE".to_string(),
                                     reverse_base_sha,

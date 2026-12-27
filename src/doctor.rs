@@ -26,7 +26,12 @@ pub fn compute_doctor_ok(checks: &[DoctorCheck], backend: Option<Backend>) -> bo
         Some(_) => checks.iter().all(|c| c.passed),
         None => checks
             .iter()
-            .filter(|c| !matches!(c.name.as_str(), "auth_openai" | "claude_bin" | "auth_claude"))
+            .filter(|c| {
+                !matches!(
+                    c.name.as_str(),
+                    "auth_openai" | "claude_bin" | "auth_claude"
+                )
+            })
             .all(|c| c.passed),
     }
 }
@@ -109,7 +114,9 @@ pub fn run_doctor(
         checks.push(DoctorCheck {
             name: "togi".to_string(),
             passed: found.is_ok(),
-            remediation: found.is_err().then(|| togi::INSTALL_REMEDIATION.to_string()),
+            remediation: found
+                .is_err()
+                .then(|| togi::INSTALL_REMEDIATION.to_string()),
             detail: found.unwrap_or_else(|err| format!("{err:#}")),
         });
     }
@@ -219,7 +226,10 @@ fn sanitize_url_for_display(url: &str) -> String {
             Some((a, p)) => (a, format!("/{p}")),
             None => (rest, String::new()),
         };
-        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
         return format!("{scheme}://{host_port}{path}");
     }
     without_query.to_string()
@@ -234,9 +244,7 @@ fn check_auth_openai(profile: Option<&str>) -> DoctorCheck {
         }) => {
             let source = if let Some(name) = profile {
                 format!("~/.codex/{name}.config.toml")
-            } else if !auth_account_id.is_empty()
-                || base_url == auth::DEFAULT_CHATGPT_BASE_URL
-            {
+            } else if !auth_account_id.is_empty() || base_url == auth::DEFAULT_CHATGPT_BASE_URL {
                 "~/.codex/auth.json (OAuth)".to_string()
             } else if std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
                 "OPENAI_API_KEY env".to_string()
@@ -258,7 +266,9 @@ fn check_auth_openai(profile: Option<&str>) -> DoctorCheck {
             passed: false,
             detail: e.to_string(),
             remediation: Some(match profile {
-                Some(name) => format!("Check ~/.codex/{name}.config.toml credentials and provider settings"),
+                Some(name) => {
+                    format!("Check ~/.codex/{name}.config.toml credentials and provider settings")
+                }
                 None => "Run 'codex login' or export OPENAI_API_KEY".to_string(),
             }),
         },
@@ -380,9 +390,7 @@ fn check_auth_claude(exe: Option<&Path>, profile: Option<&str>) -> DoctorCheck {
 
 fn check_docker() -> DoctorCheck {
     let ver = match Command::new("docker").arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         Ok(out) => {
             return DoctorCheck {
                 name: "docker".to_string(),
@@ -477,7 +485,9 @@ mod tests {
     fn test_parse_bun_version_threshold() {
         assert!(bun_version_supported(parse_bun_version("1.2.0").unwrap()));
         assert!(bun_version_supported(parse_bun_version("1.4.5").unwrap()));
-        assert!(bun_version_supported(parse_bun_version("v1.3.1-canary.2").unwrap()));
+        assert!(bun_version_supported(
+            parse_bun_version("v1.3.1-canary.2").unwrap()
+        ));
         assert!(!bun_version_supported(parse_bun_version("1.1.9").unwrap()));
         assert!(!bun_version_supported(parse_bun_version("0.9.5").unwrap()));
         assert!(parse_bun_version("not-a-version").is_none());
@@ -539,7 +549,10 @@ mod tests {
             mk_check("bun", true),
             mk_check("auth_openai", false),
         ];
-        assert!(!compute_doctor_ok(&explicit_openai_fail, Some(Backend::Openai)));
+        assert!(!compute_doctor_ok(
+            &explicit_openai_fail,
+            Some(Backend::Openai)
+        ));
 
         // Explicit --backend claude requires both claude_bin and auth_claude
         let explicit_claude_partial = vec![
@@ -548,7 +561,10 @@ mod tests {
             mk_check("claude_bin", true),
             mk_check("auth_claude", false),
         ];
-        assert!(!compute_doctor_ok(&explicit_claude_partial, Some(Backend::Claude)));
+        assert!(!compute_doctor_ok(
+            &explicit_claude_partial,
+            Some(Backend::Claude)
+        ));
     }
 
     #[test]
@@ -568,7 +584,11 @@ mod tests {
         assert!(decoded.checks.iter().any(|c| c.name == "chromium_binary"));
         assert!(decoded.checks.iter().any(|c| c.name == "chromium_libs"));
         assert!(decoded.checks.iter().any(|c| c.name == "chromium_launch"));
-        for secret_var in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        for secret_var in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ] {
             if let Ok(key) = std::env::var(secret_var)
                 && !key.trim().is_empty()
             {

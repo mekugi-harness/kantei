@@ -40,15 +40,25 @@ pub fn resolve_approach_budget(
 ) -> ApproachBudget {
     let stage_a_max_steps = cfg
         .approach_stage_a_steps
-        .unwrap_or_else(|| DEFAULT_APPROACH_STAGE_A_STEPS.max(effective_critic_steps / 2).min(24))
+        .unwrap_or_else(|| {
+            DEFAULT_APPROACH_STAGE_A_STEPS
+                .max(effective_critic_steps / 2)
+                .min(24)
+        })
         .max(1);
     let stage_b_max_steps = cfg
         .approach_stage_b_steps
-        .unwrap_or_else(|| DEFAULT_APPROACH_STAGE_B_STEPS.max(effective_falsifier_steps).min(28))
+        .unwrap_or_else(|| {
+            DEFAULT_APPROACH_STAGE_B_STEPS
+                .max(effective_falsifier_steps)
+                .min(28)
+        })
         .max(1);
     let total_cap_secs = cfg
         .approach_total_timeout_secs
-        .unwrap_or_else(|| DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS.max((effective_timeout_secs * 2) / 3))
+        .unwrap_or_else(|| {
+            DEFAULT_APPROACH_TOTAL_TIMEOUT_SECS.max((effective_timeout_secs * 2) / 3)
+        })
         .min(effective_timeout_secs.max(30))
         .max(15);
     let stage_timeout_secs = cfg
@@ -118,7 +128,11 @@ impl DeadScaffoldingSummary {
                 let Some(e) = entry.as_object() else {
                     continue;
                 };
-                let file = e.get("file").and_then(Value::as_str).unwrap_or("").to_string();
+                let file = e
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let symbol = e
                     .get("symbol")
                     .and_then(Value::as_str)
@@ -367,14 +381,20 @@ fn promote_stage_b_candidate(
         };
         return Err(reason);
     }
-    let est = stage_b.refined_reduction.unwrap_or(cand.estimated_reduction);
+    let est = stage_b
+        .refined_reduction
+        .unwrap_or(cand.estimated_reduction);
     if !satisfies_reduction_invariant(&est) {
         return Err(format!(
             "failed reduction invariant (loc={}%, state={}%, eliminates_failure_class={})",
             est.loc_reduction_pct, est.state_reduction_pct, est.eliminates_failure_class
         ));
     }
-    if stage_b.steelman_defense_considered.strongest_defense.trim().is_empty()
+    if stage_b
+        .steelman_defense_considered
+        .strongest_defense
+        .trim()
+        .is_empty()
         || stage_b
             .steelman_defense_considered
             .why_alternative_still_wins
@@ -496,7 +516,9 @@ fn collect_repo_primitives(repo: &Path, head_sha: &str) -> RepoPrimitives {
     ];
     let mut manifests = Vec::new();
     for path in candidates {
-        if let Ok(content) = git::git_stdout(repo, &["cat-file", "blob", &format!("{head_sha}:{path}")]) {
+        if let Ok(content) =
+            git::git_stdout(repo, &["cat-file", "blob", &format!("{head_sha}:{path}")])
+        {
             let compact = truncate_utf8(&git::numbered_lines(&content, 1, 140), 1600);
             manifests.push(format!("=== {path} ===\n{compact}"));
         }
@@ -604,7 +626,10 @@ pub fn serialize_bounded_packet(
     }
     packet.pr_intent.pr_context = truncate_utf8(&packet.pr_intent.pr_context, 2500);
     packet.new_surface_inventory.public_types.truncate(25);
-    packet.new_surface_inventory.unsafe_and_syscalls.truncate(20);
+    packet
+        .new_surface_inventory
+        .unsafe_and_syscalls
+        .truncate(20);
     packet.new_surface_inventory.routes.truncate(15);
     packet.new_surface_inventory.manifest_deltas.truncate(15);
     trim_kagami_boundary_map(&mut packet.kagami_boundary_map, 12, 5, 5, 10, 6);
@@ -622,7 +647,10 @@ pub fn serialize_bounded_packet(
     packet.pr_intent.commit_subjects.truncate(15);
     packet.file_concentration.truncate(15);
     packet.new_surface_inventory.public_types.truncate(12);
-    packet.new_surface_inventory.unsafe_and_syscalls.truncate(12);
+    packet
+        .new_surface_inventory
+        .unsafe_and_syscalls
+        .truncate(12);
     packet.new_surface_inventory.routes.truncate(8);
     packet.new_surface_inventory.manifest_deltas.truncate(8);
     trim_kagami_boundary_map(&mut packet.kagami_boundary_map, 6, 3, 3, 5, 3);
@@ -727,7 +755,11 @@ pub fn serialize_bounded_packet(
                 packet.kagami_boundary_map.similar_implementations = None;
             } else if packet.kagami_boundary_map.dead_scaffolding.is_some() {
                 packet.kagami_boundary_map.dead_scaffolding = None;
-            } else if packet.kagami_boundary_map.changed_symbol_boundaries.is_some() {
+            } else if packet
+                .kagami_boundary_map
+                .changed_symbol_boundaries
+                .is_some()
+            {
                 packet.kagami_boundary_map.changed_symbol_boundaries = None;
             } else {
                 bail!(
@@ -922,7 +954,11 @@ pub async fn run_approach_pipeline(
                     candidates_proposed,
                     candidates_upheld,
                     candidates_dropped,
-                    error: if had_err { Some(errors.join("; ")) } else { None },
+                    error: if had_err {
+                        Some(errors.join("; "))
+                    } else {
+                        None
+                    },
                 },
                 dropped_log_entries,
                 had_error: had_err,
@@ -961,7 +997,13 @@ async fn run_approach_inner(
     approach_deadline: Instant,
     budget: ApproachBudget,
     llm_sem: Arc<tokio::sync::Semaphore>,
-) -> Result<(Vec<ApproachFinding>, usize, usize, Vec<DecisionEntry>, Vec<String>)> {
+) -> Result<(
+    Vec<ApproachFinding>,
+    usize,
+    usize,
+    Vec<DecisionEntry>,
+    Vec<String>,
+)> {
     let mut packet = build_context_packet(
         &read_ctx.repo,
         &read_ctx.base_sha,
@@ -1028,8 +1070,12 @@ async fn run_approach_inner(
     let schema_b_str = serde_json::to_string(&stage_b_schema())?;
     let mut handles = tokio::task::JoinSet::new();
     for (idx, cand) in stage_a_parsed.candidates.into_iter().enumerate() {
-        let Some((permit, remaining)) = runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await? else {
-            errors.push(format!("Stage B candidate #{idx} skipped: insufficient time remaining"));
+        let Some((permit, remaining)) =
+            runner::acquire_stage_slot(&llm_sem, approach_deadline, minimum).await?
+        else {
+            errors.push(format!(
+                "Stage B candidate #{idx} skipped: insufficient time remaining"
+            ));
             break;
         };
         let cfg_b = StageConfig {
@@ -1070,7 +1116,9 @@ async fn run_approach_inner(
     let mut findings = Vec::new();
     let mut dropped_log_entries = Vec::new();
     let mut candidates_dropped = 0;
-    let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+    let now_rfc3339 = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default();
 
     // Dropping the group on deadline also cancels its outstanding sidecars.
     let mut results = Vec::new();
@@ -1122,7 +1170,9 @@ async fn run_approach_inner(
                 dropped_log_entries.push(DecisionEntry {
                     round: round_number,
                     file: first_file,
-                    summary: format!("Approach candidate dropped: {summary_for_log} ({drop_reason})"),
+                    summary: format!(
+                        "Approach candidate dropped: {summary_for_log} ({drop_reason})"
+                    ),
                     outcome: "approach_dropped".to_string(),
                     had_repro: false,
                     prod_loc_added: prod_lines_added,
@@ -1153,14 +1203,18 @@ mod tests {
                 files: vec!["src/shell_edit_stream.rs".to_string()],
                 complexity_summary: "Hand-rolled 3-language incremental lexer".to_string(),
             },
-            failure_class_risk: "Unbounded lexical edge-case spiral across JS/Shell/Python".to_string(),
+            failure_class_risk: "Unbounded lexical edge-case spiral across JS/Shell/Python"
+                .to_string(),
             proposed_alternative: ApproachProposedAlternative {
                 summary: "Use post-completion OS diff capture or structured patch tool".to_string(),
                 abstraction_boundary: "OS write observer / structured tool boundary".to_string(),
                 grounded_primitives: vec!["codex-exec-track".to_string()],
-                implementation_sketch: "Emit preview from apply_patch or settle on turn/completed".to_string(),
+                implementation_sketch: "Emit preview from apply_patch or settle on turn/completed"
+                    .to_string(),
             },
-            tradeoffs: vec!["No token-by-token provisional preview for raw bash redirections".to_string()],
+            tradeoffs: vec![
+                "No token-by-token provisional preview for raw bash redirections".to_string(),
+            ],
             estimated_reduction: ApproachEstimatedReduction {
                 loc_reduction_pct: loc,
                 state_reduction_pct: state,
@@ -1229,7 +1283,8 @@ mod tests {
             },
             refined_reduction: None,
         };
-        let promoted = promote_stage_b_candidate("A-001".to_string(), strong_cand, uphold2).unwrap();
+        let promoted =
+            promote_stage_b_candidate("A-001".to_string(), strong_cand, uphold2).unwrap();
         assert!(!promoted.blocking);
         assert_eq!(promoted.id, "A-001");
 
@@ -1252,9 +1307,7 @@ mod tests {
                 direct_callers: 5 + i,
                 direct_callees: 3,
                 caller_examples: Vec::new(),
-                external_caller_files: (0..6)
-                    .map(|j| format!("src/caller_{i}_{j}.rs"))
-                    .collect(),
+                external_caller_files: (0..6).map(|j| format!("src/caller_{i}_{j}.rs")).collect(),
                 external_callee_files: vec![format!("src/db_{i}.rs")],
                 bridges: vec![CrossBoundaryEdge {
                     direction: "caller".to_string(),
@@ -1317,8 +1370,16 @@ mod tests {
                 }),
             },
             new_surface_inventory: NewSurfaceInventory {
-                public_types: vec!["a/very/long/path/to/some/module/file.rs: pub struct Foo".repeat(3); 40],
-                unsafe_and_syscalls: vec!["b/very/long/path/to/some/module/file.rs: unsafe { libc::openat() }".repeat(3); 30],
+                public_types: vec![
+                    "a/very/long/path/to/some/module/file.rs: pub struct Foo"
+                        .repeat(3);
+                    40
+                ],
+                unsafe_and_syscalls: vec![
+                        "b/very/long/path/to/some/module/file.rs: unsafe { libc::openat() }"
+                            .repeat(3);
+                        30
+                    ],
                 routes: Vec::new(),
                 manifest_deltas: Vec::new(),
             },

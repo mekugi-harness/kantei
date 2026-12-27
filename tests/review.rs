@@ -11,30 +11,50 @@ use std::process::Command;
 fn fixture(lines: usize) -> TempRepo {
     let repo = TempRepo::new("review");
     let dir = repo.path();
-    write_files(dir, &[
-        (".kantei.toml", "[diff]\nmax_shard_bytes = 16384\n"),
-        ("one.rs", "pub fn total() -> u32 { 0 }\n"),
-        ("driver.rs", "mod one;\nfn main() { println!(\"{}\", one::total()); }\n"),
-    ]);
+    write_files(
+        dir,
+        &[
+            (".kantei.toml", "[diff]\nmax_shard_bytes = 16384\n"),
+            ("one.rs", "pub fn total() -> u32 { 0 }\n"),
+            (
+                "driver.rs",
+                "mod one;\nfn main() { println!(\"{}\", one::total()); }\n",
+            ),
+        ],
+    );
     run_git(dir, &["add", ".kantei.toml", "one.rs", "driver.rs"]);
     run_git(dir, &["commit", "-m", "base"]);
-    let body = (0..lines).map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n")).collect::<String>();
+    let body = (0..lines)
+        .map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n"))
+        .collect::<String>();
     let changed = format!("pub fn total() -> u32 {{ {lines} }}\n{body}");
-    write_files(dir, &[
-        ("one.rs", &changed),
-        ("two.rs", &body),
-        ("one.test.ts", "const TEST_ONLY_EXPECTATION = 7;\n"),
-        ("Cargo.lock", "# GENERATED_LOCK_CONTENT\n"),
-    ]);
-    run_git(dir, &["add", "one.rs", "two.rs", "one.test.ts", "Cargo.lock"]);
+    write_files(
+        dir,
+        &[
+            ("one.rs", &changed),
+            ("two.rs", &body),
+            ("one.test.ts", "const TEST_ONLY_EXPECTATION = 7;\n"),
+            ("Cargo.lock", "# GENERATED_LOCK_CONTENT\n"),
+        ],
+    );
+    run_git(
+        dir,
+        &["add", "one.rs", "two.rs", "one.test.ts", "Cargo.lock"],
+    );
     run_git(dir, &["commit", "-m", "head"]);
 
     // Capture the real sidecar envelope, without starting an inference backend.
-    write_files(dir, &[("bun", r#"#!/bin/sh
+    write_files(
+        dir,
+        &[(
+            "bun",
+            r#"#!/bin/sh
 IFS= read -r request
 printf '%s\n' "$request" > "$HOME/request-$$"
 printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}'
-"#)]);
+"#,
+        )],
+    );
     fs::set_permissions(dir.join("bun"), fs::Permissions::from_mode(0o755)).unwrap();
     repo
 }
@@ -44,16 +64,29 @@ fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_kantei"))
         .current_dir(dir)
         .env_clear()
-        .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env(
+            "PATH",
+            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+        )
         .env("HOME", dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("OPENAI_API_KEY", "test")
-        .args(["run", "--base", "HEAD^", "--head", "HEAD",
-               "--format", "json", "--base-url", "http://127.0.0.1:1"])
+        .args([
+            "run",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--format",
+            "json",
+            "--base-url",
+            "http://127.0.0.1:1",
+        ])
         .args((!args.contains(&"--approach")).then_some("--no-approach"))
         .args(args)
-        .output().unwrap()
+        .output()
+        .unwrap()
 }
 
 fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
@@ -79,7 +112,12 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
         if !req["cache_key"].as_str().unwrap().ends_with("-s0") {
             continue;
         }
-        let (input, selector) = req["user_input"].as_str().unwrap().trim_end().rsplit_once('\n').unwrap();
+        let (input, selector) = req["user_input"]
+            .as_str()
+            .unwrap()
+            .trim_end()
+            .rsplit_once('\n')
+            .unwrap();
         let role = selector.split_whitespace().last().unwrap();
         assert_eq!(req["allow_tool_calls"], role != "AUDITOR");
         assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), role == "ADVISORY");
@@ -91,7 +129,9 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
     assert!(blocking.contains(intent));
     for role in ["ADVISORY", "AUDITOR"] {
         assert!(!inputs[role].contains(intent));
-        let shared: String = blocking.chars().zip(inputs[role].chars())
+        let shared: String = blocking
+            .chars()
+            .zip(inputs[role].chars())
             .take_while(|(a, b)| a == b)
             .map(|(ch, _)| ch)
             .collect();
@@ -165,7 +205,18 @@ fn repeated_reports_stop_before_inference_but_not_after_a_gap_or_repro() {
 fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
     for (args, shard, cross) in [
         (vec![], 24, 36),
-        (vec!["--pr-context", "scope.md", "--max-critic-steps", "4", "--max-xbound-steps", "2"], 4, 2),
+        (
+            vec![
+                "--pr-context",
+                "scope.md",
+                "--max-critic-steps",
+                "4",
+                "--max-xbound-steps",
+                "2",
+            ],
+            4,
+            2,
+        ),
     ] {
         let repo = fixture(280);
         // 4095 bytes fit. Keeping the next character would exceed 4 KiB.
@@ -208,24 +259,42 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
 fn wide_previews_keep_both_sides_of_the_change_and_advisory_tests() {
     let repo = fixture(1400);
     let dir = repo.path();
-    fs::write(dir.join("zzz.rs"), "pub fn last_consumer() -> u32 { one::total() }\n").unwrap();
+    fs::write(
+        dir.join("zzz.rs"),
+        "pub fn last_consumer() -> u32 { one::total() }\n",
+    )
+    .unwrap();
     run_git(dir, &["add", "zzz.rs"]);
     run_git(dir, &["commit", "--amend", "--no-edit"]);
     let report = review(&repo, &[], 0);
-    assert_eq!(report["coverage"]["truncated_prod_files"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["coverage"]["truncated_prod_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let mut seen = 0;
     for entry in fs::read_dir(dir).unwrap().flatten() {
         if !entry.file_name().to_string_lossy().starts_with("request-") {
             continue;
         }
         let request: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-        let stage = request["cache_key"].as_str().unwrap().rsplit('-').next().unwrap();
+        let stage = request["cache_key"]
+            .as_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap();
         let input = request["user_input"].as_str().unwrap();
         assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), stage == "advisory");
         assert!(!input.contains("GENERATED_LOCK_CONTENT"));
         if matches!(stage, "advisory" | "auditor" | "xbound") {
             for path in ["one.rs", "two.rs", "zzz.rs"] {
-                assert!(input.contains(&format!("diff --git a/{path} ")), "{stage}: {path}");
+                assert!(
+                    input.contains(&format!("diff --git a/{path} ")),
+                    "{stage}: {path}"
+                );
             }
             assert!(input.contains("+pub fn last_consumer()"));
             if stage == "xbound" {
@@ -244,29 +313,55 @@ fn approach_inventory_cannot_be_filled_by_tests_or_excluded_types() {
     let dir = repo.path();
     // Enough excluded changes to trigger a volume review on their own
     // and crowd the production change out of the bounded inventory.
-    let generated: String = (0..260).map(|i| format!("export class Mirror{i} {{}}\n")).collect();
-    write_files(dir, &[
-        (".kantei.toml", "[diff]\nexclude_globs = ['a.ts', '.kantei.toml']\n"),
-        ("a.ts", &generated),
-        ("b.generated.ts", "export class Generated {}\n"),
-        ("one.test.ts", "export class Fixture {}\n"),
-        ("zzz.ts", "export class PublicAPI {}\n"),
-    ]);
-    run_git(dir, &["add", ".kantei.toml", "a.ts", "b.generated.ts", "one.test.ts", "zzz.ts"]);
+    let generated: String = (0..260)
+        .map(|i| format!("export class Mirror{i} {{}}\n"))
+        .collect();
+    write_files(
+        dir,
+        &[
+            (
+                ".kantei.toml",
+                "[diff]\nexclude_globs = ['a.ts', '.kantei.toml']\n",
+            ),
+            ("a.ts", &generated),
+            ("b.generated.ts", "export class Generated {}\n"),
+            ("one.test.ts", "export class Fixture {}\n"),
+            ("zzz.ts", "export class PublicAPI {}\n"),
+        ],
+    );
+    run_git(
+        dir,
+        &[
+            "add",
+            ".kantei.toml",
+            "a.ts",
+            "b.generated.ts",
+            "one.test.ts",
+            "zzz.ts",
+        ],
+    );
     run_git(dir, &["commit", "-m", "add API and its mirrors"]);
     let review = review(&repo, &["--approach"], 0);
-    let input = fs::read_dir(dir).unwrap().flatten()
+    let input = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("request-"))
         .find_map(|e| {
             let req: Value = serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
-            req["cache_key"].as_str()?.starts_with("kantei-approach-a-")
+            req["cache_key"]
+                .as_str()?
+                .starts_with("kantei-approach-a-")
                 .then(|| req["user_input"].as_str().unwrap().to_owned())
-        }).unwrap();
+        })
+        .unwrap();
     assert!(input.contains("export class PublicAPI"));
     assert!(!input.contains("export class Mirror"));
     assert!(!input.contains("export class Generated"));
     assert!(!input.contains("export class Fixture"));
-    assert_eq!(review["approach_meta"]["gate"]["metrics"]["prod_added_loc"], 1);
+    assert_eq!(
+        review["approach_meta"]["gate"]["metrics"]["prod_added_loc"],
+        1
+    );
 }
 
 #[test]
@@ -274,7 +369,9 @@ fn abandoned_searches_end_with_their_request_or_stage() {
     let repo = fixture(8);
     let dir = repo.path();
     // Hold each search open, but give it a finite lifetime even on failure.
-    fs::write(dir.join("git"), r#"#!/bin/sh
+    fs::write(
+        dir.join("git"),
+        r#"#!/bin/sh
 case " $* " in
   *" grep "*" pending-"*)
     case "$*" in *pending-one*) slot=one;; *) slot=two;; esac
@@ -284,7 +381,9 @@ case " $* " in
     exit 1;;
 esac
 PATH=${PATH#*:} exec git "$@"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(dir.join("bun"), r#"#!/bin/sh
 IFS= read -r request
@@ -316,10 +415,16 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     let read: Value = serde_json::from_slice(&fs::read(dir.join("read")).unwrap()).unwrap();
     assert_eq!(read["id"], 2);
     assert_eq!(read["result"], "1: pub fn total() -> u32 { 8 }\n");
-    assert!(!dir.join("still-running").exists(), "cancel-tool did not stop Git");
+    assert!(
+        !dir.join("still-running").exists(),
+        "cancel-tool did not stop Git"
+    );
     for slot in ["one", "two"] {
         assert!(dir.join(slot).exists());
-        assert!(!dir.join(format!("finished-{slot}")).exists(), "search {slot} ran to completion");
+        assert!(
+            !dir.join(format!("finished-{slot}")).exists(),
+            "search {slot} ran to completion"
+        );
     }
 }
 
@@ -348,7 +453,11 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     let mut replies = std::collections::BTreeMap::new();
     for line in fs::read_to_string(dir.join("replies")).unwrap().lines() {
         let reply: Value = serde_json::from_str(line).unwrap();
-        assert!(replies.insert(reply["id"].as_u64().unwrap(), reply).is_none());
+        assert!(
+            replies
+                .insert(reply["id"].as_u64().unwrap(), reply)
+                .is_none()
+        );
     }
     let matches = replies[&1]["result"].as_str().unwrap();
     assert_eq!(matches.lines().count(), 2);
@@ -358,7 +467,9 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     assert_eq!(replies[&4]["result"], serde_json::json!([".kantei.toml"]));
     let page = replies[&5]["result"].as_str().unwrap();
     assert!(page.starts_with("10: pub const EXPECTED_RESULT_8:"));
-    assert!(page.ends_with("309: pub const EXPECTED_RESULT_307: u32 = 307;\n... [truncated to 300 lines] ...\n"));
+    assert!(page.ends_with(
+        "309: pub const EXPECTED_RESULT_307: u32 = 307;\n... [truncated to 300 lines] ...\n"
+    ));
 }
 
 #[test]
@@ -397,7 +508,13 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     review(&repo, &[], 0);
     let first: Value = serde_json::from_slice(&fs::read(dir.join("first")).unwrap()).unwrap();
     let marker = "\n... [diff truncated;";
-    let mut text = first["user_input"].as_str().unwrap().split_once(marker).unwrap().0.to_owned();
+    let mut text = first["user_input"]
+        .as_str()
+        .unwrap()
+        .split_once(marker)
+        .unwrap()
+        .0
+        .to_owned();
     for row in fs::read_to_string(dir.join("pages")).unwrap().lines() {
         let packet: Value = serde_json::from_str(row).unwrap();
         let page = packet["result"].as_str().unwrap();
@@ -415,16 +532,25 @@ fn preflight_does_not_spend_critic_or_review_time() {
     let dir = repo.path();
     // The independent job and graph read must both start before either
     // finishes. A rejected diff must run neither.
-    fs::write(dir.join(".kantei.toml"), r#"
+    fs::write(
+        dir.join(".kantei.toml"),
+        r#"
 [diff]
 max_shard_bytes = 16384
 exclude_globs = [".kantei.toml"]
 [[static_gates.checks]]
 name = "gate"
 command = 'sh "$HOME/meet" gate graph'
-"#).unwrap();
-    run_git(dir, &["commit", "-am", "configure independent gate", "--amend"]);
-    fs::write(dir.join("meet"), r#"
+"#,
+    )
+    .unwrap();
+    run_git(
+        dir,
+        &["commit", "-am", "configure independent gate", "--amend"],
+    );
+    fs::write(
+        dir.join("meet"),
+        r#"
 touch "$HOME/$1"
 n=0
 until test -f "$HOME/$2"; do
@@ -432,9 +558,13 @@ until test -f "$HOME/$2"; do
     test "$n" -lt 300 || exit 1
     sleep 0.01
 done
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     // Charge a known second to the last blocking prep operation.
-    fs::write(dir.join("git"), r#"#!/bin/sh
+    fs::write(
+        dir.join("git"),
+        r#"#!/bin/sh
 if [ "$3 $4" = "ls-tree --full-tree" ]; then
     sh "$HOME/meet" graph gate || exit 1
 fi
@@ -443,9 +573,14 @@ if [ "$3 $4" = "submodule status" ]; then
     touch "$HOME/prepared"
 fi
 PATH="${PATH#*:}" exec git "$@"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let blocked = invoke(&repo, &["--max-truncated-files", "0", "--sandbox", "worktree"]);
+    let blocked = invoke(
+        &repo,
+        &["--max-truncated-files", "0", "--sandbox", "worktree"],
+    );
     assert_eq!(blocked.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("truncated (limit: 0)"));
     assert!(!dir.join("graph").exists() && !dir.join("gate").exists());
@@ -458,17 +593,30 @@ PATH="${PATH#*:}" exec git "$@"
     for entry in fs::read_dir(dir).unwrap().flatten() {
         if entry.file_name().to_string_lossy().starts_with("request-") {
             let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
-            let stage = req["cache_key"].as_str().unwrap().rsplit('-').next().unwrap();
+            let stage = req["cache_key"]
+                .as_str()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap();
             let budget = match stage {
                 "s0" | "s1" | "xbound" => 26_000,
                 "advisory" | "auditor" => 40_000,
                 _ => continue,
             };
             // Allow all time since prep, including scheduling delays, plus clock granularity.
-            let elapsed = entry.metadata().unwrap().modified().unwrap().duration_since(prepared).unwrap();
+            let elapsed = entry
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(prepared)
+                .unwrap();
             let remaining = req["config"]["timeout_ms"].as_u64().unwrap();
-            assert!(remaining <= budget && remaining + elapsed.as_millis() as u64 + 100 >= budget,
-                "{stage} got {remaining} ms after {elapsed:?}");
+            assert!(
+                remaining <= budget && remaining + elapsed.as_millis() as u64 + 100 >= budget,
+                "{stage} got {remaining} ms after {elapsed:?}"
+            );
             seen.insert(stage.to_owned());
         }
     }
@@ -503,15 +651,31 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     let report = review(&repo, &[], 0);
     assert_eq!(report["coverage"]["shards_completed"], 5);
     let starts = fs::read_to_string(dir.join("starts")).unwrap();
-    let launches: Vec<_> = starts.lines().map(|line| line.split_once('\t').unwrap()).collect();
+    let launches: Vec<_> = starts
+        .lines()
+        .map(|line| line.split_once('\t').unwrap())
+        .collect();
     let bundle = launches[0].1;
     assert!(launches.iter().all(|(_, path)| *path == bundle));
-    assert!(!std::path::Path::new(bundle).exists(), "review left its bundle behind");
-    let mut roles: Vec<_> = launches.iter().take(6).map(|(pid, _)| {
-        let request = fs::read(dir.join(format!("request-{pid}"))).unwrap();
-        let req: Value = serde_json::from_slice(&request).unwrap();
-        req["cache_key"].as_str().unwrap().rsplit('-').next().unwrap().to_owned()
-    }).collect();
+    assert!(
+        !std::path::Path::new(bundle).exists(),
+        "review left its bundle behind"
+    );
+    let mut roles: Vec<_> = launches
+        .iter()
+        .take(6)
+        .map(|(pid, _)| {
+            let request = fs::read(dir.join(format!("request-{pid}"))).unwrap();
+            let req: Value = serde_json::from_slice(&request).unwrap();
+            req["cache_key"]
+                .as_str()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
     roles.sort_unstable();
     assert_eq!(roles, ["s0", "s1", "s2", "s3", "s4", "xbound"]);
 }
@@ -534,30 +698,59 @@ esac
         fs::write(dir.join("decision"), format!("{event}\n")).unwrap();
         review(&repo, args, exit)
     };
-    let rejection = decide(serde_json::json!({
-        "decision":"rejected", "notes":null, "proof_type":null, "evidence":null,
-        "repro_infeasible_reason":null, "rejection_reason":"intentional_pr_scope"
-    }), &[], 0);
-    assert_eq!(rejection["rejected_findings"][0]["rejection_reason"], "intentional_pr_scope");
+    let rejection = decide(
+        serde_json::json!({
+            "decision":"rejected", "notes":null, "proof_type":null, "evidence":null,
+            "repro_infeasible_reason":null, "rejection_reason":"intentional_pr_scope"
+        }),
+        &[],
+        0,
+    );
+    assert_eq!(
+        rejection["rejected_findings"][0]["rejection_reason"],
+        "intentional_pr_scope"
+    );
 
-    let trace = decide(serde_json::json!({
-        "decision":"survived", "proof_type":"reachability_trace", "test_patch":null,
-        "rejection_reason":null, "repro_infeasible_reason":"cross_runtime_boundary",
-        "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
-    }), &[], 1);
-    assert_eq!(trace["blocking_findings"][0]["proof"]["type"], "reachability_trace");
+    let trace = decide(
+        serde_json::json!({
+            "decision":"survived", "proof_type":"reachability_trace", "test_patch":null,
+            "rejection_reason":null, "repro_infeasible_reason":"cross_runtime_boundary",
+            "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
+        }),
+        &[],
+        1,
+    );
+    assert_eq!(
+        trace["blocking_findings"][0]["proof"]["type"],
+        "reachability_trace"
+    );
 
-    let invalid = decide(serde_json::json!({
-        "decision":"survived", "proof_type":"repro_test", "evidence":"wrong result"
-    }), &["--verify-repro", "never"], 3);
-    assert!(invalid["rejected_findings"][0]["notes"].as_str().unwrap().contains("test_patch"));
+    let invalid = decide(
+        serde_json::json!({
+            "decision":"survived", "proof_type":"repro_test", "evidence":"wrong result"
+        }),
+        &["--verify-repro", "never"],
+        3,
+    );
+    assert!(
+        invalid["rejected_findings"][0]["notes"]
+            .as_str()
+            .unwrap()
+            .contains("test_patch")
+    );
 }
 
 #[test]
 fn repaired_patch_must_reproduce_on_head_but_not_base() {
     let repo = fixture(5);
     let dir = repo.path();
-    write_files(dir, &[("package.json", "{}"), ("value.js", "export const value = 1;\n")]);
+    write_files(
+        dir,
+        &[
+            ("package.json", "{}"),
+            ("value.js", "export const value = 1;\n"),
+        ],
+    );
     run_git(dir, &["add", "package.json", "value.js"]);
     run_git(dir, &["commit", "-m", "working value"]);
     fs::write(dir.join("value.js"), "export const value = 2;\n").unwrap();
@@ -578,7 +771,8 @@ case "$request" in
 esac
 "#).unwrap();
     let reply = |name: &str, patch: &str| {
-        let body = serde_json::json!({"decision":"survived","proof_type":"repro_test","test_patch":patch});
+        let body =
+            serde_json::json!({"decision":"survived","proof_type":"repro_test","test_patch":patch});
         let event = serde_json::json!({"type":"result","text":body.to_string(),"tool_calls":0});
         fs::write(dir.join(name), format!("{event}\n")).unwrap();
     };
@@ -596,8 +790,16 @@ esac
 
     reply("repair", &patch.replace("toBe(1)", "toBe(0)"));
     let preexisting = review(&repo, &args, 0);
-    assert_eq!(preexisting["rejected_findings"][0]["rejection_reason"], "unverified_repro");
-    assert!(preexisting["rejected_findings"][0]["notes"].as_str().unwrap().contains("base"));
+    assert_eq!(
+        preexisting["rejected_findings"][0]["rejection_reason"],
+        "unverified_repro"
+    );
+    assert!(
+        preexisting["rejected_findings"][0]["notes"]
+            .as_str()
+            .unwrap()
+            .contains("base")
+    );
 }
 
 #[test]
@@ -623,8 +825,15 @@ printf '{"type":"result","text":"{\\"candidates\\":[],\\"bloat_candidates\\":[],
                 "CLAUDE_CODE_USE_VERTEX": vertex,
             }
         });
-        write_files(dir, &[(".claude/review.settings.json", &settings.to_string())]);
-        let report = review(&repo, &["--backend", "claude", "--claude-bin", "bun", "-p", "review"], 0);
+        write_files(
+            dir,
+            &[(".claude/review.settings.json", &settings.to_string())],
+        );
+        let report = review(
+            &repo,
+            &["--backend", "claude", "--claude-bin", "bun", "-p", "review"],
+            0,
+        );
         assert_eq!(report["doc_and_wording_findings"][0]["summary"], expected);
         assert_eq!(report["usage"]["stage_calls"], calls);
     };
@@ -656,7 +865,10 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
     let report = review(&repo, &[], 0);
     assert_eq!(report["bloat_candidates"][0]["file"], "two.rs");
     let rows = report["coverage"]["stage_diagnostics"].as_array().unwrap();
-    assert!(rows.iter().any(|d| d["stage"] == "advisory_critic" && d["status"] == "error"));
+    assert!(
+        rows.iter()
+            .any(|d| d["stage"] == "advisory_critic" && d["status"] == "error")
+    );
 
     // Keep successful peers, but ask again after invalid, partial or
     // exhausted output. The tolerant parser accepts a missing channel.
@@ -674,9 +886,18 @@ printf '{"type":"result","text":"%s","tool_calls":0}\n' "$text"
     assert_eq!(warm["doc_and_wording_findings"][0]["summary"], "stale");
     assert_eq!(warm["bloat_candidates"], report["bloat_candidates"]);
     let stages = warm["coverage"]["stage_diagnostics"].as_array().unwrap();
-    assert_eq!(stages.iter().filter(|d| d["message"] == "reused from stage cache").count(), 3);
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|d| d["message"] == "reused from stage cache")
+            .count(),
+        3
+    );
 
-    assert_eq!(review(&repo, &["--max-critic-steps", "4"], 0)["usage"]["stage_calls"], 1);
+    assert_eq!(
+        review(&repo, &["--max-critic-steps", "4"], 0)["usage"]["stage_calls"],
+        1
+    );
     assert_eq!(review(&repo, &["--no-cache"], 0)["usage"]["stage_calls"], 3);
     fs::write(repo.path().join("index.scip.json"), r#"{"documents":[]}"#).unwrap();
     let overlay = review(&repo, &["--scip", "index.scip.json"], 0);
@@ -715,7 +936,11 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     assert_eq!(stage("shard_critic_0")["status"], "error");
     assert_eq!(stage("shard_critic_0")["cache_hit_pct"], 50.0);
     assert_eq!(stage("advisory_critic")["cache_hit_pct"], 0.0);
-    assert!(stage("subtractive_auditor").get("cached_input_tokens").is_none());
+    assert!(
+        stage("subtractive_auditor")
+            .get("cached_input_tokens")
+            .is_none()
+    );
     assert!(stage("subtractive_auditor").get("cache_hit_pct").is_none());
 }
 
@@ -723,19 +948,29 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 fn new_togi_findings_are_reported_without_blocking() {
     let repo = fixture(5);
     let dir = repo.path();
-    let config = "[togi]\ndir = \"web\"\ncommand = \"mkdir -p dist\"\nbuild = \"dist\"\nsource = \"src\"\n";
-    for (path, message) in [("web/src/old.tsx", "old ui"), ("web/src/list.tsx", "new ui")] {
+    let config =
+        "[togi]\ndir = \"web\"\ncommand = \"mkdir -p dist\"\nbuild = \"dist\"\nsource = \"src\"\n";
+    for (path, message) in [
+        ("web/src/old.tsx", "old ui"),
+        ("web/src/list.tsx", "new ui"),
+    ] {
         write_files(dir, &[(".kantei.toml", config), (path, "export {}\n")]);
         run_git(dir, &["add", ".kantei.toml", "web"]);
         run_git(dir, &["commit", "-m", message]);
     }
-    write_files(dir, &[("togi", r#"#!/bin/sh
+    write_files(
+        dir,
+        &[(
+            "togi",
+            r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
 [ -d dist ] || exit 2
 [ -f src/list.tsx ] && new=',{"rule":"stray-divider","element":"li","message":"divider","source":"list.tsx:1","state":"list--one","width":390,"text":"","count":1}'
 echo '{"coverage":{"rendered":4,"partial":[],"blank":[],"failed":[]},"findings":[
 {"rule":"empty-box","element":"i","message":"empty","source":"old.tsx:1","state":"list--one","width":390,"text":"","count":1}'"$new"']}'
-"#)]);
+"#,
+        )],
+    );
     fs::set_permissions(dir.join("togi"), fs::Permissions::from_mode(0o755)).unwrap();
 
     let report = review(&repo, &[], 0);

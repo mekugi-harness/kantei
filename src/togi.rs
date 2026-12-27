@@ -49,12 +49,18 @@ impl TogiConfig {
         if self.timeout_secs == 0 {
             bail!("[togi].timeout_secs in .kantei.toml must be > 0");
         }
-        for (key, path) in [("dir", &self.dir), ("build", &self.build), ("source", &self.source)] {
+        for (key, path) in [
+            ("dir", &self.dir),
+            ("build", &self.build),
+            ("source", &self.source),
+        ] {
             let inside = Path::new(path)
                 .components()
                 .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
             if path.trim().is_empty() || !inside {
-                bail!("[togi].{key} in .kantei.toml must be a relative path inside the repository (got '{path}')");
+                bail!(
+                    "[togi].{key} in .kantei.toml must be a relative path inside the repository (got '{path}')"
+                );
             }
         }
         Ok(self)
@@ -131,11 +137,22 @@ fn check(
     let dir = lease.path().join(&cfg.dir);
     let built = bounded(&dir, deadline, &["sh", "-c", &cfg.command])?;
     if !built.status.success() {
-        bail!("[togi].command failed ({}):\n{}", built.status, tail(&built));
+        bail!(
+            "[togi].command failed ({}):\n{}",
+            built.status,
+            tail(&built)
+        );
     }
     let routes = cfg.routes.join(",");
     let mut args = vec![
-        bin, "check", &cfg.build, "--source", &cfg.source, "--format", "json", "--report-only",
+        bin,
+        "check",
+        &cfg.build,
+        "--source",
+        &cfg.source,
+        "--format",
+        "json",
+        "--report-only",
     ];
     if !routes.is_empty() {
         args.extend(["--routes", &routes]);
@@ -147,7 +164,11 @@ fn check(
     let report: Report =
         serde_json::from_slice(&checked.stdout).context("parse togi's JSON report")?;
     if report.coverage.rendered + report.coverage.partial.len() == 0 {
-        let why = report.coverage.failed.first().map_or("no state rendered", String::as_str);
+        let why = report
+            .coverage
+            .failed
+            .first()
+            .map_or("no state rendered", String::as_str);
         bail!("togi could not render the build: {why}");
     }
     Ok(report)
@@ -158,7 +179,10 @@ fn bounded(dir: &Path, deadline: Instant, command: &[&str]) -> Result<Output> {
     let mut cmd = Command::new(command[0]);
     cmd.args(&command[1..]).current_dir(dir);
     group_output(&mut cmd, Some(deadline)).map_err(|err| match err.kind() {
-        ErrorKind::TimedOut => anyhow!("`{}` did not finish within [togi].timeout_secs", command.join(" ")),
+        ErrorKind::TimedOut => anyhow!(
+            "`{}` did not finish within [togi].timeout_secs",
+            command.join(" ")
+        ),
         _ => anyhow!("run {} in {}: {err}", command[0], dir.display()),
     })
 }
@@ -168,7 +192,9 @@ fn tail(out: &Output) -> String {
     let text = text.concat();
     let lines: Vec<&str> = text.lines().collect();
     let last = lines[lines.len().saturating_sub(20)..].join("\n");
-    last.chars().skip(last.chars().count().saturating_sub(4000)).collect()
+    last.chars()
+        .skip(last.chars().count().saturating_sub(4000))
+        .collect()
 }
 
 /// Keeps the head's defects that the base does not have, and counts the rest.
@@ -183,7 +209,11 @@ fn introduced(base: Result<Report>, head: Report, cfg: &TogiConfig) -> (Vec<UiFi
         base_error: None,
     };
     let existing: HashSet<(String, String)> = match base {
-        Ok(report) => report.findings.into_iter().map(|f| (f.rule, f.element)).collect(),
+        Ok(report) => report
+            .findings
+            .into_iter()
+            .map(|f| (f.rule, f.element))
+            .collect(),
         Err(err) => {
             meta.base_error = Some(format!("{err:#}"));
             HashSet::new()
@@ -216,7 +246,9 @@ fn introduced(base: Result<Report>, head: Report, cfg: &TogiConfig) -> (Vec<UiFi
             summary: finding.message,
             selector: Some(element),
             details: Some(details),
-            source: finding.source.map(|place| root.join(place).display().to_string()),
+            source: finding
+                .source
+                .map(|place| root.join(place).display().to_string()),
         });
     }
     (findings, meta)
@@ -266,7 +298,9 @@ mod tests {
             timeout_secs: 30,
         };
         let finding = |element: &str| {
-            format!(r#"{{"rule":"stray-divider","element":"{element}","message":"m","source":"list.tsx:7","state":"list--default","width":390,"text":"Row","count":2}}"#)
+            format!(
+                r#"{{"rule":"stray-divider","element":"{element}","message":"m","source":"list.tsx:7","state":"list--default","width":390,"text":"Row","count":2}}"#
+            )
         };
         // The second element appears only in the head, whose file returns 2.
         let build = format!(
@@ -279,7 +313,14 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].selector.as_deref(), Some("li.new"));
         assert_eq!(findings[0].source.as_deref(), Some("src/list.tsx:7"));
-        assert_eq!((meta.states_rendered, meta.states_failed, meta.existing_findings), (3, 1, 1));
+        assert_eq!(
+            (
+                meta.states_rendered,
+                meta.states_failed,
+                meta.existing_findings
+            ),
+            (3, 1, 1)
+        );
         assert_eq!(meta.base_error, None);
         assert!(!repo.join("dist").exists());
 
@@ -297,7 +338,9 @@ mod tests {
         assert!(error(slow).contains("timeout_secs"));
 
         // A slow base must not cost the head its result.
-        let mut slow_base = cfg(&format!("grep -q '{{ 2 }}' src/lib.rs || sleep 20\n{build}"));
+        let mut slow_base = cfg(&format!(
+            "grep -q '{{ 2 }}' src/lib.rs || sleep 20\n{build}"
+        ));
         slow_base.timeout_secs = 5;
         let (findings, meta) = run(&repo, &base, &head, &slow_base, bin).unwrap();
         assert_eq!(findings.len(), 2);

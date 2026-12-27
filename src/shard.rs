@@ -580,7 +580,8 @@ pub fn deduplicate_candidates(mut candidates: Vec<ShardCandidate>) -> Vec<ShardC
             // Same-critic nearby defects are distinct unless their summaries describe the same failure.
             // Cross-shard / cross-boundary duplicates also merge on same channel.
             jaccard_match
-                || (existing.sort_shard_id != cand.sort_shard_id && existing.channel == cand.channel)
+                || (existing.sort_shard_id != cand.sort_shard_id
+                    && existing.channel == cand.channel)
         });
         if let Some(idx) = dup_idx {
             let existing = &mut merged[idx];
@@ -649,7 +650,10 @@ mod tests {
         diffs.insert("web/src/index.ts".to_string(), "w".repeat(2_000)); // < 8KB, should merge
 
         let plan = build_shards_with_probe(&files, &diffs, &[], None, |p| {
-            matches!(p, "crates/a/Cargo.toml" | "server/go.mod" | "web/package.json")
+            matches!(
+                p,
+                "crates/a/Cargo.toml" | "server/go.mod" | "web/package.json"
+            )
         });
         assert_eq!(plan.generated_files, vec!["Cargo.lock"]);
         assert_eq!(plan.test_files, vec!["crates/a/tests/int.rs"]);

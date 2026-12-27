@@ -386,13 +386,18 @@ fn parse_budgets_config(raw: Option<RawBudgetsConfig>) -> Result<BudgetsConfig> 
 
 pub fn load_kantei_config(repo: &Path, head_sha: &str) -> Result<KanteiConfig> {
     let raw = if !git::tree_entry(repo, head_sha, ".kantei.toml")?.is_empty() {
-        git::git_bytes(repo, &["cat-file", "blob", &format!("{head_sha}:.kantei.toml")])
-            .context("read committed .kantei.toml")?
+        git::git_bytes(
+            repo,
+            &["cat-file", "blob", &format!("{head_sha}:.kantei.toml")],
+        )
+        .context("read committed .kantei.toml")?
     } else if git::rev_parse(repo, "HEAD")?.as_deref() == Some(head_sha) {
         let path = repo.join(".kantei.toml");
         match std::fs::read(&path) {
             Ok(raw) => raw,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(KanteiConfig::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(KanteiConfig::default());
+            }
             Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         }
     } else {
@@ -401,7 +406,9 @@ pub fn load_kantei_config(repo: &Path, head_sha: &str) -> Result<KanteiConfig> {
     std::str::from_utf8(&raw)
         .context(".kantei.toml must be UTF-8")
         .and_then(parse_kantei_config)
-        .map_err(|err| crate::pipeline::PreflightError(format!("kantei config error: {err:#}")).into())
+        .map_err(|err| {
+            crate::pipeline::PreflightError(format!("kantei config error: {err:#}")).into()
+        })
 }
 
 #[cfg(test)]
@@ -451,20 +458,26 @@ timeout_secs = 60
 exclude_globs = ["vendor/**", "*.generated.rs"]
 "#;
         let cfg = parse_kantei_config(raw).unwrap();
-        assert_eq!(cfg.inference, InferenceConfig {
-            backend: Some(Backend::Claude),
-            fallback_backend: Some(Backend::Openai),
-            profile: None,
-            model: Some("opus".to_string()),
-            falsifier_model: Some("sonnet".to_string()),
-            auditor_model: Some("haiku".to_string()),
-            thinking_effort: Some("high".to_string()),
-            service_tier: Some(ServiceTier::Default),
-        });
+        assert_eq!(
+            cfg.inference,
+            InferenceConfig {
+                backend: Some(Backend::Claude),
+                fallback_backend: Some(Backend::Openai),
+                profile: None,
+                model: Some("opus".to_string()),
+                falsifier_model: Some("sonnet".to_string()),
+                auditor_model: Some("haiku".to_string()),
+                thinking_effort: Some("high".to_string()),
+                service_tier: Some(ServiceTier::Default),
+            }
+        );
         let ui = cfg.validate_ui().unwrap().unwrap();
         assert_eq!(ui.command, "npm run dev");
         assert_eq!(ui.routes, vec!["/", "/settings"]);
-        assert_eq!(cfg.diff.exclude_globs, vec!["docs/generated/**", "*.snap.json"]);
+        assert_eq!(
+            cfg.diff.exclude_globs,
+            vec!["docs/generated/**", "*.snap.json"]
+        );
         assert_eq!(cfg.diff.max_shard_bytes, Some(65536));
         assert_eq!(cfg.diff.max_truncated_prod_files, Some(4));
         assert_eq!(cfg.static_gates.checks.len(), 2);
@@ -481,13 +494,19 @@ exclude_globs = ["vendor/**", "*.generated.rs"]
         assert!(cfg.kagami.cross_lang_similar);
         assert_eq!(cfg.kagami.min_similarity, 0.9);
         assert_eq!(cfg.kagami.timeout_secs, Some(60));
-        assert_eq!(cfg.kagami.exclude_globs, vec!["vendor/**", "*.generated.rs"]);
+        assert_eq!(
+            cfg.kagami.exclude_globs,
+            vec!["vendor/**", "*.generated.rs"]
+        );
 
         let default_cfg = parse_kantei_config("").unwrap();
         assert!(default_cfg.kagami.scip_files.is_empty());
         assert_eq!(default_cfg.kagami.min_confidence, Confidence::Resolved);
         assert!(!default_cfg.kagami.cross_lang_similar);
-        assert_eq!(default_cfg.kagami.min_similarity, DEFAULT_KAGAMI_MIN_SIMILARITY);
+        assert_eq!(
+            default_cfg.kagami.min_similarity,
+            DEFAULT_KAGAMI_MIN_SIMILARITY
+        );
         assert_eq!(default_cfg.kagami.timeout_secs, None);
         assert!(default_cfg.kagami.exclude_globs.is_empty());
     }

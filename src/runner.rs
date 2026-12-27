@@ -38,9 +38,14 @@ impl UsageLedger {
     fn start(&self, stage: &str) -> usize {
         let mut calls = self.0.lock().unwrap();
         let index = calls.len();
-        calls.push((stage.to_owned(), UsageSummary {
-            stage_calls: 1, interrupted_calls: 1, ..Default::default()
-        }));
+        calls.push((
+            stage.to_owned(),
+            UsageSummary {
+                stage_calls: 1,
+                interrupted_calls: 1,
+                ..Default::default()
+            },
+        ));
         index
     }
 
@@ -82,11 +87,18 @@ pub struct RepoReadContext {
 
 impl RepoReadContext {
     pub fn new(
-        repo: PathBuf, base_sha: String, head_sha: String, kagami: KagamiIndex,
+        repo: PathBuf,
+        base_sha: String,
+        head_sha: String,
+        kagami: KagamiIndex,
         diffs: HashMap<String, String>,
     ) -> Self {
         Self {
-            repo, base_sha, head_sha, kagami, diffs,
+            repo,
+            base_sha,
+            head_sha,
+            kagami,
+            diffs,
             usage: UsageLedger::default(),
             runtime: tokio::sync::OnceCell::new(),
             // All stages share the same allowance, including Promise.all batches.
@@ -128,34 +140,59 @@ struct RuntimeProviderConfig {
 }
 
 #[derive(Serialize)]
-struct RuntimeToolDef { name: &'static str }
+struct RuntimeToolDef {
+    name: &'static str,
+}
 
 #[derive(Serialize)]
 struct StartPayload {
-    config: RuntimeProviderConfig, instructions: String, user_input: String,
-    tools: Vec<RuntimeToolDef>, allow_tool_calls: bool, cache_key: String, max_steps: usize, final_prompt: String,
+    config: RuntimeProviderConfig,
+    instructions: String,
+    user_input: String,
+    tools: Vec<RuntimeToolDef>,
+    allow_tool_calls: bool,
+    cache_key: String,
+    max_steps: usize,
+    final_prompt: String,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum RuntimeEvent {
-    #[serde(rename = "tool")] Tool { id: u64, name: String, args: Value },
-    #[serde(rename = "cancel-tool")] CancelTool { id: u64 },
-    #[serde(rename = "prefix_ready")] PrefixReady { turn_state: Option<String> },
-    #[serde(rename = "usage")] Usage { usage: Value, #[serde(default)] cumulative: bool },
-    #[serde(rename = "result")] Result {
+    #[serde(rename = "tool")]
+    Tool { id: u64, name: String, args: Value },
+    #[serde(rename = "cancel-tool")]
+    CancelTool { id: u64 },
+    #[serde(rename = "prefix_ready")]
+    PrefixReady { turn_state: Option<String> },
+    #[serde(rename = "usage")]
+    Usage {
+        usage: Value,
+        #[serde(default)]
+        cumulative: bool,
+    },
+    #[serde(rename = "result")]
+    Result {
         text: String,
         tool_calls: usize,
-        #[serde(default)] budget_exhausted: bool,
-        #[serde(default)] turn_state: Option<String>,
+        #[serde(default)]
+        budget_exhausted: bool,
+        #[serde(default)]
+        turn_state: Option<String>,
     },
-    #[serde(rename = "error")] Error { message: String },
-    #[serde(other)] Other,
+    #[serde(rename = "error")]
+    Error { message: String },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug)]
 struct TempRuntimeFile(PathBuf);
-impl Drop for TempRuntimeFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+impl Drop for TempRuntimeFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 fn resolve_abs_temp_dir() -> Result<PathBuf> {
     let dir = std::env::temp_dir();
@@ -168,9 +205,13 @@ fn resolve_abs_temp_dir() -> Result<PathBuf> {
 }
 
 fn write_temp_runtime(temp_dir: &Path) -> Result<TempRuntimeFile> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let path = temp_dir.join(format!("kantei-runtime-{}-{nanos}.mjs", std::process::id()));
-    std::fs::write(&path, EMBEDDED_RUNTIME).with_context(|| format!("write runtime bundle to {}", path.display()))?;
+    std::fs::write(&path, EMBEDDED_RUNTIME)
+        .with_context(|| format!("write runtime bundle to {}", path.display()))?;
     Ok(TempRuntimeFile(path))
 }
 
@@ -183,7 +224,11 @@ struct SidecarGuard {
 impl SidecarGuard {
     fn new(child: tokio::process::Child) -> Self {
         let pid = child.id();
-        Self { child, pid, cleaned: false }
+        Self {
+            child,
+            pid,
+            cleaned: false,
+        }
     }
 
     async fn terminate(&mut self) {
@@ -194,10 +239,14 @@ impl SidecarGuard {
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             let pgid = format!("-{pid}");
-            let _ = std::process::Command::new("kill").args(["-TERM", "--", &pgid]).output();
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", "--", &pgid])
+                .output();
             let exited = tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await;
             if !matches!(exited, Ok(Ok(_))) {
-                let _ = std::process::Command::new("kill").args(["-KILL", "--", &pgid]).output();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &pgid])
+                    .output();
                 let _ = self.child.kill().await;
                 let _ = self.child.wait().await;
             }
@@ -217,7 +266,9 @@ impl Drop for SidecarGuard {
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             let pgid = format!("-{pid}");
-            let _ = std::process::Command::new("kill").args(["-KILL", "--", &pgid]).output();
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &pgid])
+                .output();
         }
         let _ = self.child.start_kill();
     }
@@ -230,11 +281,17 @@ pub enum ToolProfile {
 }
 
 fn tool_defs_for_profile(profile: ToolProfile) -> Vec<RuntimeToolDef> {
-    ["read_file", "rg", "kagami_blast_radius", "git_diff", "list_files"]
-        .into_iter()
-        .filter(|name| profile == ToolProfile::FullReadOnly || *name != "git_diff")
-        .map(|name| RuntimeToolDef { name })
-        .collect()
+    [
+        "read_file",
+        "rg",
+        "kagami_blast_radius",
+        "git_diff",
+        "list_files",
+    ]
+    .into_iter()
+    .filter(|name| profile == ToolProfile::FullReadOnly || *name != "git_diff")
+    .map(|name| RuntimeToolDef { name })
+    .collect()
 }
 
 fn build_runtime_provider_config(cfg: &StageConfig) -> RuntimeProviderConfig {
@@ -290,7 +347,9 @@ pub async fn acquire_stage_slot(
     let Some(latest_start) = deadline.checked_sub(minimum) else {
         return Ok(None);
     };
-    let Ok(acquired) = tokio::time::timeout_at(latest_start.into(), Arc::clone(slots).acquire_owned()).await else {
+    let Ok(acquired) =
+        tokio::time::timeout_at(latest_start.into(), Arc::clone(slots).acquire_owned()).await
+    else {
         return Ok(None);
     };
     let permit = acquired.context("llm semaphore closed")?;
@@ -300,16 +359,24 @@ pub async fn acquire_stage_slot(
 }
 
 pub async fn run_stage(
-    cfg: &StageConfig, ctx: Arc<RepoReadContext>, instructions: String, user_input: String,
-    enable_code_mode: bool, profile: ToolProfile, cache_key: String,
+    cfg: &StageConfig,
+    ctx: Arc<RepoReadContext>,
+    instructions: String,
+    user_input: String,
+    enable_code_mode: bool,
+    profile: ToolProfile,
+    cache_key: String,
 ) -> Result<StageOutput> {
     let temp_dir = resolve_abs_temp_dir()?;
     // Concurrent sidecars read the same immutable bundle. The review owns
     // its cleanup even if an individual stage is cancelled.
-    let runtime_file = ctx.runtime.get_or_try_init(|| async {
-        let dir = temp_dir.clone();
-        tokio::task::spawn_blocking(move || write_temp_runtime(&dir)).await?
-    }).await?;
+    let runtime_file = ctx
+        .runtime
+        .get_or_try_init(|| async {
+            let dir = temp_dir.clone();
+            tokio::task::spawn_blocking(move || write_temp_runtime(&dir)).await?
+        })
+        .await?;
     let mut cmd = Command::new("bun");
     cmd.arg("--no-env-file")
         .arg(&runtime_file.0)
@@ -341,8 +408,12 @@ pub async fn run_stage(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if stdin.write_all(msg.as_bytes()).await.is_err() { break; }
-            if stdin.flush().await.is_err() { break; }
+            if stdin.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdin.flush().await.is_err() {
+                break;
+            }
         }
     });
     let mut reader = BufReader::new(stdout).lines();
@@ -377,8 +448,12 @@ pub async fn run_stage(
                     continue;
                 }
             };
-            if line.trim().is_empty() { continue; }
-            let Ok(event) = serde_json::from_str::<RuntimeEvent>(&line) else { continue; };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<RuntimeEvent>(&line) else {
+                continue;
+            };
             match event {
                 RuntimeEvent::Tool { id, name, args } => {
                     ctx.usage.0.lock().unwrap()[call].1.code_mode_calls += 1;
@@ -398,11 +473,28 @@ pub async fn run_stage(
                         let _ = tx.send(turn_state.filter(|s| !s.is_empty()));
                     }
                 }
-                RuntimeEvent::Usage { usage: u, cumulative } => {
-                    let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
-                    let out = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
-                    let tot = u.get("totalTokens").or_else(|| u.get("total_tokens")).and_then(Value::as_u64).unwrap_or(inp + out);
-                    let cached = u.get("inputTokensDetails").or_else(|| u.get("input_tokens_details"))
+                RuntimeEvent::Usage {
+                    usage: u,
+                    cumulative,
+                } => {
+                    let inp = u
+                        .get("inputTokens")
+                        .or_else(|| u.get("input_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let out = u
+                        .get("outputTokens")
+                        .or_else(|| u.get("output_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let tot = u
+                        .get("totalTokens")
+                        .or_else(|| u.get("total_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(inp + out);
+                    let cached = u
+                        .get("inputTokensDetails")
+                        .or_else(|| u.get("input_tokens_details"))
                         .and_then(|d| d.get("cachedTokens").or_else(|| d.get("cached_tokens")))
                         .and_then(Value::as_u64);
                     let mut calls = ctx.usage.0.lock().unwrap();
@@ -424,7 +516,12 @@ pub async fn run_stage(
                     usage.output_tokens += out;
                     usage.total_tokens += tot;
                 }
-                RuntimeEvent::Result { text, tool_calls, budget_exhausted: exhausted, turn_state: ts } => {
+                RuntimeEvent::Result {
+                    text,
+                    tool_calls,
+                    budget_exhausted: exhausted,
+                    turn_state: ts,
+                } => {
                     let mut calls = ctx.usage.0.lock().unwrap();
                     calls[call].1.code_mode_calls = tool_calls;
                     calls[call].1.interrupted_calls = 0;
@@ -441,7 +538,8 @@ pub async fn run_stage(
             }
         }
         Ok::<(), anyhow::Error>(())
-    }).await;
+    })
+    .await;
     drop(tx);
     writer_task.abort();
     guard.terminate().await;
@@ -456,8 +554,17 @@ pub async fn run_stage(
         Ok(Err(e)) => bail!("{e} (stderr: {})", stderr_buf.trim()),
         Ok(Ok(())) => {}
     }
-    let text = final_text.ok_or_else(|| anyhow::anyhow!("runtime exited without result (stderr: {})", stderr_buf.trim()))?;
-    Ok(StageOutput { text, budget_exhausted, turn_state })
+    let text = final_text.ok_or_else(|| {
+        anyhow::anyhow!(
+            "runtime exited without result (stderr: {})",
+            stderr_buf.trim()
+        )
+    })?;
+    Ok(StageOutput {
+        text,
+        budget_exhausted,
+        turn_state,
+    })
 }
 
 fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
@@ -537,24 +644,54 @@ fn parse_blast_query(args: &Value) -> Result<BlastQuery, String> {
     })
 }
 
-async fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, args: &Value) -> Result<Value, String> {
+async fn dispatch_tool(
+    ctx: &RepoReadContext,
+    profile: ToolProfile,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     if profile == ToolProfile::ApproachStageA && name == "git_diff" {
         return Err("git_diff is disabled in Approach Challenger Stage A".to_string());
     }
     let slot = Arc::clone(&ctx.tool_slots).acquire_owned().await.unwrap();
-    let git_ref = match args.get("ref").and_then(Value::as_str) { Some("base") => ctx.base_sha.as_str(), _ => ctx.head_sha.as_str() };
+    let git_ref = match args.get("ref").and_then(Value::as_str) {
+        Some("base") => ctx.base_sha.as_str(),
+        _ => ctx.head_sha.as_str(),
+    };
     match name {
         "read_file" => {
-            let path = args.get("path").and_then(Value::as_str).ok_or("missing path")?;
-            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-            let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start.saturating_add(119) as u64) as usize;
-            git::read_file_at_ref(&ctx.repo, git_ref, path, start, end).await.map(Value::String).map_err(|e| e.to_string())
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing path")?;
+            let start = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .unwrap_or(start.saturating_add(119) as u64) as usize;
+            git::read_file_at_ref(&ctx.repo, git_ref, path, start, end)
+                .await
+                .map(Value::String)
+                .map_err(|e| e.to_string())
         }
         "rg" => {
-            let pattern = args.get("pattern").and_then(Value::as_str).ok_or("missing pattern")?;
+            let pattern = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .ok_or("missing pattern")?;
             let path_glob = args.get("path_glob").and_then(Value::as_str);
-            let max_matches = args.get("max_matches").and_then(Value::as_u64).unwrap_or(40) as usize;
-            git::git_grep_at_ref(&ctx.repo, git_ref, pattern, path_glob, max_matches).await.map(Value::String).map_err(|e| e.to_string())
+            let max_matches = args
+                .get("max_matches")
+                .and_then(Value::as_u64)
+                .unwrap_or(40) as usize;
+            git::git_grep_at_ref(&ctx.repo, git_ref, pattern, path_glob, max_matches)
+                .await
+                .map(Value::String)
+                .map_err(|e| e.to_string())
         }
         "kagami_blast_radius" => {
             let query = parse_blast_query(args)?;
@@ -564,13 +701,17 @@ async fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, 
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 index.blast_radius(&query)
-            }).await.map_err(|e| e.to_string())?
+            })
+            .await
+            .map_err(|e| e.to_string())?
         }
         "git_diff" => {
             let path = args.get("path").and_then(Value::as_str);
             let offset = match args.get("offset_bytes") {
                 None => 0,
-                Some(n) => n.as_u64().and_then(|i| usize::try_from(i).ok())
+                Some(n) => n
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
                     .ok_or("offset_bytes must be a nonnegative integer")?,
             };
             // A path-limited git diff can turn a rename into an addition.
@@ -579,7 +720,8 @@ async fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, 
             let patch = match path.and_then(|p| ctx.diffs.get(p)) {
                 Some(section) => section,
                 None => {
-                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path).await
+                    fetched = git::diff_text(&ctx.repo, &ctx.base_sha, &ctx.head_sha, path)
+                        .await
                         .map_err(|e| e.to_string())?;
                     &fetched
                 }
@@ -596,14 +738,20 @@ async fn dispatch_tool(ctx: &RepoReadContext, profile: ToolProfile, name: &str, 
         "list_files" => {
             let prefix = args.get("prefix").and_then(Value::as_str);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-            git::list_files_at_ref(&ctx.repo, git_ref, prefix, limit).await.map(|v| json!(v)).map_err(|e| e.to_string())
+            git::list_files_at_ref(&ctx.repo, git_ref, prefix, limit)
+                .await
+                .map(|v| json!(v))
+                .map_err(|e| e.to_string())
         }
         other => Err(format!("unknown read-only tool: {other}")),
     }
 }
 
 pub fn repo_display(path: &Path) -> String {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string()
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -617,13 +765,27 @@ mod tests {
         let held = slots.acquire().await.unwrap();
         let deadline = Instant::now() + minimum + Duration::from_millis(20);
         let queued = acquire_stage_slot(&slots, deadline, minimum);
-        assert!(tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap().unwrap().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), queued)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         drop(held);
 
         // Even an immediately available slot cannot revive a stale repair.
         let deadline = Instant::now() + Duration::from_secs(15);
-        assert!(acquire_stage_slot(&slots, deadline, Duration::from_secs(20)).await.unwrap().is_none());
-        let (permit, time_ms) = acquire_stage_slot(&slots, deadline, minimum).await.unwrap().unwrap();
+        assert!(
+            acquire_stage_slot(&slots, deadline, Duration::from_secs(20))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (permit, time_ms) = acquire_stage_slot(&slots, deadline, minimum)
+            .await
+            .unwrap()
+            .unwrap();
         assert!((5_000..=15_000).contains(&time_ms));
         assert_eq!(slots.available_permits(), 0);
         drop(permit);
@@ -691,10 +853,8 @@ mod tests {
         use crate::kagami::{DEFAULT_KAGAMI_TIMEOUT, KagamiAnalysisOptions, KagamiDiffScope};
         use std::process::Command as StdCommand;
 
-        let dir = std::env::temp_dir().join(format!(
-            "kantei-runner-blast-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kantei-runner-blast-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("docs")).unwrap();
@@ -776,8 +936,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("docs/api.md"), "# API\n\nDetails.\n").unwrap();
-        std::fs::write(dir.join("tests/integration.rs"), "#[test]\nfn it_works() {}\n").unwrap();
-        std::fs::write(dir.join("src/[id].ts"), "export const dynamicRoute = true;\n").unwrap();
+        std::fs::write(
+            dir.join("tests/integration.rs"),
+            "#[test]\nfn it_works() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/[id].ts"),
+            "export const dynamicRoute = true;\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/i.ts"), "export const staticRoute = true;\n").unwrap();
         run_git(&["add", "-A"]);
         run_git(&["commit", "-q", "-m", "head"]);
@@ -800,7 +968,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "git_diff",
             &json!({ "path": "src/[id].ts" }),
-        ).await
+        )
+        .await
         .unwrap();
         let patch = diff.as_str().unwrap();
         assert!(patch.contains("+export const dynamicRoute"));
@@ -812,7 +981,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "README.md", "direction": "callees" }),
-        ).await
+        )
+        .await
         .expect("omitting symbol on .md should default to <doc>");
         assert_eq!(md_br["target"]["name"], "<doc>");
         assert_eq!(md_br["target"]["file"], "README.md");
@@ -828,7 +998,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "README.md", "direction": "callees", "no_tests": true }),
-        ).await
+        )
+        .await
         .unwrap();
         assert!(
             md_br_no_tests["impacts"]
@@ -850,7 +1021,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs" }),
-        ).await
+        )
+        .await
         .unwrap_err();
         assert!(err.contains("missing symbol"), "err={err}");
 
@@ -860,7 +1032,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callers" }),
-        ).await
+        )
+        .await
         .unwrap();
         let caller_syms: Vec<&str> = callers["impacts"]
             .as_array()
@@ -868,15 +1041,22 @@ mod tests {
             .iter()
             .filter_map(|i| i["symbol"].as_str())
             .collect();
-        assert!(caller_syms.contains(&"prod_caller"), "callers={caller_syms:?}");
-        assert!(!caller_syms.contains(&"callee_fn"), "callers={caller_syms:?}");
+        assert!(
+            caller_syms.contains(&"prod_caller"),
+            "callers={caller_syms:?}"
+        );
+        assert!(
+            !caller_syms.contains(&"callee_fn"),
+            "callers={caller_syms:?}"
+        );
 
         let callees = dispatch_tool(
             &ctx,
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "callees" }),
-        ).await
+        )
+        .await
         .unwrap();
         let callee_syms: Vec<&str> = callees["impacts"]
             .as_array()
@@ -884,11 +1064,20 @@ mod tests {
             .iter()
             .filter_map(|i| i["symbol"].as_str())
             .collect();
-        assert!(callee_syms.contains(&"callee_fn"), "callees={callee_syms:?}");
-        assert!(!callee_syms.contains(&"prod_caller"), "callees={callee_syms:?}");
+        assert!(
+            callee_syms.contains(&"callee_fn"),
+            "callees={callee_syms:?}"
+        );
+        assert!(
+            !callee_syms.contains(&"prod_caller"),
+            "callees={callee_syms:?}"
+        );
 
         // 4. no_tests filters test callers; default includes them
-        assert!(caller_syms.contains(&"test_caller"), "callers={caller_syms:?}");
+        assert!(
+            caller_syms.contains(&"test_caller"),
+            "callers={caller_syms:?}"
+        );
         let no_tests = dispatch_tool(
             &ctx,
             ToolProfile::FullReadOnly,
@@ -902,7 +1091,10 @@ mod tests {
             .iter()
             .filter_map(|i| i["symbol"].as_str())
             .collect();
-        assert!(!no_test_syms.contains(&"test_caller"), "no_tests={no_test_syms:?}");
+        assert!(
+            !no_test_syms.contains(&"test_caller"),
+            "no_tests={no_test_syms:?}"
+        );
 
         // 5. no_docs & no_cross_lang filter Markdown DocRef impacts
         assert!(
@@ -948,7 +1140,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "target_fn", "depth": 3 }),
-        ).await
+        )
+        .await
         .unwrap();
         assert!(
             without_env["impacts"]
@@ -980,7 +1173,8 @@ mod tests {
             ToolProfile::FullReadOnly,
             "kagami_blast_radius",
             &json!({ "file": "src/lib.rs", "symbol": "old_entry", "ref": "base" }),
-        ).await
+        )
+        .await
         .unwrap();
         assert_eq!(base_res["target"]["name"], "old_entry");
 
@@ -991,7 +1185,8 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "direction": "sideways" }),
-            ).await
+            )
+            .await
             .is_err()
         );
         assert!(
@@ -1000,7 +1195,8 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "ref": "main" }),
-            ).await
+            )
+            .await
             .is_err()
         );
         assert!(
@@ -1009,7 +1205,8 @@ mod tests {
                 ToolProfile::FullReadOnly,
                 "kagami_blast_radius",
                 &json!({ "file": "src/lib.rs", "symbol": "target_fn", "no_tests": "yes" }),
-            ).await
+            )
+            .await
             .is_err()
         );
 

@@ -6,7 +6,9 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use kagami::cache::GraphSnapshot;
 use kagami::config::{KagamiConfig, normalize_rel_path, parse_allowlist};
 use kagami::graph::blast::{BlastOptions, Direction, analyze_blast_snapshot};
-use kagami::graph::dead::{DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot};
+use kagami::graph::dead::{
+    DeadKinds, DeadOptions, DeadReport, DeadScope, DeadSymbol, analyze_dead, analyze_dead_snapshot,
+};
 use kagami::graph::scip::{apply_scip_overlay, load_scip_file};
 use kagami::graph::{CodeGraph, SourceBuildOptions};
 use kagami::ir::IrFunc;
@@ -153,7 +155,11 @@ impl KagamiAnalysisOptions {
         let mut seen_idx: HashMap<ScipDedupKey, usize> = HashMap::new();
         for raw in &cfg.scip_files {
             let p = PathBuf::from(raw);
-            let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
             let key = dedup_key(&resolved);
             if let std::collections::hash_map::Entry::Vacant(e) = seen_idx.entry(key) {
                 e.insert(scip_files.len());
@@ -306,7 +312,11 @@ pub struct ChangedBoundarySummary {
 }
 
 impl ChangedBoundarySummary {
-    pub fn format_boundary_summary(&self, max_bytes: usize, shard: Option<&[String]>) -> Option<String> {
+    pub fn format_boundary_summary(
+        &self,
+        max_bytes: usize,
+        shard: Option<&[String]>,
+    ) -> Option<String> {
         let interesting: Vec<&ChangedSymbolBoundary> = self
             .symbols
             .iter()
@@ -360,7 +370,8 @@ impl ChangedBoundarySummary {
             if !sym.bridges.is_empty() {
                 let mut bridges: Vec<_> = sym.bridges.iter().collect();
                 bridges.sort_by_cached_key(|edge| git::is_generated_or_artifact(&edge.file, &[]));
-                let b_parts: Vec<String> = bridges.into_iter()
+                let b_parts: Vec<String> = bridges
+                    .into_iter()
                     .take(4)
                     .map(|b| match &b.via_bridge {
                         Some(via) => format!(
@@ -470,7 +481,9 @@ impl KagamiDiffScope {
             }
             let base_path = norm_old.as_ref().unwrap_or(&norm_path);
             if !norm_path.is_empty() && !f.status.starts_with('A') && !f.status.starts_with('D') {
-                scope.head_to_base.insert(norm_path.clone(), base_path.clone());
+                scope
+                    .head_to_base
+                    .insert(norm_path.clone(), base_path.clone());
             }
             if (f.status.starts_with('R') || f.old_path.is_some())
                 && (is_markdown_path(&norm_path)
@@ -528,7 +541,9 @@ impl KagamiDiffScope {
                 scope.code_prod_paths.push(norm);
             }
         }
-        scope.prod_deletion_paths.extend(scope.code_prod_paths.iter().cloned());
+        scope
+            .prod_deletion_paths
+            .extend(scope.code_prod_paths.iter().cloned());
         scope.has_code_deletions = !scope.code_prod_paths.is_empty();
         scope.has_any_deletions = !scope.all_changed_paths.is_empty();
         scope
@@ -610,8 +625,12 @@ impl DeadFindings {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum UnchangedDeadOutcome {
-    Skipped { reason: &'static str },
-    Suppressed { raw_count: usize },
+    Skipped {
+        reason: &'static str,
+    },
+    Suppressed {
+        raw_count: usize,
+    },
     Empty,
     Error,
     #[serde(rename = "ok")]
@@ -696,7 +715,12 @@ impl IndexedRef {
     }
 
     fn dead_key(&self, sym: &Symbol, file: &str) -> DeadKey {
-        (file.to_owned(), self.mod_scope(sym).to_owned(), sym.qualified_name.clone(), sym.kind)
+        (
+            file.to_owned(),
+            self.mod_scope(sym).to_owned(),
+            sym.qualified_name.clone(),
+            sym.kind,
+        )
     }
 }
 
@@ -877,7 +901,9 @@ where
 
 fn normalize_path(raw: &str) -> String {
     let norm = normalize_rel_path(raw);
-    norm.trim_start_matches('/').trim_end_matches('/').to_string()
+    norm.trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn has_meta_dir_component(rel_path: &str) -> bool {
@@ -1238,7 +1264,11 @@ fn build_indexed_ref(
     mut head: Option<(&KagamiDiffScope, &mut HeadPasses)>,
 ) -> Result<IndexedRef, String> {
     let t0 = Instant::now();
-    let scip_files = if head.is_some() { options.scip_files.as_slice() } else { &[] };
+    let scip_files = if head.is_some() {
+        options.scip_files.as_slice()
+    } else {
+        &[]
+    };
     let parse_timeout_micros = if timeout.is_zero() {
         Some(1)
     } else {
@@ -1339,9 +1369,10 @@ fn build_indexed_ref(
                 if extra_ignores.is_match(&blob.path)
                     || dot_ignore.is_ignored(&blob.path)
                     || is_minified_asset(&blob.path)
-                    || kantei_excludes
-                        .as_ref()
-                        .is_some_and(|ex| ex.matched_path_or_any_parents(&blob.path, false).is_ignore())
+                    || kantei_excludes.as_ref().is_some_and(|ex| {
+                        ex.matched_path_or_any_parents(&blob.path, false)
+                            .is_ignore()
+                    })
                 {
                     continue;
                 }
@@ -1396,7 +1427,10 @@ fn build_indexed_ref(
         };
         drop(blob_map);
         let mut graph = CodeGraph::build_from_sources(&sources, &build_opts)?;
-        if head.as_ref().is_none_or(|(scope, _)| scope.review_excludes.is_none()) {
+        if head
+            .as_ref()
+            .is_none_or(|(scope, _)| scope.review_excludes.is_none())
+        {
             sources.clear();
         }
         let dead_mod_scopes = dead_mod_scope_map(&graph);
@@ -1448,7 +1482,8 @@ fn build_indexed_ref(
             passes.errors = scip_errors;
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
-            passes.boundaries = KagamiIndex::changed_symbol_boundaries(&graph, scope, &sources, budget);
+            passes.boundaries =
+                KagamiIndex::changed_symbol_boundaries(&graph, scope, &sources, budget);
             bound_time = start.elapsed();
             passes.bound_ms = bound_time.as_millis();
         }
@@ -1466,10 +1501,13 @@ fn build_indexed_ref(
                 if !scope.changed_lines_by_file.is_empty() {
                     funcs.extend(ext.ir_funcs.into_iter().filter(|f| !f.is_test));
                 }
-                trace_files.insert(ext.file, TraceFile {
-                    total_lines: ext.total_lines,
-                    rust_uses: ext.rust_uses,
-                });
+                trace_files.insert(
+                    ext.file,
+                    TraceFile {
+                        total_lines: ext.total_lines,
+                        rust_uses: ext.rust_uses,
+                    },
+                );
             }
         }
         let snapshot = GraphSnapshot::from_graph_parts(
@@ -1480,7 +1518,8 @@ fn build_indexed_ref(
             &graph.unresolved_doc_links,
             &graph.file_doc_refs,
             &graph.go_build_tagged_files,
-        ).context("unindexed graph endpoint")?;
+        )
+        .context("unindexed graph endpoint")?;
         let index = IndexedRef {
             graph: snapshot,
             trace_outgoing: OnceLock::new(),
@@ -1497,7 +1536,9 @@ fn build_indexed_ref(
         Ok((index, funcs))
     })
     .map(|(index, funcs)| {
-        if let Some((scope, passes)) = head && !scope.code_prod_paths.is_empty() {
+        if let Some((scope, passes)) = head
+            && !scope.code_prod_paths.is_empty()
+        {
             let budget = post_index_pass_budget(timeout, t0.elapsed());
             let start = Instant::now();
             match KagamiIndex::similar_for_scope(options, scope, funcs, budget) {
@@ -1530,14 +1571,10 @@ fn build_indexed_ref(
 fn validate_scip_source(source: &ScipSource, analysis_root: &Path) -> Result<PathBuf> {
     let target = if source.repo_confined {
         let canon_root = std::fs::canonicalize(analysis_root).with_context(|| {
-            format!(
-                "canonicalize repository root '{}'",
-                analysis_root.display()
-            )
+            format!("canonicalize repository root '{}'", analysis_root.display())
         })?;
-        let canon_file = std::fs::canonicalize(&source.path).with_context(|| {
-            format!("resolve configured scip path '{}'", source.path.display())
-        })?;
+        let canon_file = std::fs::canonicalize(&source.path)
+            .with_context(|| format!("resolve configured scip path '{}'", source.path.display()))?;
         if !canon_file.starts_with(&canon_root) {
             bail!(
                 "configured scip path '{}' escapes repository root '{}'",
@@ -1581,10 +1618,7 @@ fn dead_mod_scope_map(graph: &CodeGraph) -> DeadModScopes {
     map
 }
 
-fn dead_symbol_mod_scope(
-    scope_map: &DeadModScopes,
-    sym: &DeadSymbol,
-) -> String {
+fn dead_symbol_mod_scope(scope_map: &DeadModScopes, sym: &DeadSymbol) -> String {
     scope_map
         .get(&(
             sym.file.clone(),
@@ -1676,7 +1710,11 @@ where
 }
 
 fn dead_reason_rank(reason: &str) -> u8 {
-    if reason == "unreachable_cluster" { 1 } else { 0 }
+    if reason == "unreachable_cluster" {
+        1
+    } else {
+        0
+    }
 }
 
 fn has_config_or_ignore_drift(changed: &HashSet<String>, allowlist_path: &str) -> bool {
@@ -1774,7 +1812,11 @@ impl KagamiIndex {
     ) -> (Self, KagamiPreflight) {
         let t0 = Instant::now();
         let mut focus_set: HashSet<String> = scope.all_changed_paths.clone();
-        for p in scope.code_prod_paths.iter().chain(scope.changed_md_paths.iter()) {
+        for p in scope
+            .code_prod_paths
+            .iter()
+            .chain(scope.changed_md_paths.iter())
+        {
             let norm = normalize_path(p);
             if !norm.is_empty() {
                 focus_set.insert(norm);
@@ -1813,7 +1855,10 @@ impl KagamiIndex {
                     "error",
                     format!("{err} ({}ms)", t0.elapsed().as_millis()),
                 );
-                return (index, KagamiPreflight::empty(diag, "head index unavailable"));
+                return (
+                    index,
+                    KagamiPreflight::empty(diag, "head index unavailable"),
+                );
             }
         };
 
@@ -1826,7 +1871,13 @@ impl KagamiIndex {
             String::new()
         };
 
-        let HeadPasses { boundaries, bound_ms, similar, sim_ms, mut errors } = passes;
+        let HeadPasses {
+            boundaries,
+            bound_ms,
+            similar,
+            sim_ms,
+            mut errors,
+        } = passes;
 
         if scope.code_prod_paths.is_empty()
             && scope.changed_md_paths.is_empty()
@@ -1905,7 +1956,8 @@ impl KagamiIndex {
                     ", unchanged_dead=suppressed({raw_count}>{UNCHANGED_DEAD_CIRCUIT_BREAKER}, {unchanged_ms}ms)"
                 ),
                 UnchangedDeadOutcome::Report(report) => format!(
-                    ", unchanged_dead={} ({unchanged_ms}ms)", report.total_unchanged_dead
+                    ", unchanged_dead={} ({unchanged_ms}ms)",
+                    report.total_unchanged_dead
                 ),
                 _ => String::new(),
             };
@@ -2105,11 +2157,15 @@ impl KagamiIndex {
         remaining: Duration,
     ) -> Result<UnchangedDeadOutcome, String> {
         if self.inner.base_sha == self.inner.head_sha || scope.prod_deletion_paths.is_empty() {
-            return Ok(UnchangedDeadOutcome::Skipped { reason: "no production code deletions" });
+            return Ok(UnchangedDeadOutcome::Skipped {
+                reason: "no production code deletions",
+            });
         }
         let head_idx = self.resolve_ref(false)?;
         if has_config_or_ignore_drift(&scope.all_changed_paths, &head_idx.allowlist_path) {
-            return Ok(UnchangedDeadOutcome::Skipped { reason: "Kagami config, allowlist or ignore rules changed" });
+            return Ok(UnchangedDeadOutcome::Skipped {
+                reason: "Kagami config, allowlist or ignore rules changed",
+            });
         }
         // Skip optional unchanged-file orphan scan if preflight budget is exhausted,
         // and check remaining budget BEFORE calling resolve_ref(true) so a tight preflight
@@ -2117,12 +2173,16 @@ impl KagamiIndex {
         if remaining.is_zero()
             || (self.inner.base.get().is_none() && remaining.as_millis() <= head_idx.build_ms)
         {
-            return Ok(UnchangedDeadOutcome::Skipped { reason: "insufficient analysis time" });
+            return Ok(UnchangedDeadOutcome::Skipped {
+                reason: "insufficient analysis time",
+            });
         }
 
         let base_idx = self.resolve_ref(true)?;
         if has_config_or_ignore_drift(&scope.all_changed_paths, &base_idx.allowlist_path) {
-            return Ok(UnchangedDeadOutcome::Skipped { reason: "Kagami config, allowlist or ignore rules changed" });
+            return Ok(UnchangedDeadOutcome::Skipped {
+                reason: "Kagami config, allowlist or ignore rules changed",
+            });
         }
 
         let code_langs = non_markdown_langs();
@@ -2143,7 +2203,8 @@ impl KagamiIndex {
             return Ok(UnchangedDeadOutcome::Empty);
         }
 
-        let mut head_dead_keys: HashSet<DeadKey> = HashSet::with_capacity(head_report.symbols.len());
+        let mut head_dead_keys: HashSet<DeadKey> =
+            HashSet::with_capacity(head_report.symbols.len());
         let mut unchanged_post: Vec<DeadSymbol> = Vec::new();
         for sym in head_report.symbols {
             let mod_scope = dead_symbol_mod_scope(&head_idx.dead_mod_scopes, &sym);
@@ -2195,7 +2256,12 @@ impl KagamiIndex {
         // wrapper to cite the actual deleted call site rather than stopping at the wrapper.
         // InterfaceCall is a possible blast caller, not unconditional liveness.
         // Conditional dispatch is attributed through interface_impls below.
-        let skip_edge = |kind| matches!(kind, EdgeKind::EnvRef | EdgeKind::DocRef | EdgeKind::InterfaceCall);
+        let skip_edge = |kind| {
+            matches!(
+                kind,
+                EdgeKind::EnvRef | EdgeKind::DocRef | EdgeKind::InterfaceCall
+            )
+        };
         let mut head_live_edges: HashSet<(DeadKey, DeadKey)> = HashSet::new();
         for edge in &head_idx.graph.edges {
             if skip_edge(edge.kind) {
@@ -2216,15 +2282,24 @@ impl KagamiIndex {
             if sym.is_test || sym.lang == Language::Markdown {
                 continue;
             }
-            let key = (sym.file.as_str(), base_idx.mod_scope(sym), sym.qualified_name.as_str(), sym.kind);
-            base_syms_by_key.entry(key).or_insert_with(Vec::new).push(i as u32);
+            let key = (
+                sym.file.as_str(),
+                base_idx.mod_scope(sym),
+                sym.qualified_name.as_str(),
+                sym.kind,
+            );
+            base_syms_by_key
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push(i as u32);
         }
 
         // Reverse prod-liveness edges, including interface implementation hops.
         let mut rev_adj = vec![Vec::new(); base.symbols.len()];
         for edge in &base.edges {
             let src = &base.symbols[edge.from as usize];
-            if skip_edge(edge.kind) || src.is_test
+            if skip_edge(edge.kind)
+                || src.is_test
                 || (src.lang == Language::Markdown
                     && matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec))
             {
@@ -2243,13 +2318,21 @@ impl KagamiIndex {
         }
 
         let as_head_key = |sym: &Symbol| {
-            let path = base_to_head.get(sym.file.as_str()).copied().unwrap_or(&sym.file);
+            let path = base_to_head
+                .get(sym.file.as_str())
+                .copied()
+                .unwrap_or(&sym.file);
             base_idx.dead_key(sym, path)
         };
         let mut attributed: Vec<UnchangedDeadSymbol> = Vec::new();
         for cand in newly_dead {
             let mod_scope = dead_symbol_mod_scope(&head_idx.dead_mod_scopes, &cand);
-            let key = (cand.file.as_str(), mod_scope.as_str(), cand.symbol.as_str(), cand.kind);
+            let key = (
+                cand.file.as_str(),
+                mod_scope.as_str(),
+                cand.symbol.as_str(),
+                cand.kind,
+            );
             let Some(start_ids) = base_syms_by_key.get(&key) else {
                 // Must exist in base_idx.graph.symbols (eliminates newly unignored files or base parse timeouts).
                 continue;
@@ -2410,10 +2493,7 @@ impl KagamiIndex {
         let changed_md_set: HashSet<&str> =
             scope.changed_md_paths.iter().map(String::as_str).collect();
         let any_md_changed = !changed_md_set.is_empty()
-            || scope
-                .all_changed_paths
-                .iter()
-                .any(|p| is_markdown_path(p));
+            || scope.all_changed_paths.iter().any(|p| is_markdown_path(p));
         let referencing_docs =
             docs_referencing_changed_files(&head_idx.graph, &scope.all_changed_paths);
 
@@ -2465,9 +2545,7 @@ impl KagamiIndex {
                 );
                 let mut base_counts: HashMap<(String, String, String), usize> = HashMap::new();
                 for s in base_report.symbols {
-                    *base_counts
-                        .entry((s.file, s.symbol, s.reason))
-                        .or_insert(0) += 1;
+                    *base_counts.entry((s.file, s.symbol, s.reason)).or_insert(0) += 1;
                 }
                 relevant
                     .into_iter()
@@ -2481,11 +2559,7 @@ impl KagamiIndex {
                         } else {
                             d.symbol.clone()
                         };
-                        let key = (
-                            base_file.to_string(),
-                            expected_base_sym,
-                            d.reason.clone(),
-                        );
+                        let key = (base_file.to_string(), expected_base_sym, d.reason.clone());
                         if let Some(count) = base_counts.get_mut(&key)
                             && *count > 0
                         {
@@ -2526,7 +2600,10 @@ impl KagamiIndex {
         report.unreferenced = unreferenced;
         report.unreachable_clusters = unreachable_clusters;
         report.symbols = final_symbols;
-        Ok(Some(DeadFindings::limited(report, DOC_DIAGNOSTICS_ROW_LIMIT)))
+        Ok(Some(DeadFindings::limited(
+            report,
+            DOC_DIAGNOSTICS_ROW_LIMIT,
+        )))
     }
 
     fn similar_for_scope(
@@ -2565,11 +2642,15 @@ impl KagamiIndex {
             let a_hit = scope
                 .changed_lines_by_file
                 .get(&pair.file_a)
-                .is_some_and(|lines| lines.overlaps_span(pair.span_a.start_line, pair.span_a.end_line));
+                .is_some_and(|lines| {
+                    lines.overlaps_span(pair.span_a.start_line, pair.span_a.end_line)
+                });
             let b_hit = scope
                 .changed_lines_by_file
                 .get(&pair.file_b)
-                .is_some_and(|lines| lines.overlaps_span(pair.span_b.start_line, pair.span_b.end_line));
+                .is_some_and(|lines| {
+                    lines.overlaps_span(pair.span_b.start_line, pair.span_b.end_line)
+                });
             a_hit || b_hit
         });
         Ok(pairs)
@@ -2581,7 +2662,10 @@ impl KagamiIndex {
         sources: &[(String, Arc<[u8]>)],
         timeout: Duration,
     ) -> Option<ChangedBoundarySummary> {
-        if timeout.is_zero() || scope.code_prod_paths.is_empty() || scope.changed_lines_by_file.is_empty() {
+        if timeout.is_zero()
+            || scope.code_prod_paths.is_empty()
+            || scope.changed_lines_by_file.is_empty()
+        {
             return None;
         }
         let t0 = Instant::now();
@@ -2625,17 +2709,26 @@ impl KagamiIndex {
         let mut included_by = HashMap::<_, Vec<_>>::new();
         let mut includes = HashMap::<_, HashMap<_, _>>::new();
         for link in &graph.file_doc_refs {
-            let Some(owner) = graph.symbols.get(&link.from_symbol_id) else { continue };
+            let Some(owner) = graph.symbols.get(&link.from_symbol_id) else {
+                continue;
+            };
             if owner.lang == Language::Markdown || owner.is_test || git::is_test_path(&owner.file) {
                 continue;
             }
             if prod_paths.contains(&link.target_file) {
-                included_by.entry(&link.target_file).or_default().push(owner);
+                included_by
+                    .entry(&link.target_file)
+                    .or_default()
+                    .push(owner);
             }
             if prod_paths.contains(&owner.file)
-                && !link.target_is_test && !git::is_test_path(&link.target_file)
+                && !link.target_is_test
+                && !git::is_test_path(&link.target_file)
             {
-                includes.entry(&owner.id).or_default().insert(&link.target_file, link.target_lang);
+                includes
+                    .entry(&owner.id)
+                    .or_default()
+                    .insert(&link.target_file, link.target_lang);
             }
         }
 
@@ -2643,19 +2736,23 @@ impl KagamiIndex {
         // block uses up the analysis limit. Connected symbols come first.
         if candidates.len() > MAX_BLAST_ANALYSIS_SYMBOLS {
             let mut ranks = HashMap::new();
-            let mut ranked: Vec<_> = candidates.into_iter().map(|sym| {
-                let isolated = !graph.incoming.contains_key(&sym.id)
-                    && !graph.outgoing.contains_key(&sym.id)
-                    && !includes.contains_key(&sym.id)
-                    && !included_by.contains_key(&sym.file);
-                let rank = ranks.entry((isolated, &sym.file)).or_insert(0usize);
-                *rank += 1;
-                ((isolated, *rank), sym)
-            }).collect();
+            let mut ranked: Vec<_> = candidates
+                .into_iter()
+                .map(|sym| {
+                    let isolated = !graph.incoming.contains_key(&sym.id)
+                        && !graph.outgoing.contains_key(&sym.id)
+                        && !includes.contains_key(&sym.id)
+                        && !included_by.contains_key(&sym.file);
+                    let rank = ranks.entry((isolated, &sym.file)).or_insert(0usize);
+                    *rank += 1;
+                    ((isolated, *rank), sym)
+                })
+                .collect();
             ranked.sort_by_key(|(key, _)| *key);
             candidates = ranked.into_iter().map(|(_, sym)| sym).collect();
         }
-        let sources: HashMap<_, _> = sources.iter()
+        let sources: HashMap<_, _> = sources
+            .iter()
             .map(|(path, bytes)| (path.as_str(), bytes.as_ref()))
             .collect();
         let mut eligible_files = HashMap::new();
@@ -2684,23 +2781,35 @@ impl KagamiIndex {
                 let mut seen = HashSet::new();
                 for &idx in indices.into_iter().flatten() {
                     let edge = &graph.edges[idx];
-                    let id = if direction == "caller" { &edge.from } else { &edge.to };
+                    let id = if direction == "caller" {
+                        &edge.from
+                    } else {
+                        &edge.to
+                    };
                     if id == &sym.id || edge.kind == EdgeKind::AssertionLink {
                         continue;
                     }
-                    let Some(other) = graph.symbols.get(id) else { continue };
-                    if other.lang == Language::Markdown || other.is_test || git::is_test_path(&other.file) {
+                    let Some(other) = graph.symbols.get(id) else {
+                        continue;
+                    };
+                    if other.lang == Language::Markdown
+                        || other.is_test
+                        || git::is_test_path(&other.file)
+                    {
                         continue;
                     }
-                    if direction == "caller" && edge.kind == EdgeKind::Calls
-                        && edge.confidence >= Confidence::Resolved && edge.file == other.file
+                    if direction == "caller"
+                        && edge.kind == EdgeKind::Calls
+                        && edge.confidence >= Confidence::Resolved
+                        && edge.file == other.file
                         && let Some(globs) = &scope.review_excludes
                         && !other.is_generated
-                        && (other.file != sym.file || !scope.changed_lines_by_file[&sym.file]
-                            .overlaps_span(edge.line.saturating_sub(3), edge.line + 3))
-                        && *eligible_files.entry(other.file.as_str()).or_insert_with(|| {
-                            !git::is_generated_or_artifact(&other.file, globs)
-                        })
+                        && (other.file != sym.file
+                            || !scope.changed_lines_by_file[&sym.file]
+                                .overlaps_span(edge.line.saturating_sub(3), edge.line + 3))
+                        && *eligible_files
+                            .entry(other.file.as_str())
+                            .or_insert_with(|| !git::is_generated_or_artifact(&other.file, globs))
                     {
                         samples.push((other, edge));
                     }
@@ -2719,9 +2828,19 @@ impl KagamiIndex {
                         }
                     }
                     let cross_lang = edge.cross_lang || other.lang != sym.lang;
-                    if (edge.via_bridge.is_some() || cross_lang
-                        || matches!(edge.kind, EdgeKind::WireRpc | EdgeKind::CliExec | EdgeKind::EnvRef))
-                        && bridge_seen.insert((direction, &other.file, &other.qualified_name, edge.kind, &edge.via_bridge))
+                    if (edge.via_bridge.is_some()
+                        || cross_lang
+                        || matches!(
+                            edge.kind,
+                            EdgeKind::WireRpc | EdgeKind::CliExec | EdgeKind::EnvRef
+                        ))
+                        && bridge_seen.insert((
+                            direction,
+                            &other.file,
+                            &other.qualified_name,
+                            edge.kind,
+                            &edge.via_bridge,
+                        ))
                     {
                         bridges.push(CrossBoundaryEdge {
                             direction: direction.to_string(),
@@ -2736,7 +2855,9 @@ impl KagamiIndex {
                 }
                 // As in blast-radius, prefer a direct symbol edge over a
                 // second link from the same owner to the whole file.
-                if direction == "caller" && let Some(owners) = included_by.get(&sym.file) {
+                if direction == "caller"
+                    && let Some(owners) = included_by.get(&sym.file)
+                {
                     for &owner in owners {
                         if owner.id == sym.id || !seen.insert(&owner.id) {
                             continue;
@@ -2774,16 +2895,19 @@ impl KagamiIndex {
                     });
                 }
             }
-            samples.sort_by_key(|(caller, edge)| (
-                scope.all_changed_paths.contains(&caller.file),
-                std::cmp::Reverse(edge.confidence),
-                !caller.is_entrypoint,
-                &caller.file,
-                edge.line,
-                &caller.id,
-            ));
+            samples.sort_by_key(|(caller, edge)| {
+                (
+                    scope.all_changed_paths.contains(&caller.file),
+                    std::cmp::Reverse(edge.confidence),
+                    !caller.is_entrypoint,
+                    &caller.file,
+                    edge.line,
+                    &caller.id,
+                )
+            });
             let mut sampled = HashSet::new();
-            let caller_examples = samples.into_iter()
+            let caller_examples = samples
+                .into_iter()
                 .filter(|(caller, _)| sampled.insert(&caller.file))
                 .take(2)
                 .filter_map(|(caller, edge)| {
@@ -2839,9 +2963,17 @@ impl KagamiIndex {
                 .is_empty()
                 .cmp(&b.bridges.is_empty())
                 .then_with(|| b.bridges.len().cmp(&a.bridges.len()))
-                .then_with(|| b.external_caller_files.len().cmp(&a.external_caller_files.len()))
+                .then_with(|| {
+                    b.external_caller_files
+                        .len()
+                        .cmp(&a.external_caller_files.len())
+                })
                 .then_with(|| b.direct_callers.cmp(&a.direct_callers))
-                .then_with(|| b.external_callee_files.len().cmp(&a.external_callee_files.len()))
+                .then_with(|| {
+                    b.external_callee_files
+                        .len()
+                        .cmp(&a.external_callee_files.len())
+                })
                 .then_with(|| a.file.cmp(&b.file))
                 .then_with(|| a.lines[0].cmp(&b.lines[0]))
                 .then_with(|| a.symbol.cmp(&b.symbol))
@@ -2973,13 +3105,16 @@ impl KagamiIndex {
                         && bs.kind == sym.kind
                         && (bs.qualified_name == sym.qualified_name || bs.name == sym.name)
                         && !head_keys.contains(&(bs.file.as_str(), bs.name.as_str(), bs.kind))
-                        && match (&head_tokens, git_span_tokens(
-                            &self.inner.repo,
-                            &self.inner.base_sha,
-                            &bs.file,
-                            bs.span.start_line,
-                            bs.span.end_line,
-                        )) {
+                        && match (
+                            &head_tokens,
+                            git_span_tokens(
+                                &self.inner.repo,
+                                &self.inner.base_sha,
+                                &bs.file,
+                                bs.span.start_line,
+                                bs.span.end_line,
+                            ),
+                        ) {
                             (Some(ht), Some(bt)) => token_jaccard(ht, &bt) >= 0.45,
                             // Fail closed if we could not read source text for comparison
                             _ => true,
@@ -3151,7 +3286,10 @@ impl KagamiIndex {
                 }
             }
 
-            let file_syms = syms_by_file.get(resolved_file).map(Vec::as_slice).unwrap_or(&[]);
+            let file_syms = syms_by_file
+                .get(resolved_file)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let mut hop_ids = Vec::new();
             if let Some(ref sym_query) = hop.symbol {
                 if file_ext.is_some() && !is_markdown_path(resolved_file) {
@@ -3188,9 +3326,7 @@ impl KagamiIndex {
                             }
                         }
                     }
-                    if !matched
-                        && let Some(edge_indices) = edges_by_file.get(resolved_file)
-                    {
+                    if !matched && let Some(edge_indices) = edges_by_file.get(resolved_file) {
                         for &eidx in edge_indices {
                             let edge = &graph.edges[eidx];
                             let to_sym = &graph.symbols[edge.to as usize];
@@ -3222,10 +3358,9 @@ impl KagamiIndex {
                     }
                     if !matched
                         && let Some(ext) = file_ext
-                        && ext
-                            .rust_uses
-                            .iter()
-                            .any(|u| u.local_name == *sym_query || u.target_path.ends_with(sym_query))
+                        && ext.rust_uses.iter().any(|u| {
+                            u.local_name == *sym_query || u.target_path.ends_with(sym_query)
+                        })
                     {
                         let enclosed_by_unrelated = cited_range.is_some_and(|(lo, hi)| {
                             file_syms.iter().any(|&id| {
@@ -3330,7 +3465,12 @@ fn caller_example(bytes: &[u8], caller: &Symbol, edge: &Edge) -> Option<String> 
         "  head {}:{line} in {} ({:?} call):\n",
         caller.file, caller.qualified_name, edge.confidence,
     );
-    for (i, raw) in bytes.split(|&b| b == b'\n').enumerate().take(end).skip(start - 1) {
+    for (i, raw) in bytes
+        .split(|&b| b == b'\n')
+        .enumerate()
+        .take(end)
+        .skip(start - 1)
+    {
         let text = std::str::from_utf8(raw).ok()?.trim();
         let cut = text.floor_char_boundary(160);
         let more = if cut < text.len() { "..." } else { "" };
@@ -3480,9 +3620,38 @@ fn is_plausible_repo_path(raw: &str, require_known_ext: bool) -> bool {
     let base = lower.rsplit('/').next().unwrap_or(&lower);
     let known_bare = matches!(base, "dockerfile" | "makefile" | "justfile");
     const KNOWN_EXTS: &[&str] = &[
-        ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".py", ".sh",
-        ".bash", ".md", ".markdown", ".json", ".toml", ".yml", ".yaml", ".sql", ".proto", ".c",
-        ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".rb", ".php", ".css", ".scss", ".html",
+        ".rs",
+        ".go",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".svelte",
+        ".py",
+        ".sh",
+        ".bash",
+        ".md",
+        ".markdown",
+        ".json",
+        ".toml",
+        ".yml",
+        ".yaml",
+        ".sql",
+        ".proto",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".java",
+        ".kt",
+        ".rb",
+        ".php",
+        ".css",
+        ".scss",
+        ".html",
     ];
     let has_known_ext = KNOWN_EXTS.iter().any(|ext| lower.ends_with(ext));
     if require_known_ext {
@@ -3636,7 +3805,11 @@ fn git_span_tokens(
             tokens.insert(tok.to_string());
         }
     }
-    if tokens.is_empty() { None } else { Some(tokens) }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
 }
 
 fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
@@ -3676,12 +3849,14 @@ fn scan_path_before_colon(evidence: &str, colon_idx: usize) -> (usize, &str) {
 
     // Case B: `path with spaces:line` (colon inside backticks or quotes)
     if let Some((open_idx, delim)) = find_enclosing_quote_start(evidence, colon_idx)
-        && evidence[colon_idx + 1..].find(delim as char).is_some_and(|rel| {
-            let after_colon = &evidence[colon_idx + 1..colon_idx + 1 + rel];
-            after_colon
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'L' | b'-'))
-        })
+        && evidence[colon_idx + 1..]
+            .find(delim as char)
+            .is_some_and(|rel| {
+                let after_colon = &evidence[colon_idx + 1..colon_idx + 1 + rel];
+                after_colon
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'L' | b'-'))
+            })
     {
         let candidate = &evidence[open_idx + 1..colon_idx];
         if is_single_quoted_path_candidate(candidate) {
@@ -3809,8 +3984,7 @@ fn extract_trace_hops(evidence: &str, known_paths: &HashSet<String>) -> Vec<Trac
                 }
 
                 // Look for an explicit symbol citation right after or right before file:line
-                let (symbol, final_end) =
-                    extract_adjacent_symbol(evidence, path_start, raw_end);
+                let (symbol, final_end) = extract_adjacent_symbol(evidence, path_start, raw_end);
                 let norm = normalize_path(raw_path);
                 if !norm.is_empty() && seen.insert((norm.clone(), Some(line_num), symbol.clone())) {
                     hops.push(TraceHopCitation {
@@ -3895,10 +4069,7 @@ fn extract_adjacent_symbol(
     if tok_len > 0 && trimmed_tail[tok_len..].starts_with("()") {
         let sym = trimmed_tail[..tok_len].trim_end_matches([':', '.']);
         if is_valid_symbol_token(sym) {
-            return (
-                Some(sym.to_string()),
-                after_citation + ws_len + tok_len + 2,
-            );
+            return (Some(sym.to_string()), after_citation + ws_len + tok_len + 2);
         }
     }
 
@@ -3914,7 +4085,9 @@ fn extract_adjacent_symbol(
         let before = before_trim.trim_end_matches('`');
         let tok_start = before
             .bytes()
-            .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'(' | b')')))
+            .rposition(|b| {
+                !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'(' | b')'))
+            })
             .map_or(0, |p| p + 1);
         let raw_tok = &before[tok_start..];
         if is_unambiguous_form_e_symbol(raw_tok, was_backticked) {
@@ -4103,24 +4276,55 @@ mod tests {
         );
 
         assert_eq!(preflight.diagnostic.stage, "kagami");
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
         assert!(
             !repo.path().join(".kagami").exists(),
             "in-memory indexing must not create .kagami/ inside repo"
         );
 
         let dead = preflight.dead.expect("expected dead report");
-        let dead_names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
+        let dead_names: Vec<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
-        assert!(dead_names.contains(&"head_only_dead"), "dead={dead_names:?}");
-        assert!(!dead_names.contains(&"dirty_worktree_only"), "dead={dead_names:?}");
+        assert!(
+            dead_names.contains(&"head_only_dead"),
+            "dead={dead_names:?}"
+        );
+        assert!(
+            !dead_names.contains(&"dirty_worktree_only"),
+            "dead={dead_names:?}"
+        );
         assert!(!dead_names.contains(&"base_only_fn"), "dead={dead_names:?}");
 
         // head_sha blast-radius sees head_only_dead, not base_only_fn or dirty_worktree_only
-        let head_br = index.blast_radius(&BlastQuery::new("src/lib.rs", Some("head_only_dead".to_string())));
+        let head_br = index.blast_radius(&BlastQuery::new(
+            "src/lib.rs",
+            Some("head_only_dead".to_string()),
+        ));
         assert!(head_br.is_ok(), "head blast-radius failed: {head_br:?}");
-        assert!(index.blast_radius(&BlastQuery::new("src/lib.rs", Some("base_only_fn".to_string()))).is_err());
-        assert!(index.blast_radius(&BlastQuery::new("src/lib.rs", Some("dirty_worktree_only".to_string()))).is_err());
+        assert!(
+            index
+                .blast_radius(&BlastQuery::new(
+                    "src/lib.rs",
+                    Some("base_only_fn".to_string())
+                ))
+                .is_err()
+        );
+        assert!(
+            index
+                .blast_radius(&BlastQuery::new(
+                    "src/lib.rs",
+                    Some("dirty_worktree_only".to_string())
+                ))
+                .is_err()
+        );
 
         // Lazy base_sha blast-radius sees base_only_fn and its caller main()
         let mut base_query = BlastQuery::new("src/lib.rs", Some("base_only_fn".to_string()));
@@ -4160,8 +4364,13 @@ mod tests {
 
         // Invoke from a subdirectory (src/) while passing repo-root-relative focus paths
         let subdir = repo.path().join("src");
-        let focus = ["src/helper.rs", "other/pkg.ts", "other/lib.php", "other/lib.swift"]
-            .map(String::from);
+        let focus = [
+            "src/helper.rs",
+            "other/pkg.ts",
+            "other/lib.php",
+            "other/lib.swift",
+        ]
+        .map(String::from);
         let (index, preflight) = KagamiIndex::build(
             subdir,
             head_sha.clone(),
@@ -4170,19 +4379,36 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
 
         let dead = preflight.dead.expect("expected dead report");
-        let dead_names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
+        let dead_names: Vec<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
-        assert!(dead_names.contains(&"dead_in_helper"), "dead={dead_names:?}");
+        assert!(
+            dead_names.contains(&"dead_in_helper"),
+            "dead={dead_names:?}"
+        );
         for name in ["otherSiblingDead", "unusedPhp", "unusedSwift"] {
             assert!(dead_names.contains(&name), "dead={dead_names:?}");
         }
-        assert!(!dead_names.contains(&"used_from_main"), "dead={dead_names:?}");
+        assert!(
+            !dead_names.contains(&"used_from_main"),
+            "dead={dead_names:?}"
+        );
 
         let br = index
-            .blast_radius(&BlastQuery::new("src/helper.rs", Some("used_from_main".to_string())))
+            .blast_radius(&BlastQuery::new(
+                "src/helper.rs",
+                Some("used_from_main".to_string()),
+            ))
             .expect("blast-radius from subdir should resolve root-relative path");
         assert_eq!(br["target"]["file"], "src/helper.rs");
         assert!(br["total_impacted"].as_u64().unwrap_or(0) >= 1);
@@ -4261,11 +4487,13 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
 
-        let pairs = preflight
-            .similar
-            .expect("expected similar output").pairs;
+        let pairs = preflight.similar.expect("expected similar output").pairs;
         assert!(
             pairs.iter().any(|p| {
                 let fa = &p.file_a;
@@ -4289,10 +4517,7 @@ mod tests {
         for i in 1..=24 {
             let rel = format!("src/mod_{i:02}.rs");
             main_src.push_str(&format!("mod mod_{i:02};\n"));
-            repo.write(
-                &rel,
-                &format!("fn dead_fn_{i:02}() -> usize {{ {i} }}\n"),
-            );
+            repo.write(&rel, &format!("fn dead_fn_{i:02}() -> usize {{ {i} }}\n"));
             focus.push(rel);
         }
         main_src.push_str("fn main() {}\n");
@@ -4315,10 +4540,18 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
 
         let dead = preflight.dead.expect("expected dead report");
-        let files: HashSet<&str> = dead.report.symbols.iter().map(|s| s.file.as_str())
+        let files: HashSet<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.file.as_str())
             .collect();
         assert!(
             files.contains("src/mod_24.rs"),
@@ -4369,9 +4602,17 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
         let dead = preflight.dead.expect("expected dead report");
-        let names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
+        let names: Vec<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
         assert!(names.contains(&"real_dead_fn"), "names={names:?}");
         assert!(!names.contains(&"allowlisted_dead_fn"), "names={names:?}");
@@ -4403,7 +4644,8 @@ mod tests {
 
         // Replace working-tree .ignore with opposite rules to prove pinned ref is used
         repo.write(".ignore", "sub/live_local.ts\n");
-        std::fs::remove_file(repo.path().join("sub/.ignore")).expect("remove working tree sub/.ignore");
+        std::fs::remove_file(repo.path().join("sub/.ignore"))
+            .expect("remove working tree sub/.ignore");
 
         let focus = vec![
             "fixtures/ignored.ts".to_string(),
@@ -4419,9 +4661,17 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
         let dead = preflight.dead.expect("expected dead report");
-        let names: Vec<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
+        let names: Vec<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
         assert!(!names.contains(&"ignoredFixtureDead"), "names={names:?}");
         assert!(names.contains(&"keptFixtureDead"), "names={names:?}");
@@ -4564,7 +4814,10 @@ mod tests {
                 handles.push(s.spawn(move || {
                     if i % 2 == 0 {
                         let res = idx
-                            .blast_radius(&BlastQuery::new("src/helper.rs", Some("new_api".to_string())))
+                            .blast_radius(&BlastQuery::new(
+                                "src/helper.rs",
+                                Some("new_api".to_string()),
+                            ))
                             .unwrap();
                         assert_eq!(res["target"]["name"], "new_api");
                     } else {
@@ -4601,7 +4854,11 @@ mod tests {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(result.diagnostic.status, "ok", "{}", result.diagnostic.message);
+        assert_eq!(
+            result.diagnostic.status, "ok",
+            "{}",
+            result.diagnostic.message
+        );
         let dead = result.dead.expect("new dead symbol");
         let symbols = dead.report.symbols;
         assert_eq!(symbols.len(), 1, "{symbols:?}");
@@ -4668,9 +4925,17 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(pf_resolved.diagnostic.status, "ok", "{}", pf_resolved.diagnostic.message);
+        assert_eq!(
+            pf_resolved.diagnostic.status, "ok",
+            "{}",
+            pf_resolved.diagnostic.message
+        );
         let dead = pf_resolved.dead.expect("expected dead report");
-        let names: HashSet<&str> = dead.report.symbols.iter().map(|s| s.symbol.as_str())
+        let names: HashSet<&str> = dead
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
         assert!(names.contains("newly_dead_fn"), "names={names:?}");
         assert!(names.contains("was_called_fn"), "names={names:?}");
@@ -4701,7 +4966,11 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         let dead_h = pf_heur.dead.expect("expected dead report");
-        let names_h: HashSet<&str> = dead_h.report.symbols.iter().map(|s| s.symbol.as_str())
+        let names_h: HashSet<&str> = dead_h
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.symbol.as_str())
             .collect();
         assert!(
             names_h.contains("HeuristicSerdeStruct"),
@@ -4754,7 +5023,11 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(preflight.diagnostic.status, "ok", "{}", preflight.diagnostic.message);
+        assert_eq!(
+            preflight.diagnostic.status, "ok",
+            "{}",
+            preflight.diagnostic.message
+        );
         let doc_diags = preflight
             .doc_diagnostics
             .expect("expected deterministic doc diagnostics");
@@ -4858,13 +5131,11 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
         assert_eq!(pf_default.diagnostic.status, "ok");
-        let default_pairs = pf_default
-            .similar
-            .expect("expected similar output").pairs;
+        let default_pairs = pf_default.similar.expect("expected similar output").pairs;
         assert!(
-            default_pairs.iter().all(|p| {
-                !is_markdown_path(&p.file_a) && !is_markdown_path(&p.file_b)
-            }),
+            default_pairs
+                .iter()
+                .all(|p| { !is_markdown_path(&p.file_a) && !is_markdown_path(&p.file_b) }),
             "code similar must exclude Markdown docs; got {default_pairs:?}"
         );
         assert!(
@@ -4887,7 +5158,8 @@ struct PreexistingDeadType {
         );
         let cross_pairs = pf_cross
             .similar
-            .expect("expected cross-lang similar output").pairs;
+            .expect("expected cross-lang similar output")
+            .pairs;
         assert!(
             cross_pairs.iter().any(|p| {
                 let fa = &p.file_a;
@@ -4928,11 +5200,18 @@ struct PreexistingDeadType {
         assert_eq!(pf_plain.diagnostic.status, "ok");
         let plain_dead = pf_plain.dead.expect("expected plain dead report");
         assert!(
-            plain_dead.report.symbols.iter().any(|s| s.symbol == "dynamic_entry"),
+            plain_dead
+                .report
+                .symbols
+                .iter()
+                .any(|s| s.symbol == "dynamic_entry"),
             "without SCIP, dynamic_entry should appear dead"
         );
         let plain_br = idx_plain
-            .blast_radius(&BlastQuery::new("src/plugin.rs", Some("dynamic_entry".to_string())))
+            .blast_radius(&BlastQuery::new(
+                "src/plugin.rs",
+                Some("dynamic_entry".to_string()),
+            ))
             .unwrap();
         assert_eq!(plain_br["total_impacted"], 0);
 
@@ -4955,7 +5234,11 @@ struct PreexistingDeadType {
                 }
             ]
         });
-        std::fs::write(&scip_path, serde_json::to_string_pretty(&scip_json).unwrap()).unwrap();
+        std::fs::write(
+            &scip_path,
+            serde_json::to_string_pretty(&scip_json).unwrap(),
+        )
+        .unwrap();
 
         let scip_opts = KagamiAnalysisOptions {
             scip_files: vec![ScipSource {
@@ -4972,7 +5255,11 @@ struct PreexistingDeadType {
             scip_opts,
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        assert_eq!(pf_scip.diagnostic.status, "ok", "{}", pf_scip.diagnostic.message);
+        assert_eq!(
+            pf_scip.diagnostic.status, "ok",
+            "{}",
+            pf_scip.diagnostic.message
+        );
         assert!(
             pf_scip.diagnostic.message.contains("scip=1 edges"),
             "msg={}",
@@ -4984,7 +5271,10 @@ struct PreexistingDeadType {
             "SCIP caller edge must keep dynamic_entry alive; dead={scip_dead:?}"
         );
         let scip_br = idx_scip
-            .blast_radius(&BlastQuery::new("src/plugin.rs", Some("dynamic_entry".to_string())))
+            .blast_radius(&BlastQuery::new(
+                "src/plugin.rs",
+                Some("dynamic_entry".to_string()),
+            ))
             .unwrap();
         let impacts = scip_br["impacts"].as_array().unwrap();
         assert!(
@@ -5020,7 +5310,10 @@ struct PreexistingDeadType {
         );
         assert!(
             idx_bad
-                .blast_radius(&BlastQuery::new("src/plugin.rs", Some("dynamic_entry".to_string())))
+                .blast_radius(&BlastQuery::new(
+                    "src/plugin.rs",
+                    Some("dynamic_entry".to_string())
+                ))
                 .is_ok()
         );
 
@@ -5049,7 +5342,10 @@ struct PreexistingDeadType {
             );
             assert_eq!(pf_esc.diagnostic.status, "error");
             assert!(
-                pf_esc.diagnostic.message.contains("escapes repository root"),
+                pf_esc
+                    .diagnostic
+                    .message
+                    .contains("escapes repository root"),
                 "msg={}",
                 pf_esc.diagnostic.message
             );
@@ -5064,10 +5360,7 @@ struct PreexistingDeadType {
         let _ = repo.commit_all("init");
         let subdir = repo.path().join("src");
         let cfg = KanteiKagamiConfig {
-            scip_files: vec![
-                "target/a.scip".to_string(),
-                "target/a.scip/".to_string(),
-            ],
+            scip_files: vec!["target/a.scip".to_string(), "target/a.scip/".to_string()],
             min_confidence: Confidence::Exact,
             cross_lang_similar: true,
             min_similarity: 0.92,
@@ -5114,7 +5407,10 @@ struct PreexistingDeadType {
             "[package]\nname = \"moddemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
         repo.write("src/main.rs", "mod parser;\nfn main() {}\n");
-        repo.write("src/parser.rs", "mod old {\n    fn parse() -> i32 { 1 }\n}\n");
+        repo.write(
+            "src/parser.rs",
+            "mod old {\n    fn parse() -> i32 { 1 }\n}\n",
+        );
         let base_sha = repo.commit_all("base");
         repo.write(
             "src/parser.rs",
@@ -5152,9 +5448,14 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        let del_docs = pf2.doc_diagnostics.expect("expected orphaned guide diagnostic");
+        let del_docs = pf2
+            .doc_diagnostics
+            .expect("expected orphaned guide diagnostic");
         assert!(
-            del_docs.report.symbols.iter()
+            del_docs
+                .report
+                .symbols
+                .iter()
                 .any(|s| s.file == "docs/guide.md" && s.reason == "unreferenced"),
             "docs={del_docs:?}"
         );
@@ -5214,7 +5515,9 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             DEFAULT_KAGAMI_TIMEOUT,
         );
-        let dup_docs = pf4.doc_diagnostics.expect("expected duplicate broken link diagnostic");
+        let dup_docs = pf4
+            .doc_diagnostics
+            .expect("expected duplicate broken link diagnostic");
         let dup_items = dup_docs.report.symbols;
         let dup_broken_count = dup_items
             .iter()
@@ -5231,8 +5534,15 @@ struct PreexistingDeadType {
     #[test]
     fn test_changed_symbol_boundaries_maps_hunks_callers_and_cross_lang_env_bridges() {
         let repo = TempGitRepo::new("changed-boundaries");
-        for path in ["src/client.generated.rs", "src/legacy.rs", "tests/caller.rs"] {
-            repo.write(path, "mod api;\nfn call() { let decoy = api::modified_handler(); }\n");
+        for path in [
+            "src/client.generated.rs",
+            "src/legacy.rs",
+            "tests/caller.rs",
+        ] {
+            repo.write(
+                path,
+                "mod api;\nfn call() { let decoy = api::modified_handler(); }\n",
+            );
         }
         repo.write(
             "Cargo.toml",
@@ -5297,11 +5607,17 @@ struct PreexistingDeadType {
         assert_eq!(entry.file, "src/api.rs");
         assert_eq!(entry.symbol, "modified_handler");
         let api = std::fs::read(repo.path().join("src/api.rs")).unwrap();
-        let graph = CodeGraph::build_from_sources(&[("src/api.rs", api)], &Default::default()).unwrap();
-        assert!(KagamiIndex::changed_symbol_boundaries(&graph, &scope, &[], Duration::ZERO).is_none());
+        let graph =
+            CodeGraph::build_from_sources(&[("src/api.rs", api)], &Default::default()).unwrap();
+        assert!(
+            KagamiIndex::changed_symbol_boundaries(&graph, &scope, &[], Duration::ZERO).is_none()
+        );
         assert!(entry.direct_callers >= 1, "entry={entry:?}");
         assert!(
-            entry.external_caller_files.iter().any(|f| f == "src/main.rs"),
+            entry
+                .external_caller_files
+                .iter()
+                .any(|f| f == "src/main.rs"),
             "expected src/main.rs in external_caller_files; entry={entry:?}"
         );
         assert!(
@@ -5315,7 +5631,10 @@ struct PreexistingDeadType {
         );
         assert_eq!(summary.symbols_with_bridges, 1);
         assert!(
-            !summary.symbols.iter().any(|s| s.symbol == "untouched_helper"),
+            !summary
+                .symbols
+                .iter()
+                .any(|s| s.symbol == "untouched_helper"),
             "untouched_helper must not appear in changed boundaries"
         );
 
@@ -5334,22 +5653,41 @@ struct PreexistingDeadType {
     #[test]
     fn changed_boundaries_keep_both_sides_of_file_includes() {
         let repo = TempGitRepo::new("include-boundaries");
-        repo.write("src/embed.rs", "pub fn script() -> String { String::new() }\n");
-        repo.write("src/helper.js", "export function label() { return 'old'; }\n");
-        repo.write("tests/caller.rs", "fn sample() { let _ = include_str!(\"../src/helper.js\"); }\n");
+        repo.write(
+            "src/embed.rs",
+            "pub fn script() -> String { String::new() }\n",
+        );
+        repo.write(
+            "src/helper.js",
+            "export function label() { return 'old'; }\n",
+        );
+        repo.write(
+            "tests/caller.rs",
+            "fn sample() { let _ = include_str!(\"../src/helper.js\"); }\n",
+        );
         let base = repo.commit_all("base");
-        repo.write("src/embed.rs", concat!(
-            "pub fn script() -> String {\n",
-            "    let js = include_str!(\"helper.js\");\n",
-            "    format!(\"{js}{}\", include_str!(\"helper.js\"))\n",
-            "}\n",
-        ));
-        repo.write("src/helper.js", "export function label() { return 'new'; }\n");
+        repo.write(
+            "src/embed.rs",
+            concat!(
+                "pub fn script() -> String {\n",
+                "    let js = include_str!(\"helper.js\");\n",
+                "    format!(\"{js}{}\", include_str!(\"helper.js\"))\n",
+                "}\n",
+            ),
+        );
+        repo.write(
+            "src/helper.js",
+            "export function label() { return 'new'; }\n",
+        );
         let head = repo.commit_all("head");
         let scope = repo.diff_scope(&base, &head);
         let (_, result) = KagamiIndex::build(
-            repo.path().to_path_buf(), head, base, &scope,
-            KagamiAnalysisOptions::default(), DEFAULT_KAGAMI_TIMEOUT,
+            repo.path().to_path_buf(),
+            head,
+            base,
+            &scope,
+            KagamiAnalysisOptions::default(),
+            DEFAULT_KAGAMI_TIMEOUT,
         );
         let map = result.boundaries.unwrap();
         let owner = map.symbols.iter().find(|s| s.symbol == "script").unwrap();
@@ -5357,9 +5695,11 @@ struct PreexistingDeadType {
         assert_eq!(helper.external_caller_files, ["src/embed.rs"]);
         assert_eq!(owner.external_callee_files, ["src/helper.js"]);
         for (entry, direction) in [(owner, "callee"), (helper, "caller")] {
-            let bridges: Vec<_> = entry.bridges.iter().filter(|b| {
-                b.via_bridge.as_deref() == Some("FileRef:src/helper.js")
-            }).collect();
+            let bridges: Vec<_> = entry
+                .bridges
+                .iter()
+                .filter(|b| b.via_bridge.as_deref() == Some("FileRef:src/helper.js"))
+                .collect();
             assert_eq!(bridges.len(), 1);
             assert_eq!(bridges[0].direction, direction);
             assert!(bridges[0].cross_lang);
@@ -5437,10 +5777,7 @@ struct PreexistingDeadType {
             "src/db.rs",
             "pub fn check_session() -> bool {\n    true\n}\n",
         );
-        repo.write(
-            ".github/workflows/ci.yml",
-            "name: CI\non: [push]\n",
-        );
+        repo.write(".github/workflows/ci.yml", "name: CI\non: [push]\n");
         let head_sha = repo.commit_all("head");
 
         let scope = KagamiDiffScope::from_paths(&["src/auth.rs".to_string()]);
@@ -5453,9 +5790,13 @@ struct PreexistingDeadType {
             DEFAULT_KAGAMI_TIMEOUT,
         );
 
-        let config = idx.corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod");
+        let config =
+            idx.corroborate_reachability_trace("go.mod:3 conflicts with go.mod:4", "go.mod");
         assert!(config.valid && config.hops_checked == 2, "{config:?}");
-        assert!(!idx.corroborate_reachability_trace("go.mod:42", "go.mod").valid);
+        assert!(
+            !idx.corroborate_reachability_trace("go.mod:42", "go.mod")
+                .valid
+        );
         let ci = idx.corroborate_reachability_trace("Jenkinsfile:1", "Jenkinsfile");
         assert!(ci.valid && ci.hops_checked == 1, "{ci:?}");
 
@@ -5467,7 +5808,10 @@ struct PreexistingDeadType {
         assert!(ok.valid, "expected valid trace; got {ok:?}");
         assert_eq!(ok.hops_checked, 3);
         assert_eq!(ok.symbols_corroborated, 3);
-        assert!(ok.graph_links_confirmed >= 1, "expected confirmed graph links; got {ok:?}");
+        assert!(
+            ok.graph_links_confirmed >= 1,
+            "expected confirmed graph links; got {ok:?}"
+        );
 
         // 2. Hallucinated symbol inside an existing file must be rejected
         let bad_sym = idx.corroborate_reachability_trace(
@@ -5498,10 +5842,8 @@ struct PreexistingDeadType {
         );
 
         // 4. Out-of-range line number must be rejected
-        let bad_line = idx.corroborate_reachability_trace(
-            "src/auth.rs:999 (verify_token)",
-            "src/auth.rs",
-        );
+        let bad_line =
+            idx.corroborate_reachability_trace("src/auth.rs:999 (verify_token)", "src/auth.rs");
         assert!(!bad_line.valid, "out-of-range line must fail");
         assert!(
             bad_line
@@ -5516,14 +5858,20 @@ struct PreexistingDeadType {
             ".github/workflows/ci.yml:1 (missing permissions block) -> workflow runs with write-all",
             ".github/workflows/ci.yml",
         );
-        assert!(ci_ok.valid, "valid non-kagami CI hop must not false-reject; got {ci_ok:?}");
+        assert!(
+            ci_ok.valid,
+            "valid non-kagami CI hop must not false-reject; got {ci_ok:?}"
+        );
 
         // 6. Multi-byte UTF-8 punctuation/arrows immediately after symbol citations must never panic
         let unicode_ok = idx.corroborate_reachability_trace(
             "src/main.rs::main→src/auth.rs::verify_token—src/db.rs:1 (check_session)",
             "src/auth.rs",
         );
-        assert!(unicode_ok.valid, "unicode arrow after symbol must succeed; got {unicode_ok:?}");
+        assert!(
+            unicode_ok.valid,
+            "unicode arrow after symbol must succeed; got {unicode_ok:?}"
+        );
         assert_eq!(unicode_ok.hops_checked, 3);
         assert_eq!(unicode_ok.symbols_corroborated, 3);
 
@@ -5626,12 +5974,18 @@ struct PreexistingDeadType {
             "src/main.rs",
             "mod legacy;\nmod parser;\nmod wire;\nfn main() { let _ = parser::dispatch(); }\n",
         );
-        repo.write("src/ui views/view.ts", "export function render() {\n  return 1;\n}\n");
+        repo.write(
+            "src/ui views/view.ts",
+            "export function render() {\n  return 1;\n}\n",
+        );
         let base_sha = repo.commit_all("base");
 
         // Move parse_count from src/legacy.rs into existing src/parser.rs;
         // remove unrelated xml `parse` from src/legacy.rs and add unrelated json `parse` to src/parser.rs.
-        repo.write("src/legacy.rs", "pub fn remaining_legacy() -> usize { 0 }\n");
+        repo.write(
+            "src/legacy.rs",
+            "pub fn remaining_legacy() -> usize { 0 }\n",
+        );
         repo.write(
             "src/parser.rs",
             concat!(
@@ -5683,10 +6037,8 @@ struct PreexistingDeadType {
         );
 
         // Symbol cited at an unrelated line in the same file must be rejected
-        let mismatched_line = idx.corroborate_reachability_trace(
-            "src/parser.rs:4 (finish)",
-            "src/parser.rs",
-        );
+        let mismatched_line =
+            idx.corroborate_reachability_trace("src/parser.rs:4 (finish)", "src/parser.rs");
         assert!(
             !mismatched_line.valid,
             "symbol at unrelated line must be rejected; got {mismatched_line:?}"
@@ -5703,10 +6055,8 @@ struct PreexistingDeadType {
         );
 
         // Same alias cited far from its actual call site inside the same caller MUST be rejected
-        let alias_wrong_line = idx.corroborate_reachability_trace(
-            "src/parser.rs:3 (send_request)",
-            "src/parser.rs",
-        );
+        let alias_wrong_line =
+            idx.corroborate_reachability_trace("src/parser.rs:3 (send_request)", "src/parser.rs");
         assert!(
             !alias_wrong_line.valid,
             "alias cited at wrong line in caller must be rejected; got {alias_wrong_line:?}"
@@ -5724,10 +6074,8 @@ struct PreexistingDeadType {
         assert_eq!(delimited_ok.hops_checked, 2);
         assert_eq!(delimited_ok.symbols_corroborated, 2);
 
-        let quoted_chain_ok = idx.corroborate_reachability_trace(
-            "`src/parser.rs:3 -> src/wire.rs:1`",
-            "src/parser.rs",
-        );
+        let quoted_chain_ok = idx
+            .corroborate_reachability_trace("`src/parser.rs:3 -> src/wire.rs:1`", "src/parser.rs");
         assert!(
             quoted_chain_ok.valid,
             "backticked multi-hop chain must tokenize each hop; got {quoted_chain_ok:?}"
@@ -5740,7 +6088,10 @@ struct PreexistingDeadType {
         let repo = TempGitRepo::new("inline-dispatch");
         repo.write("go.mod", "module example.org/app\n\ngo 1.22\n");
         // A private method meets the resolved-only threshold for unchanged files.
-        repo.write("worker.go", "package main\ntype Worker struct{}\nfunc (Worker) run() {}\n");
+        repo.write(
+            "worker.go",
+            "package main\ntype Worker struct{}\nfunc (Worker) run() {}\n",
+        );
         repo.write(
             "main.go",
             "package main\nfunc main() {\n    var x any = Worker{}\n    if w, ok := x.(interface{ run() }); ok { w.run() }\n}\n",
@@ -5761,15 +6112,28 @@ struct PreexistingDeadType {
         let mut query = BlastQuery::new("worker.go", Some("Worker.run".into()));
         query.use_base = true;
         let blast = index.blast_radius(&query).unwrap();
-        assert!(blast["impacts"].as_array().unwrap().iter().any(|impact| {
-            impact["symbol"] == "main" && impact["edge_kind"] == "interface_call"
-        }), "{blast}");
+        assert!(
+            blast["impacts"].as_array().unwrap().iter().any(|impact| {
+                impact["symbol"] == "main" && impact["edge_kind"] == "interface_call"
+            }),
+            "{blast}"
+        );
 
-        let report = preflight.unchanged_dead.into_report().expect("orphaned method");
-        let method = report.symbols.iter().find(|s| s.dead.symbol == "Worker.run").unwrap();
-        assert!(method.former_callers_in_diff.iter().any(|caller| {
-            caller.symbol == "main" && caller.via.as_deref() == Some("interface_impl")
-        }), "{method:?}");
+        let report = preflight
+            .unchanged_dead
+            .into_report()
+            .expect("orphaned method");
+        let method = report
+            .symbols
+            .iter()
+            .find(|s| s.dead.symbol == "Worker.run")
+            .unwrap();
+        assert!(
+            method.former_callers_in_diff.iter().any(|caller| {
+                caller.symbol == "main" && caller.via.as_deref() == Some("interface_impl")
+            }),
+            "{method:?}"
+        );
     }
 
     #[test]
@@ -5820,7 +6184,11 @@ struct PreexistingDeadType {
 
         // Changed-files dead must stay isolated to changed files only
         if let Some(dead) = preflight.dead.as_ref() {
-            let dead_files: Vec<&str> = dead.report.symbols.iter().map(|s| s.file.as_str())
+            let dead_files: Vec<&str> = dead
+                .report
+                .symbols
+                .iter()
+                .map(|s| s.file.as_str())
                 .collect();
             assert!(
                 !dead_files.contains(&"src/helper.rs"),
@@ -5829,34 +6197,56 @@ struct PreexistingDeadType {
         }
 
         let unchanged = preflight
-            .unchanged_dead.into_report()
+            .unchanged_dead
+            .into_report()
             .expect("unchanged_dead must surface newly orphaned helpers");
         let syms = unchanged.symbols;
-        let by_name: HashMap<&str, &UnchangedDeadSymbol> = syms
-            .iter()
-            .map(|s| (s.dead.symbol.as_str(), s))
-            .collect();
+        let by_name: HashMap<&str, &UnchangedDeadSymbol> =
+            syms.iter().map(|s| (s.dead.symbol.as_str(), s)).collect();
 
-        assert!(by_name.contains_key("used_by_mod"), "missing used_by_mod: {syms:?}");
-        assert!(by_name.contains_key("used_by_deleted"), "missing used_by_deleted: {syms:?}");
-        assert!(by_name.contains_key("chain_mid"), "missing chain_mid: {syms:?}");
-        assert!(by_name.contains_key("chain_leaf"), "missing chain_leaf: {syms:?}");
-        assert!(!by_name.contains_key("preexisting_dead"), "preexisting dead must be excluded");
-        assert!(!by_name.contains_key("still_used"), "live helper must be excluded");
+        assert!(
+            by_name.contains_key("used_by_mod"),
+            "missing used_by_mod: {syms:?}"
+        );
+        assert!(
+            by_name.contains_key("used_by_deleted"),
+            "missing used_by_deleted: {syms:?}"
+        );
+        assert!(
+            by_name.contains_key("chain_mid"),
+            "missing chain_mid: {syms:?}"
+        );
+        assert!(
+            by_name.contains_key("chain_leaf"),
+            "missing chain_leaf: {syms:?}"
+        );
+        assert!(
+            !by_name.contains_key("preexisting_dead"),
+            "preexisting dead must be excluded"
+        );
+        assert!(
+            !by_name.contains_key("still_used"),
+            "live helper must be excluded"
+        );
 
         let mod_callers = &by_name["used_by_mod"].former_callers_in_diff;
         assert!(
-            mod_callers.iter().any(|c| c.file == "src/main.rs" && c.symbol == "main"),
+            mod_callers
+                .iter()
+                .any(|c| c.file == "src/main.rs" && c.symbol == "main"),
             "expected src/main.rs::main caller for used_by_mod, got {mod_callers:?}"
         );
         let del_callers = &by_name["used_by_deleted"].former_callers_in_diff;
         assert!(
-            del_callers.iter().any(|c| c.file == "src/doomed.rs" && c.symbol == "run_doomed"),
+            del_callers
+                .iter()
+                .any(|c| c.file == "src/doomed.rs" && c.symbol == "run_doomed"),
             "expected src/doomed.rs::run_doomed caller for used_by_deleted, got {del_callers:?}"
         );
         let leaf_callers = &by_name["chain_leaf"].former_callers_in_diff;
         assert!(
-            leaf_callers.iter().any(|c| c.file == "src/main.rs" && c.via.as_deref().is_some_and(|v| v.contains("chain_mid"))),
+            leaf_callers.iter().any(|c| c.file == "src/main.rs"
+                && c.via.as_deref().is_some_and(|v| v.contains("chain_mid"))),
             "expected chain_leaf to attribute src/main.rs via chain_mid, got {leaf_callers:?}"
         );
     }
@@ -5869,7 +6259,10 @@ struct PreexistingDeadType {
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
         repo.write("src/helper.rs", "pub fn h() -> i32 { 1 }\n");
-        repo.write("src/main.rs", "mod helper;\nfn main() { let _ = helper::h(); }\n");
+        repo.write(
+            "src/main.rs",
+            "mod helper;\nfn main() { let _ = helper::h(); }\n",
+        );
         let base_sha = repo.commit_all("base");
 
         // 1. Purely additive PR: no deletions -> unchanged_dead skipped and base OnceLock untouched
@@ -5892,7 +6285,10 @@ struct PreexistingDeadType {
         );
 
         // 2. Config drift (.kagami.toml changed) + deletion -> unchanged_dead skipped
-        repo.write(".kagami.toml", "[dead]\nallowlist = \".deadcode-allowlist\"\n");
+        repo.write(
+            ".kagami.toml",
+            "[dead]\nallowlist = \".deadcode-allowlist\"\n",
+        );
         repo.write("src/main.rs", "mod helper;\nfn main() {}\n");
         let cfg_sha = repo.commit_all("config drift and delete call");
         let cfg_scope = repo.diff_scope(&base_sha, &cfg_sha);
@@ -5935,7 +6331,10 @@ struct PreexistingDeadType {
             use_base: true,
             ..BlastQuery::new("src/helper.rs", Some("h".to_string()))
         });
-        assert!(base_blast.is_ok(), "base blast_radius must still succeed: {base_blast:?}");
+        assert!(
+            base_blast.is_ok(),
+            "base blast_radius must still succeed: {base_blast:?}"
+        );
     }
 
     #[test]
@@ -5965,15 +6364,30 @@ struct PreexistingDeadType {
         // Pre-SCIP head: preexisting_dead, genuine_newly_dead, scip_proved_live
         let pre_scip: HashMap<DeadKey, usize> = HashMap::from([
             (
-                ("src/a.rs".to_string(), String::new(), "preexisting_dead".to_string(), SymbolKind::Function),
+                (
+                    "src/a.rs".to_string(),
+                    String::new(),
+                    "preexisting_dead".to_string(),
+                    SymbolKind::Function,
+                ),
                 1,
             ),
             (
-                ("src/a.rs".to_string(), String::new(), "genuine_newly_dead".to_string(), SymbolKind::Function),
+                (
+                    "src/a.rs".to_string(),
+                    String::new(),
+                    "genuine_newly_dead".to_string(),
+                    SymbolKind::Function,
+                ),
                 1,
             ),
             (
-                ("src/a.rs".to_string(), String::new(), "scip_proved_live".to_string(), SymbolKind::Function),
+                (
+                    "src/a.rs".to_string(),
+                    String::new(),
+                    "scip_proved_live".to_string(),
+                    SymbolKind::Function,
+                ),
                 1,
             ),
         ]);
@@ -6059,7 +6473,10 @@ struct PreexistingDeadType {
             "Cargo.toml",
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
-        repo.write("README.md", "# Demo\nSee `src/main.rs` and `missing_symbol_xyz`.\n");
+        repo.write(
+            "README.md",
+            "# Demo\nSee `src/main.rs` and `missing_symbol_xyz`.\n",
+        );
         repo.write("docs/orphan.md", "# Orphan\nUnlinked doc.\n");
         repo.write("src/main.rs", "fn main() {}\n");
         let base_sha = repo.commit_all("base");
@@ -6131,13 +6548,20 @@ struct PreexistingDeadType {
             KagamiAnalysisOptions::default(),
             Duration::from_secs(15),
         );
-        let unchanged = preflight.unchanged_dead.into_report().expect("leaf must be surfaced");
-        let leaf_sym = unchanged.symbols.iter()
+        let unchanged = preflight
+            .unchanged_dead
+            .into_report()
+            .expect("leaf must be surfaced");
+        let leaf_sym = unchanged
+            .symbols
+            .iter()
             .find(|s| s.dead.symbol == "leaf")
             .expect("leaf present");
         let callers = &leaf_sym.former_callers_in_diff;
         assert!(
-            callers.iter().any(|c| c.file == "src/main.rs" && c.symbol == "main"),
+            callers
+                .iter()
+                .any(|c| c.file == "src/main.rs" && c.symbol == "main"),
             "must traverse through edited dead wrapper to cite src/main.rs::main; got {callers:?}"
         );
 
@@ -6154,7 +6578,10 @@ struct PreexistingDeadType {
             ));
         }
         bucket_repo.write("src/big.rs", &many);
-        bucket_repo.write("src/main.rs", "mod big;\nfn main() { let _ = big::dup_0(1, 2); }\n");
+        bucket_repo.write(
+            "src/main.rs",
+            "mod big;\nfn main() { let _ = big::dup_0(1, 2); }\n",
+        );
         let b_base = bucket_repo.commit_all("base 65 copies");
 
         many.push_str(
@@ -6199,7 +6626,11 @@ struct PreexistingDeadType {
         let doc_diag = m_preflight
             .doc_diagnostics
             .expect("renamed index must trigger orphan doc diagnostics");
-        let doc_files: Vec<&str> = doc_diag.report.symbols.iter().map(|s| s.file.as_str())
+        let doc_files: Vec<&str> = doc_diag
+            .report
+            .symbols
+            .iter()
+            .map(|s| s.file.as_str())
             .collect();
         assert!(
             doc_files.contains(&"docs/setup.md"),
@@ -6233,9 +6664,12 @@ struct PreexistingDeadType {
             Duration::from_secs(15),
         );
         let ep_unchanged = ep_preflight
-            .unchanged_dead.into_report()
+            .unchanged_dead
+            .into_report()
             .expect("demoted entrypoint must surface orphaned leaf_ep");
-        let ep_leaf = ep_unchanged.symbols.iter()
+        let ep_leaf = ep_unchanged
+            .symbols
+            .iter()
             .find(|s| s.dead.symbol == "leaf_ep")
             .expect("leaf_ep present");
         let ep_callers = &ep_leaf.former_callers_in_diff;
@@ -6309,18 +6743,14 @@ struct PreexistingDeadType {
             "pkg/net/server_control.go",
             "package net\n\nfunc handleConnection() {}\n",
         );
-        repo.write(
-            "pkg/a/app.rs",
-            "pub fn run_a() {}\n",
-        );
-        repo.write(
-            "pkg/b/app.rs",
-            "pub fn run_b() {}\n",
-        );
+        repo.write("pkg/a/app.rs", "pub fn run_a() {}\n");
+        repo.write("pkg/b/app.rs", "pub fn run_b() {}\n");
         let head_sha = repo.commit_all("init");
 
         let mut scope = KagamiDiffScope::default();
-        scope.all_changed_paths.insert("pkg/net/server_control.go".to_string());
+        scope
+            .all_changed_paths
+            .insert("pkg/net/server_control.go".to_string());
         let (idx, _) = KagamiIndex::build(
             repo.dir.clone(),
             head_sha.clone(),
@@ -6338,18 +6768,30 @@ struct PreexistingDeadType {
             "prose words must not be parsed as symbols: {parsed_hops:?}"
         );
         let corr = idx.corroborate_reachability_trace(prose_trace, "pkg/net/server_control.go");
-        assert!(corr.valid, "prose words must not fail symbol corroboration: {:?}", corr.rejection_reason);
+        assert!(
+            corr.valid,
+            "prose words must not fail symbol corroboration: {:?}",
+            corr.rejection_reason
+        );
 
         // Unambiguous basename resolves to pkg/net/server_control.go and corroborates real camelCase symbol
         let basename_trace = "handleConnection (server_control.go:3) leaks socket";
-        let corr_base = idx.corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go");
-        assert!(corr_base.valid, "unambiguous basename should resolve: {:?}", corr_base.rejection_reason);
+        let corr_base =
+            idx.corroborate_reachability_trace(basename_trace, "pkg/net/server_control.go");
+        assert!(
+            corr_base.valid,
+            "unambiguous basename should resolve: {:?}",
+            corr_base.rejection_reason
+        );
         assert_eq!(corr_base.symbols_corroborated, 1);
 
         // Ambiguous basename (pkg/a/app.rs and pkg/b/app.rs) must still be rejected
         let ambig_trace = "run_a (app.rs:1) fails";
         let corr_ambig = idx.corroborate_reachability_trace(ambig_trace, "pkg/a/app.rs");
-        assert!(!corr_ambig.valid, "ambiguous basename must not silently resolve");
+        assert!(
+            !corr_ambig.valid,
+            "ambiguous basename must not silently resolve"
+        );
     }
 
     #[test]

@@ -40,17 +40,27 @@ pub struct GateEvaluation {
 
 // The same production files must feed both gate signals and the bounded
 // surface inventory. Apply the shard exclusions before approach-only rules.
-fn production_changes<'a>(files: &'a [ChangedFile], generated: &HashSet<String>) -> Vec<&'a ChangedFile> {
-    files.iter().filter(|file| {
-        if file.is_test || file.status == "R100" || generated.contains(&file.path) {
-            return false;
-        }
-        let p = file.path.to_ascii_lowercase();
-        let name = p.rsplit('/').next().unwrap_or(&p);
-        name != "license"
-            && ![".md", ".mdx", ".rst", ".txt", ".snap", ".pb.rs"].iter().any(|ext| p.ends_with(ext))
-            && !p.split('/').any(|part| matches!(part, "vendor" | "node_modules"))
-    }).collect()
+fn production_changes<'a>(
+    files: &'a [ChangedFile],
+    generated: &HashSet<String>,
+) -> Vec<&'a ChangedFile> {
+    files
+        .iter()
+        .filter(|file| {
+            if file.is_test || file.status == "R100" || generated.contains(&file.path) {
+                return false;
+            }
+            let p = file.path.to_ascii_lowercase();
+            let name = p.rsplit('/').next().unwrap_or(&p);
+            name != "license"
+                && ![".md", ".mdx", ".rst", ".txt", ".snap", ".pb.rs"]
+                    .iter()
+                    .any(|ext| p.ends_with(ext))
+                && !p
+                    .split('/')
+                    .any(|part| matches!(part, "vendor" | "node_modules"))
+        })
+        .collect()
 }
 
 pub fn evaluate_gate_for_diff(
@@ -63,8 +73,11 @@ pub fn evaluate_gate_for_diff(
     let mut added_lines_by_file = HashMap::new();
     if mode != ApproachMode::ForceOff {
         for file in &prod_files {
-            let Some(patch) = diffs.get(&file.path) else { continue };
-            let added: Vec<_> = patch.lines()
+            let Some(patch) = diffs.get(&file.path) else {
+                continue;
+            };
+            let added: Vec<_> = patch
+                .lines()
                 .skip_while(|line| !line.starts_with("@@ "))
                 .filter_map(|line| line.strip_prefix('+').map(str::to_owned))
                 .collect();
@@ -74,7 +87,11 @@ pub fn evaluate_gate_for_diff(
         }
     }
     let (decision, file_summaries) = evaluate_signals(mode, &prod_files, &added_lines_by_file);
-    GateEvaluation { decision, file_summaries, added_lines_by_file }
+    GateEvaluation {
+        decision,
+        file_summaries,
+        added_lines_by_file,
+    }
 }
 
 fn evaluate_signals(
@@ -172,7 +189,9 @@ fn evaluate_signals(
             reasons_set.insert("surface_expansion");
             for summary in &mut file_summaries {
                 if surface_expansion_candidates.contains(&summary.path) {
-                    summary.triggered_signals.push("surface_expansion".to_string());
+                    summary
+                        .triggered_signals
+                        .push("surface_expansion".to_string());
                 }
             }
             surface_expansion_candidates.len()
@@ -232,7 +251,8 @@ fn detect_state_machine_enum(lines: &[String]) -> bool {
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        if trimmed.contains("match ") || trimmed.contains("switch ") || trimmed.contains("switch(") {
+        if trimmed.contains("match ") || trimmed.contains("switch ") || trimmed.contains("switch(")
+        {
             has_match_or_switch = true;
         }
         if let Some(name) = parse_type_decl_name(trimmed, "enum ") {
@@ -274,7 +294,11 @@ fn detect_custom_mechanism_pattern(lines: &[String]) -> bool {
         &["readlink"],
         &["lstat"],
         &["libc::"],
-        &["Component::ParentDir", "symlink_metadata", "follow_symlinks"],
+        &[
+            "Component::ParentDir",
+            "symlink_metadata",
+            "follow_symlinks",
+        ],
     ];
     let cache_groups: &[&[&str]] = &[
         &["evict", "lru"],
@@ -293,7 +317,9 @@ fn detect_custom_mechanism_pattern(lines: &[String]) -> bool {
     let code_lines: Vec<String> = lines
         .iter()
         .map(|l| l.trim())
-        .filter(|t| !t.is_empty() && !t.starts_with("//") && !t.starts_with('#') && !t.starts_with('*'))
+        .filter(|t| {
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with('#') && !t.starts_with('*')
+        })
         .map(str::to_string)
         .collect();
 
@@ -304,7 +330,8 @@ fn detect_custom_mechanism_pattern(lines: &[String]) -> bool {
                 code_lines.iter().any(|line| {
                     if case_insensitive {
                         let lower = line.to_ascii_lowercase();
-                        alts.iter().any(|pat| lower.contains(&pat.to_ascii_lowercase()))
+                        alts.iter()
+                            .any(|pat| lower.contains(&pat.to_ascii_lowercase()))
                     } else {
                         alts.iter().any(|pat| line.contains(pat))
                     }
@@ -354,11 +381,7 @@ fn parse_type_decl_name(trimmed: &str, keyword: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Counts top-level fields/variants inside a { ... } block starting at start_idx.
@@ -392,14 +415,23 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                     seen_open = true;
                 }
                 '}' => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 && has_token_in_member {
+                    if brace_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0
+                        && has_token_in_member
+                    {
                         members += 1;
                         has_token_in_member = false;
                     }
                     brace_depth -= 1;
                 }
                 '(' if seen_open => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                    if brace_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0
+                    {
                         has_token_in_member = true;
                     }
                     paren_depth += 1;
@@ -408,7 +440,11 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                     paren_depth = (paren_depth - 1).max(0);
                 }
                 '[' if seen_open => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                    if brace_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0
+                    {
                         has_token_in_member = true;
                     }
                     bracket_depth += 1;
@@ -417,7 +453,11 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                     bracket_depth = (bracket_depth - 1).max(0);
                 }
                 '<' if seen_open => {
-                    if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                    if brace_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0
+                    {
                         has_token_in_member = true;
                     }
                     angle_depth += 1;
@@ -425,13 +465,25 @@ fn count_brace_block_members(lines: &[String], start_idx: usize) -> (usize, usiz
                 '>' if seen_open => {
                     angle_depth = (angle_depth - 1).max(0);
                 }
-                ',' | ';' if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
+                ',' | ';'
+                    if seen_open
+                        && brace_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0 =>
+                {
                     if has_token_in_member {
                         members += 1;
                         has_token_in_member = false;
                     }
                 }
-                c if seen_open && brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 && !c.is_whitespace() => {
+                c if seen_open
+                    && brace_depth == 1
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && !c.is_whitespace() =>
+                {
                     has_token_in_member = true;
                 }
                 _ => {}
@@ -458,7 +510,8 @@ mod tests {
         files: &[ChangedFile],
         added: &HashMap<String, Vec<String>>,
     ) -> ApproachGateDecision {
-        let generated = files.iter()
+        let generated = files
+            .iter()
             .filter(|f| git::is_generated_or_artifact(&f.path, &[]))
             .map(|f| f.path.clone())
             .collect();
@@ -574,9 +627,7 @@ mod tests {
         let mut syscall_added = HashMap::new();
         syscall_added.insert(
             "src/http_resources.rs".to_string(),
-            vec![
-                "unsafe { libc::openat(fd, path, libc::O_PATH | libc::O_NOFOLLOW) }".to_string(),
-            ],
+            vec!["unsafe { libc::openat(fd, path, libc::O_PATH | libc::O_NOFOLLOW) }".to_string()],
         );
         let net_neg = vec![prod_file("src/http_resources.rs", "M", 70, 200)];
         let d2 = evaluate_gate(ApproachMode::Auto, &net_neg, &syscall_added);
@@ -650,10 +701,14 @@ diff --git \"a/src/dir\\tquoted.rs\" \"b/src/dir\\tquoted.rs\"\n\
         ];
         let diffs = git::parse_diff_by_file(raw);
         let gate = evaluate_gate_for_diff(ApproachMode::ForceOn, &files, &diffs, &HashSet::new());
-        assert_eq!(gate.added_lines_by_file["src/Preview Engine.ts"], [
-            "const bytes = input.as_bytes();", "const in_quote = false;",
-        ]);
-        assert_eq!(gate.added_lines_by_file["src/dir\tquoted.rs"], ["let x = 1;"]);
+        assert_eq!(
+            gate.added_lines_by_file["src/Preview Engine.ts"],
+            ["const bytes = input.as_bytes();", "const in_quote = false;",]
+        );
+        assert_eq!(
+            gate.added_lines_by_file["src/dir\tquoted.rs"],
+            ["let x = 1;"]
+        );
     }
 
     #[test]

@@ -309,7 +309,11 @@ pub struct StageDiagnostic {
 }
 
 impl StageDiagnostic {
-    pub fn new(stage: impl Into<String>, status: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(
+        stage: impl Into<String>,
+        status: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             stage: stage.into(),
             status: status.into(),
@@ -332,7 +336,8 @@ impl StageDiagnostic {
             status: status.into(),
             message: message.into(),
             input_tokens: Some(usage.input_tokens),
-            cached_input_tokens: (usage.cache_unreported_input_tokens == 0).then_some(usage.cached_input_tokens),
+            cached_input_tokens: (usage.cache_unreported_input_tokens == 0)
+                .then_some(usage.cached_input_tokens),
             output_tokens: Some(usage.output_tokens),
             cache_hit_pct: usage.cache_hit_pct(),
         }

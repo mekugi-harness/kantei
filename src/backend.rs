@@ -157,9 +157,8 @@ where
         Some(eff) => Some(backend.validate_thinking_effort(&eff)?),
         None => None,
     };
-    let resolved_tier = backend.validate_service_tier(
-        service_tier.unwrap_or_else(|| backend.default_service_tier()),
-    )?;
+    let resolved_tier = backend
+        .validate_service_tier(service_tier.unwrap_or_else(|| backend.default_service_tier()))?;
     Ok((resolved_model, resolved_effort, resolved_tier))
 }
 
@@ -184,7 +183,10 @@ mod tests {
     #[test]
     fn test_backend_defaults_table() {
         assert_eq!(Backend::Openai.default_model(), "gpt-6.3-astra");
-        assert_eq!(Backend::Openai.default_effort_for_model("gpt-6.3-astra"), "medium");
+        assert_eq!(
+            Backend::Openai.default_effort_for_model("gpt-6.3-astra"),
+            "medium"
+        );
         assert_eq!(Backend::Openai.default_effort_for_model("gpt-5"), "medium");
         assert_eq!(Backend::Openai.default_service_tier(), ServiceTier::Fast);
 
@@ -239,14 +241,11 @@ mod tests {
 
     #[test]
     fn test_resolve_run_settings_falls_back_to_default_fn() {
-        let (model, effort, tier) = resolve_run_settings_with_default(
-            Backend::Openai,
-            None,
-            None,
-            None,
-            || "gpt-6.4-harness".to_string(),
-        )
-        .unwrap();
+        let (model, effort, tier) =
+            resolve_run_settings_with_default(Backend::Openai, None, None, None, || {
+                "gpt-6.4-harness".to_string()
+            })
+            .unwrap();
         assert_eq!(model, "gpt-6.4-harness");
         assert_eq!(effort, None);
         assert_eq!(tier, ServiceTier::Fast);
@@ -278,9 +277,28 @@ mod tests {
 
     #[test]
     fn test_backend_service_tier_validation() {
-        assert_eq!(Backend::Openai.validate_service_tier(ServiceTier::Flex).unwrap(), ServiceTier::Flex);
-        assert_eq!(Backend::Claude.validate_service_tier(ServiceTier::Default).unwrap(), ServiceTier::Default);
-        assert_eq!(Backend::Claude.validate_service_tier(ServiceTier::Fast).unwrap(), ServiceTier::Fast);
-        assert!(Backend::Claude.validate_service_tier(ServiceTier::Flex).is_err());
+        assert_eq!(
+            Backend::Openai
+                .validate_service_tier(ServiceTier::Flex)
+                .unwrap(),
+            ServiceTier::Flex
+        );
+        assert_eq!(
+            Backend::Claude
+                .validate_service_tier(ServiceTier::Default)
+                .unwrap(),
+            ServiceTier::Default
+        );
+        assert_eq!(
+            Backend::Claude
+                .validate_service_tier(ServiceTier::Fast)
+                .unwrap(),
+            ServiceTier::Fast
+        );
+        assert!(
+            Backend::Claude
+                .validate_service_tier(ServiceTier::Flex)
+                .is_err()
+        );
     }
 }

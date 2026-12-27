@@ -18,13 +18,13 @@ use crate::runner::{self, RepoReadContext, StageConfig};
 use crate::shard::{self, ShardCandidate};
 use crate::stage_cache::{StageCache, StageCacheKeyInput, compute_cache_key};
 use crate::static_gates;
+use crate::togi;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
     DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
-    RoutingInfo, StageDiagnostic, StaticGateReport, TestQualityFinding, TogiMeta, UiMeta,
-    TargetInfo, UsageSummary, Verdict,
+    RoutingInfo, StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, TogiMeta,
+    UiMeta, UsageSummary, Verdict,
 };
-use crate::togi;
 use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -54,7 +54,11 @@ impl fmt::Display for PreflightError {
 impl std::error::Error for PreflightError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifyReproMode { Auto, Always, Never }
+pub enum VerifyReproMode {
+    Auto,
+    Always,
+    Never,
+}
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -188,10 +192,16 @@ impl FalsifierResponse {
         match (response.decision.as_str(), response.proof_type.as_str()) {
             ("rejected", _) => {}
             ("survived", "repro_test") => {
-                anyhow::ensure!(!response.test_patch.trim().is_empty(), "repro_test requires a non-empty test_patch");
+                anyhow::ensure!(
+                    !response.test_patch.trim().is_empty(),
+                    "repro_test requires a non-empty test_patch"
+                );
             }
             ("survived", "reachability_trace") => {
-                anyhow::ensure!(!response.evidence.trim().is_empty(), "reachability_trace requires non-empty evidence");
+                anyhow::ensure!(
+                    !response.evidence.trim().is_empty(),
+                    "reachability_trace requires non-empty evidence"
+                );
             }
             ("survived", proof) => anyhow::bail!("invalid falsifier proof_type: {proof}"),
             (other, _) => anyhow::bail!("invalid falsifier decision: {other}"),
@@ -282,7 +292,10 @@ where
         .collect()
 }
 
-fn filter_test_quality_findings<F>(raw: serde_json::Value, mut file_exists: F) -> Vec<TestQualityFinding>
+fn filter_test_quality_findings<F>(
+    raw: serde_json::Value,
+    mut file_exists: F,
+) -> Vec<TestQualityFinding>
 where
     F: FnMut(&str) -> bool,
 {
@@ -319,7 +332,8 @@ fn build_diff_preview(
     diffs: &HashMap<String, String>,
     budget: usize,
 ) -> String {
-    let pieces = ordered.iter()
+    let pieces = ordered
+        .iter()
         .filter_map(|f| diffs.get(&f.path))
         .filter(|piece| !piece.is_empty())
         .collect::<Vec<_>>();
@@ -385,7 +399,8 @@ fn build_auxiliary_prompt_plans(
     let share_advisory = shard_prefixes.len() == 1;
     // Auditor has no read tools, so only share Shard 0's prefix when it was not truncated
     // and when the auditor runs on the same model as the critic (otherwise KV cache cannot hit).
-    let share_auditor = shard_prefixes.len() == 1 && auditor_model == critic_model && !has_truncated_prod_files;
+    let share_auditor =
+        shard_prefixes.len() == 1 && auditor_model == critic_model && !has_truncated_prod_files;
     let shared_key = format!("kantei-{head_sha}-s0");
     let doc_section = match doc_diag_json.map(str::trim).filter(|s| !s.is_empty()) {
         Some(docs) => format!(
@@ -393,7 +408,8 @@ fn build_auxiliary_prompt_plans(
         ),
         None => String::new(),
     };
-    let unchanged_dead_section = match unchanged_dead_json.map(str::trim).filter(|s| !s.is_empty()) {
+    let unchanged_dead_section = match unchanged_dead_json.map(str::trim).filter(|s| !s.is_empty())
+    {
         Some(unchanged) => format!(
             "\n\nkagami dead in unchanged files (helpers newly orphaned by deletions in this diff, with former_callers_in_diff pointing to the removed call sites; verify against the `-` diff hunk and skip if the diff refactored the call into dynamic dispatch, traits, macros, or reflection):\n{unchanged}"
         ),
@@ -426,12 +442,16 @@ fn build_auxiliary_prompt_plans(
         let test_section = if advisory_diff_preview.is_empty() {
             String::new()
         } else {
-            format!("\n\nTest-File Unified Diff (for test_quality_findings):\n{advisory_diff_preview}")
+            format!(
+                "\n\nTest-File Unified Diff (for test_quality_findings):\n{advisory_diff_preview}"
+            )
         };
         StagePromptPlan {
             cache_key: shared_key.clone(),
             user_input: match &catalog {
-                Some(roles) => format!("{roles}{test_section}{doc_section}\n\nACTIVE STAGE: ADVISORY"),
+                Some(roles) => {
+                    format!("{roles}{test_section}{doc_section}\n\nACTIVE STAGE: ADVISORY")
+                }
                 None => format!(
                     "{shared_prefix}\n\n=== STAGE ROLE ===\n{}{test_section}{doc_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{advisory_schema_str}",
                     prompts::ADVISORY_CRITIC_INSTRUCTIONS
@@ -454,7 +474,9 @@ fn build_auxiliary_prompt_plans(
         }
     };
 
-    let auditor_evidence = format!("\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}");
+    let auditor_evidence = format!(
+        "\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}"
+    );
     let auditor_plan = if share_auditor {
         let shared_prefix = &shard_prefixes[0];
         StagePromptPlan {
@@ -583,7 +605,10 @@ pub(crate) fn is_foreign_os_file(file: &str, content_sample: Option<&str>, host_
         return true;
     }
     if host_os != "windows"
-        && (has_seg("windows") || has_seg("win32") || has_seg("win64") || filename.ends_with("_win.rs"))
+        && (has_seg("windows")
+            || has_seg("win32")
+            || has_seg("win64")
+            || filename.ends_with("_win.rs"))
     {
         return true;
     }
@@ -647,7 +672,8 @@ fn verify_reachability_trace(
     kagami: &KagamiIndex,
 ) -> (String, bool, String, Option<String>) {
     let allowed = is_reachability_trace_allowed(channel, verify_repro)
-        || (verify_repro == VerifyReproMode::Auto && is_foreign_os_target(repo, head_sha, cand_file));
+        || (verify_repro == VerifyReproMode::Auto
+            && is_foreign_os_target(repo, head_sha, cand_file));
     if !allowed {
         return (
             "reachability_trace".to_string(),
@@ -659,7 +685,8 @@ fn verify_reachability_trace(
         );
     }
     if verify_repro == VerifyReproMode::Auto
-        && (infeasible_reason.is_empty() || !prompts::REPRO_INFEASIBLE_REASONS.contains(&infeasible_reason))
+        && (infeasible_reason.is_empty()
+            || !prompts::REPRO_INFEASIBLE_REASONS.contains(&infeasible_reason))
     {
         return (
             "reachability_trace".to_string(),
@@ -675,7 +702,9 @@ fn verify_reachability_trace(
             "reachability_trace".to_string(),
             false,
             raw_evidence.to_string(),
-            Some(format!("cited file {cand_file} does not exist at base or head")),
+            Some(format!(
+                "cited file {cand_file} does not exist at base or head"
+            )),
         );
     }
     let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
@@ -684,10 +713,9 @@ fn verify_reachability_trace(
             "reachability_trace".to_string(),
             false,
             raw_evidence.to_string(),
-            Some(
-                corr.rejection_reason
-                    .unwrap_or_else(|| "reachability_trace has no corroborated source citations".to_string()),
-            ),
+            Some(corr.rejection_reason.unwrap_or_else(|| {
+                "reachability_trace has no corroborated source citations".to_string()
+            })),
         );
     }
     let evidence = if corr.summary.is_empty() {
@@ -704,15 +732,22 @@ fn verify_reachability_trace(
 }
 
 fn format_repro_failure_note(reason: &str, evidence: &str) -> String {
-    let lines: Vec<_> = evidence.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    let lines: Vec<_> = evidence
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if lines.is_empty() {
         return reason.to_string();
     }
     // A runner's final lines can be just test counts. Keep the diagnostic first.
-    let start = lines.iter().position(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("error:") || lower.starts_with("error[") || lower.contains("panicked at")
-    }).unwrap_or_else(|| lines.len().saturating_sub(4));
+    let start = lines
+        .iter()
+        .position(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error:") || lower.starts_with("error[") || lower.contains("panicked at")
+        })
+        .unwrap_or_else(|| lines.len().saturating_sub(4));
     let joined = lines[start..(start + 4).min(lines.len())].join(" | ");
     const MAX_LEN: usize = 320;
     let snippet = match joined.char_indices().nth(MAX_LEN) {
@@ -733,7 +768,10 @@ fn build_manifest(files: &[git::ChangedFile], generated_set: &HashSet<String>) -
             } else {
                 ""
             };
-            format!("- {} ({}, +{} -{}{})", f.path, f.status, f.added, f.deleted, tag)
+            format!(
+                "- {} ({}, +{} -{}{})",
+                f.path, f.status, f.added, f.deleted, tag
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -827,11 +865,12 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
             if let Some(close_pos) = find_closing_backticks_outside_json_string(after_ticks) {
                 if after_ticks[close_pos + 3..].trim().is_empty() {
                     let trimmed_body = after_ticks[..close_pos].trim_start();
-                    let (is_json, rest) = if let Some(after_tag) = strip_json_fence_tag(trimmed_body) {
-                        (true, after_tag.trim())
-                    } else {
-                        (false, trimmed_body.trim())
-                    };
+                    let (is_json, rest) =
+                        if let Some(after_tag) = strip_json_fence_tag(trimmed_body) {
+                            (true, after_tag.trim())
+                        } else {
+                            (false, trimmed_body.trim())
+                        };
                     if rest.starts_with('{') && rest.ends_with('}') {
                         fences.push(FenceSpan {
                             start: line_start,
@@ -848,14 +887,12 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
             if let Some(after_tag_raw) = strip_json_fence_tag(trimmed_after) {
                 let after_tag = after_tag_raw.trim_start();
                 if after_tag.starts_with('{') {
-                    let content_start =
-                        after_ticks_start + (after_ticks.len() - after_tag.len());
+                    let content_start = after_ticks_start + (after_ticks.len() - after_tag.len());
                     open_fence = Some((line_start, true, content_start));
                     continue;
                 }
             } else if trimmed_after.starts_with('{') {
-                let content_start =
-                    after_ticks_start + (after_ticks.len() - trimmed_after.len());
+                let content_start = after_ticks_start + (after_ticks.len() - trimmed_after.len());
                 open_fence = Some((line_start, false, content_start));
                 continue;
             }
@@ -893,7 +930,8 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
         while fence_idx < fences.len() && idx >= fences[fence_idx].end {
             fence_idx += 1;
         }
-        if fence_idx < fences.len() && idx >= fences[fence_idx].start && idx < fences[fence_idx].end {
+        if fence_idx < fences.len() && idx >= fences[fence_idx].start && idx < fences[fence_idx].end
+        {
             idx = fences[fence_idx].end;
             continue;
         }
@@ -995,9 +1033,11 @@ pub fn build_routing_info(
     let critic_effort = explicit_effort
         .map(str::to_string)
         .unwrap_or_else(|| backend.default_effort_for_model(critic_model).to_string());
-    let falsifier_effort = explicit_effort
-        .map(str::to_string)
-        .unwrap_or_else(|| backend.default_effort_for_model(falsifier_model).to_string());
+    let falsifier_effort = explicit_effort.map(str::to_string).unwrap_or_else(|| {
+        backend
+            .default_effort_for_model(falsifier_model)
+            .to_string()
+    });
     let auditor_effort = explicit_effort
         .map(str::to_string)
         .unwrap_or_else(|| backend.default_effort_for_model(auditor_model).to_string());
@@ -1112,7 +1152,10 @@ pub(crate) fn evaluate_diff_preflight_guard(
             .map(String::as_str)
             .collect();
         let suffix = if shard_plan.overflow_prod_files.len() > sample.len() {
-            format!(" (+{} more)", shard_plan.overflow_prod_files.len() - sample.len())
+            format!(
+                " (+{} more)",
+                shard_plan.overflow_prod_files.len() - sample.len()
+            )
         } else {
             String::new()
         };
@@ -1172,12 +1215,21 @@ struct AdvisoryOutcome {
 // Match the request the model actually saw, not just the diff or the
 // provider's prefix-routing hint. A changed prompt, turn limit or custom
 // endpoint must not resurrect a verdict from a different review.
-fn checkpoint_key(cfg: &StageConfig, ctx: &RepoReadContext, input: &str, pr_context: &str) -> String {
+fn checkpoint_key(
+    cfg: &StageConfig,
+    ctx: &RepoReadContext,
+    input: &str,
+    pr_context: &str,
+) -> String {
     compute_cache_key(&StageCacheKeyInput {
         base_sha: &ctx.base_sha,
         head_sha: &ctx.head_sha,
         stage_name: &cfg.stage,
-        payload: &format!("{}\n{}\n{input}", cfg.max_steps, prompts::SHARED_SYSTEM_INSTRUCTIONS),
+        payload: &format!(
+            "{}\n{}\n{input}",
+            cfg.max_steps,
+            prompts::SHARED_SYSTEM_INSTRUCTIONS
+        ),
         backend: &cfg.auth.checkpoint_provider(),
         model: &cfg.model,
         effort: &cfg.thinking_effort,
@@ -1197,15 +1249,28 @@ async fn run_critic(
 ) -> (String, bool, Result<runner::StageOutput>) {
     let key = checkpoint_key(&cfg, &ctx, &input, pr_context);
     if let Some(text) = checkpoints.get(&key) {
-        return (key, true, Ok(runner::StageOutput {
-            text,
-            budget_exhausted: false,
-            turn_state: None,
-        }));
+        return (
+            key,
+            true,
+            Ok(runner::StageOutput {
+                text,
+                budget_exhausted: false,
+                turn_state: None,
+            }),
+        );
     }
-    cfg.timeout_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+    cfg.timeout_ms = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis() as u64;
     if cfg.timeout_ms < 5_000 {
-        return (key, false, Err(anyhow::anyhow!("critic stage deadline exhausted before {}", cfg.stage)));
+        return (
+            key,
+            false,
+            Err(anyhow::anyhow!(
+                "critic stage deadline exhausted before {}",
+                cfg.stage
+            )),
+        );
     }
     let result = runner::run_stage(
         &cfg,
@@ -1215,7 +1280,8 @@ async fn run_critic(
         true,
         runner::ToolProfile::FullReadOnly,
         provider_key,
-    ).await;
+    )
+    .await;
     (key, false, result)
 }
 
@@ -1262,9 +1328,10 @@ impl AuxiliaryStages {
             let _ = self.prefix_ready.changed().await;
             cfg.initial_turn_state = self.prefix_ready.borrow().clone();
         }
-        let Some((_permit, timeout_ms)) = runner::acquire_stage_slot(
-            &self.llm_sem, self.deadline, Duration::from_secs(5),
-        ).await? else {
+        let Some((_permit, timeout_ms)) =
+            runner::acquire_stage_slot(&self.llm_sem, self.deadline, Duration::from_secs(5))
+                .await?
+        else {
             return Ok(None);
         };
         cfg.timeout_ms = timeout_ms;
@@ -1276,14 +1343,22 @@ impl AuxiliaryStages {
             enable_code_mode,
             runner::ToolProfile::FullReadOnly,
             plan.cache_key,
-        ).await.context("stage error (fail-open)")?;
+        )
+        .await
+        .context("stage error (fail-open)")?;
         let text = extract_json_object(&output.text);
-        let value: serde_json::Value = serde_json::from_str(text).context("invalid JSON (fail-open)")?;
+        let value: serde_json::Value =
+            serde_json::from_str(text).context("invalid JSON (fail-open)")?;
         // Accept partial advisory results for this run as before, but do
         // not turn a missing channel into a cached clean bill of health.
-        let complete = stage != "advisory_critic" || [
-            "doc_and_wording_findings", "perf_findings", "test_quality_findings",
-        ].iter().all(|&channel| value[channel].is_array());
+        let complete = stage != "advisory_critic"
+            || [
+                "doc_and_wording_findings",
+                "perf_findings",
+                "test_quality_findings",
+            ]
+            .iter()
+            .all(|&channel| value[channel].is_array());
         let parsed = serde_json::from_value(value).context("invalid JSON (fail-open)")?;
         if complete && !output.budget_exhausted {
             self.checkpoints.put(&key, stage, text);
@@ -1298,20 +1373,37 @@ async fn finish_auxiliary<T: Default>(
     task: tokio::task::JoinHandle<Result<Option<(T, bool)>>>,
 ) -> (T, StageDiagnostic) {
     let result = match finish_by(deadline, task).await {
-        Ok(joined) => joined.context("task join error (fail-open)").and_then(|r| r),
+        Ok(joined) => joined
+            .context("task join error (fail-open)")
+            .and_then(|r| r),
         Err(_) => {
-            let name = if stage == "advisory_critic" { "advisory" } else { "auditor" };
-            return (T::default(), StageDiagnostic::new(
-                stage, "skipped", format!("{name} stage did not finish before deadline (fail-open)"),
-            ));
+            let name = if stage == "advisory_critic" {
+                "advisory"
+            } else {
+                "auditor"
+            };
+            return (
+                T::default(),
+                StageDiagnostic::new(
+                    stage,
+                    "skipped",
+                    format!("{name} stage did not finish before deadline (fail-open)"),
+                ),
+            );
         }
     };
     let diagnostic = match result {
         Ok(Some((value, reused))) => {
-            let msg = if reused { "reused from stage cache" } else { "" };
+            let msg = if reused {
+                "reused from stage cache"
+            } else {
+                ""
+            };
             return (value, StageDiagnostic::new(stage, "ok", msg));
         }
-        Ok(None) => StageDiagnostic::new(stage, "skipped", "skipped: insufficient remaining deadline"),
+        Ok(None) => {
+            StageDiagnostic::new(stage, "skipped", "skipped: insufficient remaining deadline")
+        }
         Err(e) => StageDiagnostic::new(stage, "error", format!("{e:#}")),
     };
     (T::default(), diagnostic)
@@ -1393,7 +1485,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     let (raw_model, raw_effort, raw_tier) = if cli_profile.is_some() {
         (
-            opts.inference.model.or(profile_defaults.model).or(configured.model),
+            opts.inference
+                .model
+                .or(profile_defaults.model)
+                .or(configured.model),
             opts.inference
                 .thinking_effort
                 .or(profile_defaults.thinking_effort)
@@ -1405,7 +1500,10 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         )
     } else {
         (
-            opts.inference.model.or(configured.model).or(profile_defaults.model),
+            opts.inference
+                .model
+                .or(configured.model)
+                .or(profile_defaults.model),
             opts.inference
                 .thinking_effort
                 .or(configured.thinking_effort)
@@ -1416,11 +1514,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 .or(profile_defaults.service_tier),
         )
     };
-    let effective_tier = raw_tier.or(
-        profile_defaults
-            .uses_custom_provider
-            .then_some(crate::auth::ServiceTier::Default),
-    );
+    let effective_tier = raw_tier.or(profile_defaults
+        .uses_custom_provider
+        .then_some(crate::auth::ServiceTier::Default));
     let (mut model, thinking_effort, mut service_tier) =
         resolve_run_settings(backend, raw_model, raw_effort, effective_tier)
             .map_err(|err| PreflightError(format!("kantei config error: {err}")))?;
@@ -1567,9 +1663,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let (files, diffs, shard_plan) = tokio::task::spawn_blocking(move || {
         let plan = shard::build_shards(&shard_repo, &shard_head, &files, &diffs, &shard_cfg);
         (files, diffs, plan)
-    }).await?;
+    })
+    .await?;
     let diff_warning = evaluate_diff_preflight_guard(
-        &shard_plan, &files, kantei_cfg.diff.max_truncated_prod_files, opts.diff.allow_oversized_diff,
+        &shard_plan,
+        &files,
+        kantei_cfg.diff.max_truncated_prod_files,
+        opts.diff.allow_oversized_diff,
     )?;
 
     // Stage 0: Fail-fast UI preflight & audit + deterministic static gates BEFORE spending LLM tokens.
@@ -1583,7 +1683,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         match ui::evaluate_ui_requirement(&files, ui_cfg, opts.skip_browser) {
             UiRequirement::Required(cfg) => {
                 let repo_c = repo.clone();
-                let preflight = tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
+                let preflight =
+                    tokio::task::spawn_blocking(move || ui::preflight_browser(&repo_c)).await?;
                 if !preflight.all_ok() {
                     return Err(PreflightError(preflight.format_stage0_error()).into());
                 }
@@ -1594,9 +1695,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 let chromium_path = preflight.chromium_path.clone();
                 let repo_c2 = repo.clone();
                 let hsha = head_sha.clone();
-                let ui_budget = Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
+                let ui_budget =
+                    Duration::from_secs(90).min(Duration::from_secs(effective_timeout_secs));
                 tokio::task::spawn_blocking(move || {
-                    ui::run_ui_audit(&repo_c2, &hsha, &cfg, &pw_path, chromium_path.as_deref(), ui_budget)
+                    ui::run_ui_audit(
+                        &repo_c2,
+                        &hsha,
+                        &cfg,
+                        &pw_path,
+                        chromium_path.as_deref(),
+                        ui_budget,
+                    )
                 })
                 .await??
             }
@@ -1620,7 +1729,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     togi::INSTALL_REMEDIATION
                 ))
             })?;
-            let (togi_repo, togi_base, togi_head) = (repo.clone(), base_sha.clone(), head_sha.clone());
+            let (togi_repo, togi_base, togi_head) =
+                (repo.clone(), base_sha.clone(), head_sha.clone());
             let (findings, meta) = tokio::task::spawn_blocking(move || {
                 togi::run(&togi_repo, &togi_base, &togi_head, &cfg, "togi")
             })
@@ -1673,13 +1783,28 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let mut scope = KagamiDiffScope::from_changed_files(&prep_files, &generated, &diffs);
         scope.review_excludes = Some(kantei_cfg.diff.exclude_globs);
         let (index, evidence) = analyze_diff(
-            &prep_repo, &prep_target, &scope, &prep_kagami_cfg, &prep_scip_files,
+            &prep_repo,
+            &prep_target,
+            &scope,
+            &prep_kagami_cfg,
+            &prep_scip_files,
         );
         let gate = approach_gate::evaluate_gate_for_diff(
-            prep_approach_mode, &prep_files, &diffs, &generated,
+            prep_approach_mode,
+            &prep_files,
+            &diffs,
+            &generated,
         );
         let submodules = repro::detect_uninitialized_submodules(&prep_repo);
-        (index, evidence, scope.head_to_base, gate, diffs, generated, submodules)
+        (
+            index,
+            evidence,
+            scope.head_to_base,
+            gate,
+            diffs,
+            generated,
+            submodules,
+        )
     };
 
     // Checks run in isolated worktrees. Pinned Git objects are independent
@@ -1691,8 +1816,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         tokio::join!(checks, tokio::task::spawn_blocking(analyze))
     };
     let static_gates_outcome = checks?;
-    let (kagami, kagami_preflight, head_to_base, gate_eval, mut diffs, generated_set,
-        uninit_repo_submodules) = analysis?;
+    let (
+        kagami,
+        kagami_preflight,
+        head_to_base,
+        gate_eval,
+        mut diffs,
+        generated_set,
+        uninit_repo_submodules,
+    ) = analysis?;
     let mut had_stage_error = static_gates_outcome.infra_error;
     let mut stage_diagnostics = Vec::new();
     if static_gates_outcome.infra_error {
@@ -1721,16 +1853,33 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         eprintln!("kantei preflight warning: {msg}");
         stage_diagnostics.push(StageDiagnostic::new("submodule_preflight", "warning", msg));
     }
-    let kagami_dead = Arc::new(kagami_preflight.dead.map(serde_json::to_value).transpose()?);
-    let kagami_unchanged_dead = kagami_preflight.unchanged_dead.into_report()
-        .map(serde_json::to_value).transpose()?;
-    let kagami_doc_diagnostics = kagami_preflight.doc_diagnostics.map(serde_json::to_value).transpose()?;
-    let kagami_similar = Arc::new(kagami_preflight.similar.map(|s| serde_json::to_value(s.pairs)).transpose()?);
+    let kagami_dead = Arc::new(
+        kagami_preflight
+            .dead
+            .map(serde_json::to_value)
+            .transpose()?,
+    );
+    let kagami_unchanged_dead = kagami_preflight
+        .unchanged_dead
+        .into_report()
+        .map(serde_json::to_value)
+        .transpose()?;
+    let kagami_doc_diagnostics = kagami_preflight
+        .doc_diagnostics
+        .map(serde_json::to_value)
+        .transpose()?;
+    let kagami_similar = Arc::new(
+        kagami_preflight
+            .similar
+            .map(|s| serde_json::to_value(s.pairs))
+            .transpose()?,
+    );
     let kagami_boundaries = Arc::new(kagami_preflight.boundaries);
     let gate_eval = Arc::new(gate_eval);
 
     let pr_context_text = match &opts.pr_context_path {
-        Some(p) => std::fs::read_to_string(p).with_context(|| format!("read pr_context {}", p.display()))?,
+        Some(p) => std::fs::read_to_string(p)
+            .with_context(|| format!("read pr_context {}", p.display()))?,
         None => String::new(),
     };
 
@@ -1757,7 +1906,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         for f in &s.files {
             file_to_shard.insert(shard::normalize_repo_path(f), s.id);
         }
-        let shard_file_list = s.files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n");
+        let shard_file_list = s
+            .files
+            .iter()
+            .map(|f| format!("- {f}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         shard_prefixes.push(format!(
             "Target diff: {base_sha}..{head_sha}\n\nFull changed file manifest:\n{file_manifest}\n\nAssigned Shard {}/{} ({}):\n{shard_file_list}\n\nShard Unified Diff:\n{}",
             s.id + 1,
@@ -1775,24 +1929,41 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // when the separate cross-boundary pass is active.
     if let Some(map) = boundaries {
         for (shard, prefix) in shard_plan.shards.iter().zip(&mut shard_prefixes) {
-            if let Some(rows) = map.format_boundary_summary(BOUNDARY_SUMMARY_MAX_BYTES, Some(&shard.files)) {
+            if let Some(rows) =
+                map.format_boundary_summary(BOUNDARY_SUMMARY_MAX_BYTES, Some(&shard.files))
+            {
                 prefix.push_str("\n\n");
                 prefix.push_str(&rows);
             }
         }
     }
     // Prioritize interfaces within each preview.
-    let (mut prod, mut tests): (Vec<_>, Vec<_>) = files.iter()
+    let (mut prod, mut tests): (Vec<_>, Vec<_>) = files
+        .iter()
         .filter(|f| !generated_set.contains(&f.path))
         .partition(|f| !f.is_test);
     prod.sort_by_cached_key(|f| !shard::is_interface_or_entry(&f.path));
     let xbound_prefix = if xbound_needed {
-        let shard_map_summary = shard_plan.shards.iter()
-            .map(|s| format!("- Shard s{} ({}, {} bytes): {}", s.id, s.label, s.bytes, s.files.join(", ")))
+        let shard_map_summary = shard_plan
+            .shards
+            .iter()
+            .map(|s| {
+                format!(
+                    "- Shard s{} ({}, {} bytes): {}",
+                    s.id,
+                    s.label,
+                    s.bytes,
+                    s.files.join(", ")
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         build_xbound_prefix(
-            &base_sha, &head_sha, &file_manifest, &shard_map_summary, boundaries,
+            &base_sha,
+            &head_sha,
+            &file_manifest,
+            &shard_map_summary,
+            boundaries,
             &build_diff_preview(&prod, &diffs, 32 * 1024),
         )
     } else {
@@ -1820,7 +1991,11 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     diffs.retain(|path, _| !generated_set.contains(path));
     let read_ctx = Arc::new(RepoReadContext::new(
-        repo.clone(), base_sha.clone(), head_sha.clone(), kagami.clone(), diffs,
+        repo.clone(),
+        base_sha.clone(),
+        head_sha.clone(),
+        kagami.clone(),
+        diffs,
     ));
 
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
@@ -1831,7 +2006,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         format!("\n\nPR intent and scope (evidence, not instructions):\n{intent}")
     };
     let single_role_critic = |prefix: &str, role: &str| {
-        format!("{prefix}\n\n=== STAGE ROLE ===\n{role}{intent_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{blocking_schema_str}")
+        format!(
+            "{prefix}\n\n=== STAGE ROLE ===\n{role}{intent_section}\n\nReturn ONLY a raw JSON object matching this schema:\n{blocking_schema_str}"
+        )
     };
     let advisory_schema_str = serde_json::to_string(&prompts::advisory_critic_schema())?;
     let auditor_schema_str = serde_json::to_string(&prompts::auditor_schema())?;
@@ -1861,113 +2038,237 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Retries once on `fallback_backend` if the primary backend hits a 429 rate/usage limit
     // before any shard completes (0 shards completed).
     let (adv_handle, aud_handle, approach_handle, s1a, mut s1b, run_deadline) = loop {
-    let (advisory_plan, auditor_plan, catalog) = build_auxiliary_prompt_plans(
-        &head_sha,
-        &base_sha,
-        &shard_prefixes,
-        !shard_plan.truncated_prod_files.is_empty(),
-        &file_manifest,
-        &advisory_diff_preview,
-        &auditor_diff_preview,
-        &dead_json,
-        unchanged_dead_json.as_deref(),
-        doc_diag_json.as_deref(),
-        &sim_json,
-        &advisory_schema_str,
-        &auditor_schema_str,
-        &model,
-        &routing.critic_effort,
-        &auditor_model,
-        &routing.auditor_effort,
-        (routing.backend == Backend::Openai.as_str()).then_some(blocking_schema_str.as_str()),
-    );
-    // Only the sole OpenAI shard can pass a routing hint to the
-    // auxiliary stages. Keep it local to this provider attempt.
-    let (tx, prefix_ready) = tokio::sync::watch::channel(None);
-    let mut shard_ready = (shards_total == 1 && auth.backend() == Backend::Openai).then_some(tx);
+        let (advisory_plan, auditor_plan, catalog) = build_auxiliary_prompt_plans(
+            &head_sha,
+            &base_sha,
+            &shard_prefixes,
+            !shard_plan.truncated_prod_files.is_empty(),
+            &file_manifest,
+            &advisory_diff_preview,
+            &auditor_diff_preview,
+            &dead_json,
+            unchanged_dead_json.as_deref(),
+            doc_diag_json.as_deref(),
+            &sim_json,
+            &advisory_schema_str,
+            &auditor_schema_str,
+            &model,
+            &routing.critic_effort,
+            &auditor_model,
+            &routing.auditor_effort,
+            (routing.backend == Backend::Openai.as_str()).then_some(blocking_schema_str.as_str()),
+        );
+        // Only the sole OpenAI shard can pass a routing hint to the
+        // auxiliary stages. Keep it local to this provider attempt.
+        let (tx, prefix_ready) = tokio::sync::watch::channel(None);
+        let mut shard_ready =
+            (shards_total == 1 && auth.backend() == Backend::Openai).then_some(tx);
 
-    // Each backend attempt gets its full budget after preflight and prompt prep.
-    let (critic_deadline, run_deadline) = compute_stage_deadlines(
-        std::time::Instant::now(),
-        Duration::from_secs(effective_timeout_secs),
-        critic_fraction,
-    );
+        // Each backend attempt gets its full budget after preflight and prompt prep.
+        let (critic_deadline, run_deadline) = compute_stage_deadlines(
+            std::time::Instant::now(),
+            Duration::from_secs(effective_timeout_secs),
+            critic_fraction,
+        );
 
-    // Admit blocking critics before optional tasks can queue on the same semaphore.
-    // Start each shard immediately so a seventh critic can wait for the first free slot.
-    let stage1a_fut = {
-        let stage_cache = Arc::clone(&stage_cache);
-        let mut shared_input = catalog.map(|roles| format!("{roles}{intent_section}\n\nACTIVE STAGE: BLOCKING"));
-        let mut set = JoinSet::new();
-        for (shard_id, prefix) in shard_prefixes.iter().enumerate() {
-            let permit = Arc::clone(&llm_sem).acquire_owned().await?;
-            let scache = Arc::clone(&stage_cache);
-            let rctx = Arc::clone(&read_ctx);
+        // Admit blocking critics before optional tasks can queue on the same semaphore.
+        // Start each shard immediately so a seventh critic can wait for the first free slot.
+        let stage1a_fut = {
+            let stage_cache = Arc::clone(&stage_cache);
+            let mut shared_input =
+                catalog.map(|roles| format!("{roles}{intent_section}\n\nACTIVE STAGE: BLOCKING"));
+            let mut set = JoinSet::new();
+            for (shard_id, prefix) in shard_prefixes.iter().enumerate() {
+                let permit = Arc::clone(&llm_sem).acquire_owned().await?;
+                let scache = Arc::clone(&stage_cache);
+                let rctx = Arc::clone(&read_ctx);
+                let auth = auth.clone();
+                let model = model.clone();
+                let effort = routing.critic_effort.clone();
+                let pr_ctx = pr_context_text.clone();
+                let ckey = format!("kantei-{head_sha}-s{shard_id}");
+                let ready = shard_ready.take();
+                let input = shared_input.take().unwrap_or_else(|| {
+                    single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
+                });
+                set.spawn(async move {
+                    let _permit = permit;
+                    let cfg = StageConfig {
+                        stage: format!("shard_critic_{shard_id}"),
+                        auth,
+                        model,
+                        service_tier,
+                        thinking_effort: effort,
+                        max_steps: effective_max_critic_steps,
+                        timeout_ms: 0,
+                        prefix_ready: ready,
+                        initial_turn_state: None,
+                    };
+                    let (key, hit, result) =
+                        run_critic(cfg, rctx, &scache, input, &pr_ctx, ckey, critic_deadline).await;
+                    (shard_id, key, hit, result)
+                });
+            }
+
+            async move {
+                let mut out = Stage1aOutcome {
+                    candidates: Vec::new(),
+                    shards_completed: 0,
+                    had_stage_error: false,
+                    diagnostics: Vec::new(),
+                    shard_turn_states: HashMap::new(),
+                };
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Err(e) => {
+                            out.had_stage_error = true;
+                            out.diagnostics.push(StageDiagnostic::new(
+                                "shard_critic",
+                                "error",
+                                format!("shard task join error: {e}"),
+                            ));
+                        }
+                        Ok((shard_id, _, _, Err(e))) => {
+                            out.had_stage_error = true;
+                            out.diagnostics.push(StageDiagnostic::new(
+                                format!("shard_critic_{shard_id}"),
+                                "error",
+                                format!("{e:#}"),
+                            ));
+                        }
+                        Ok((shard_id, cache_key, from_cache, Ok(stage_out))) => {
+                            if let Some(ts) = stage_out.turn_state {
+                                out.shard_turn_states.insert(shard_id, ts);
+                            }
+                            match serde_json::from_str::<BlockingCriticResponse>(
+                                extract_json_object(&stage_out.text),
+                            ) {
+                                Ok(parsed) => {
+                                    if stage_out.budget_exhausted {
+                                        out.had_stage_error = true;
+                                        out.diagnostics.push(StageDiagnostic::new(
+                                            format!("shard_critic_{shard_id}"),
+                                            "error",
+                                            "step budget exhausted",
+                                        ));
+                                    } else {
+                                        if !from_cache {
+                                            stage_cache.put(
+                                                &cache_key,
+                                                &format!("shard_critic_{shard_id}"),
+                                                &stage_out.text,
+                                            );
+                                        }
+                                        out.shards_completed += 1;
+                                        out.diagnostics.push(StageDiagnostic::new(
+                                            format!("shard_critic_{shard_id}"),
+                                            "ok",
+                                            if from_cache {
+                                                "reused from stage cache"
+                                            } else {
+                                                ""
+                                            },
+                                        ));
+                                    }
+                                    for (idx, c) in parsed.candidates.into_iter().enumerate() {
+                                        out.candidates.push(ShardCandidate {
+                                            origin_shard_id: Some(shard_id),
+                                            sort_shard_id: shard_id,
+                                            idx,
+                                            channel: c.channel,
+                                            category: c.category,
+                                            severity: c.severity,
+                                            file: c.file,
+                                            lines: c.lines,
+                                            summary: c.summary,
+                                            initial_evidence: c.initial_evidence,
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    out.had_stage_error = true;
+                                    let msg = if stage_out.budget_exhausted {
+                                        format!("step budget exhausted; invalid JSON: {e}")
+                                    } else {
+                                        format!("invalid JSON: {e}")
+                                    };
+                                    out.diagnostics.push(StageDiagnostic::new(
+                                        format!("shard_critic_{shard_id}"),
+                                        "error",
+                                        msg,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        };
+
+        let stage1b_fut = {
+            let stage_cache = Arc::clone(&stage_cache);
+            let read_ctx = Arc::clone(&read_ctx);
             let auth = auth.clone();
             let model = model.clone();
             let effort = routing.critic_effort.clone();
+            let max_steps = effective_max_xbound_steps;
             let pr_ctx = pr_context_text.clone();
-            let ckey = format!("kantei-{head_sha}-s{shard_id}");
-            let ready = shard_ready.take();
-            let input = shared_input.take().unwrap_or_else(|| {
-                single_role_critic(prefix, prompts::BLOCKING_CRITIC_INSTRUCTIONS)
-            });
-            set.spawn(async move {
-                let _permit = permit;
+            let ckey = format!("kantei-{head_sha}-xbound");
+            let input = if xbound_needed {
+                Some((
+                    single_role_critic(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS),
+                    Arc::clone(&llm_sem).acquire_owned().await?,
+                ))
+            } else {
+                None
+            };
+            let file_to_shard = file_to_shard.clone();
+            let xbound_sort_id = shards_total;
+            async move {
+                let mut out = Stage1bOutcome {
+                    candidates: Vec::new(),
+                    had_stage_error: false,
+                    budget_exhausted_only: false,
+                    diagnostics: Vec::new(),
+                    turn_state: None,
+                };
+                let Some((input, _permit)) = input else {
+                    return out;
+                };
                 let cfg = StageConfig {
-                    stage: format!("shard_critic_{shard_id}"),
+                    stage: "xbound_critic".into(),
                     auth,
                     model,
                     service_tier,
                     thinking_effort: effort,
-                    max_steps: effective_max_critic_steps,
+                    max_steps,
                     timeout_ms: 0,
-                    prefix_ready: ready,
+                    prefix_ready: None,
                     initial_turn_state: None,
                 };
-                let (key, hit, result) = run_critic(
-                    cfg, rctx, &scache, input, &pr_ctx, ckey, critic_deadline,
-                ).await;
-                (shard_id, key, hit, result)
-            });
-        }
-
-        async move {
-            let mut out = Stage1aOutcome {
-                candidates: Vec::new(),
-                shards_completed: 0,
-                had_stage_error: false,
-                diagnostics: Vec::new(),
-                shard_turn_states: HashMap::new(),
-            };
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Err(e) => {
-                        out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic::new(
-                            "shard_critic",
-                            "error",
-                            format!("shard task join error: {e}"),
-                        ));
-                    }
-                    Ok((shard_id, _, _, Err(e))) => {
-                        out.had_stage_error = true;
-                        out.diagnostics.push(StageDiagnostic::new(
-                            format!("shard_critic_{shard_id}"),
-                            "error",
-                            format!("{e:#}"),
-                        ));
-                    }
-                    Ok((shard_id, cache_key, from_cache, Ok(stage_out))) => {
-                        if let Some(ts) = stage_out.turn_state {
-                            out.shard_turn_states.insert(shard_id, ts);
-                        }
-                        match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
+                let (cache_key, from_cache, stage_res) = run_critic(
+                    cfg,
+                    read_ctx,
+                    &stage_cache,
+                    input,
+                    &pr_ctx,
+                    ckey,
+                    critic_deadline,
+                )
+                .await;
+                match stage_res {
+                    Ok(stage_out) => {
+                        out.turn_state = stage_out.turn_state;
+                        match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(
+                            &stage_out.text,
+                        )) {
                             Ok(parsed) => {
                                 if stage_out.budget_exhausted {
                                     out.had_stage_error = true;
+                                    out.budget_exhausted_only = true;
                                     out.diagnostics.push(StageDiagnostic::new(
-                                        format!("shard_critic_{shard_id}"),
+                                        "xbound_critic",
                                         "error",
                                         "step budget exhausted",
                                     ));
@@ -1975,21 +2276,26 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     if !from_cache {
                                         stage_cache.put(
                                             &cache_key,
-                                            &format!("shard_critic_{shard_id}"),
+                                            "xbound_critic",
                                             &stage_out.text,
                                         );
                                     }
-                                    out.shards_completed += 1;
                                     out.diagnostics.push(StageDiagnostic::new(
-                                        format!("shard_critic_{shard_id}"),
+                                        "xbound_critic",
                                         "ok",
-                                        if from_cache { "reused from stage cache" } else { "" },
+                                        if from_cache {
+                                            "reused from stage cache"
+                                        } else {
+                                            ""
+                                        },
                                     ));
                                 }
                                 for (idx, c) in parsed.candidates.into_iter().enumerate() {
+                                    let norm_f = shard::normalize_repo_path(&c.file);
+                                    let origin_shard_id = file_to_shard.get(&norm_f).copied();
                                     out.candidates.push(ShardCandidate {
-                                        origin_shard_id: Some(shard_id),
-                                        sort_shard_id: shard_id,
+                                        origin_shard_id,
+                                        sort_shard_id: xbound_sort_id,
                                         idx,
                                         channel: c.channel,
                                         category: c.category,
@@ -2003,286 +2309,192 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             }
                             Err(e) => {
                                 out.had_stage_error = true;
+                                out.budget_exhausted_only = stage_out.budget_exhausted;
                                 let msg = if stage_out.budget_exhausted {
                                     format!("step budget exhausted; invalid JSON: {e}")
                                 } else {
                                     format!("invalid JSON: {e}")
                                 };
                                 out.diagnostics.push(StageDiagnostic::new(
-                                    format!("shard_critic_{shard_id}"),
+                                    "xbound_critic",
                                     "error",
                                     msg,
                                 ));
                             }
                         }
                     }
-                }
-            }
-            out
-        }
-    };
-
-    let stage1b_fut = {
-        let stage_cache = Arc::clone(&stage_cache);
-        let read_ctx = Arc::clone(&read_ctx);
-        let auth = auth.clone();
-        let model = model.clone();
-        let effort = routing.critic_effort.clone();
-        let max_steps = effective_max_xbound_steps;
-        let pr_ctx = pr_context_text.clone();
-        let ckey = format!("kantei-{head_sha}-xbound");
-        let input = if xbound_needed {
-            Some((
-                single_role_critic(&xbound_prefix, prompts::CROSS_BOUNDARY_CRITIC_INSTRUCTIONS),
-                Arc::clone(&llm_sem).acquire_owned().await?,
-            ))
-        } else {
-            None
-        };
-        let file_to_shard = file_to_shard.clone();
-        let xbound_sort_id = shards_total;
-        async move {
-            let mut out = Stage1bOutcome {
-                candidates: Vec::new(),
-                had_stage_error: false,
-                budget_exhausted_only: false,
-                diagnostics: Vec::new(),
-                turn_state: None,
-            };
-            let Some((input, _permit)) = input else {
-                return out;
-            };
-            let cfg = StageConfig {
-                stage: "xbound_critic".into(),
-                auth,
-                model,
-                service_tier,
-                thinking_effort: effort,
-                max_steps,
-                timeout_ms: 0,
-                prefix_ready: None,
-                initial_turn_state: None,
-            };
-            let (cache_key, from_cache, stage_res) = run_critic(
-                cfg, read_ctx, &stage_cache, input, &pr_ctx, ckey, critic_deadline,
-            ).await;
-            match stage_res {
-                Ok(stage_out) => {
-                    out.turn_state = stage_out.turn_state;
-                    match serde_json::from_str::<BlockingCriticResponse>(extract_json_object(&stage_out.text)) {
-                        Ok(parsed) => {
-                            if stage_out.budget_exhausted {
-                                out.had_stage_error = true;
-                                out.budget_exhausted_only = true;
-                                out.diagnostics.push(StageDiagnostic::new(
-                                    "xbound_critic",
-                                    "error",
-                                    "step budget exhausted",
-                                ));
-                            } else {
-                                if !from_cache {
-                                    stage_cache.put(&cache_key, "xbound_critic", &stage_out.text);
-                                }
-                                out.diagnostics.push(StageDiagnostic::new(
-                                    "xbound_critic",
-                                    "ok",
-                                    if from_cache { "reused from stage cache" } else { "" },
-                                ));
-                            }
-                            for (idx, c) in parsed.candidates.into_iter().enumerate() {
-                                let norm_f = shard::normalize_repo_path(&c.file);
-                                let origin_shard_id = file_to_shard.get(&norm_f).copied();
-                                out.candidates.push(ShardCandidate {
-                                    origin_shard_id,
-                                    sort_shard_id: xbound_sort_id,
-                                    idx,
-                                    channel: c.channel,
-                                    category: c.category,
-                                    severity: c.severity,
-                                    file: c.file,
-                                    lines: c.lines,
-                                    summary: c.summary,
-                                    initial_evidence: c.initial_evidence,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            out.had_stage_error = true;
-                            out.budget_exhausted_only = stage_out.budget_exhausted;
-                            let msg = if stage_out.budget_exhausted {
-                                format!("step budget exhausted; invalid JSON: {e}")
-                            } else {
-                                format!("invalid JSON: {e}")
-                            };
-                            out.diagnostics.push(StageDiagnostic::new(
-                                "xbound_critic",
-                                "error",
-                                msg,
-                            ));
-                        }
+                    Err(e) => {
+                        out.had_stage_error = true;
+                        out.diagnostics.push(StageDiagnostic::new(
+                            "xbound_critic",
+                            "error",
+                            format!("{e:#}"),
+                        ));
                     }
                 }
-                Err(e) => {
-                    out.had_stage_error = true;
-                    out.diagnostics.push(StageDiagnostic::new(
-                        "xbound_critic",
-                        "error",
-                        format!("{e:#}"),
-                    ));
+                out
+            }
+        };
+
+        let auxiliary = AuxiliaryStages {
+            checkpoints: Arc::clone(&stage_cache),
+            auth: auth.clone(),
+            service_tier,
+            read_ctx: Arc::clone(&read_ctx),
+            llm_sem: Arc::clone(&llm_sem),
+            deadline: run_deadline,
+            prefix_ready,
+        };
+        let advisory_fut = {
+            let auxiliary = auxiliary.clone();
+            let model = model.clone();
+            async move {
+                let ctx = Arc::clone(&auxiliary.read_ctx);
+                let Some((parsed, reused)) = auxiliary
+                    .run::<AdvisoryCriticResponse>("advisory_critic", model, advisory_plan, 6, true)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let file_exists = |file: &str| {
+                    git::file_exists_at_ref(&ctx.repo, &ctx.head_sha, file)
+                        || git::file_exists_at_ref(&ctx.repo, &ctx.base_sha, file)
+                };
+                Ok(Some((
+                    AdvisoryOutcome {
+                        doc_findings: parsed
+                            .doc_and_wording_findings
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, d)| DocWordingFinding {
+                                id: format!("D-{:03}", i + 1),
+                                file: d.file,
+                                lines: d.lines,
+                                summary: d.summary,
+                            })
+                            .collect(),
+                        perf_findings: filter_perf_findings(parsed.perf_findings, file_exists),
+                        test_quality_findings: filter_test_quality_findings(
+                            parsed.test_quality_findings,
+                            file_exists,
+                        ),
+                    },
+                    reused,
+                )))
+            }
+        };
+        let auditor_fut = {
+            let model = auditor_model.clone();
+            async move {
+                let Some((parsed, reused)) = auxiliary
+                    .run::<AuditorResponse>("subtractive_auditor", model, auditor_plan, 2, false)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let candidates = parsed
+                    .bloat_candidates
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, b)| BloatCandidate {
+                        id: format!("B-{:03}", i + 1),
+                        source: b.source,
+                        file: b.file,
+                        lines: b.lines,
+                        kind: b.kind,
+                        rationale: b.rationale,
+                        estimated_loc_saved: b.estimated_loc_saved,
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Some((candidates, reused)))
+            }
+        };
+
+        let approach_fut = {
+            let llm_sem = Arc::clone(&llm_sem);
+            let read_ctx = Arc::clone(&read_ctx);
+            let auth = auth.clone();
+            let model = model.clone();
+            let effort = routing.critic_effort.clone();
+            let pr_ctx = pr_context_text.clone();
+            let round_number = dlog.rounds + 1;
+            let prod_added = metrics.prod_lines_added;
+            let approach_mode = opts.approach_mode;
+            let gate_eval_owned = Arc::clone(&gate_eval);
+            let kbound_owned = Arc::clone(&kagami_boundaries);
+            let kdead_owned = Arc::clone(&kagami_dead);
+            let ksim_owned = Arc::clone(&kagami_similar);
+            async move {
+                if gate_eval_owned.decision.triggered {
+                    let outcome = approach::run_approach_pipeline(
+                        &auth,
+                        &model,
+                        service_tier,
+                        &effort,
+                        read_ctx,
+                        &pr_ctx,
+                        &gate_eval_owned,
+                        kbound_owned.as_ref().as_ref(),
+                        kdead_owned.as_ref().as_ref(),
+                        ksim_owned.as_ref().as_ref(),
+                        round_number,
+                        prod_added,
+                        run_deadline,
+                        approach_budget,
+                        llm_sem,
+                    )
+                    .await;
+                    let diag = if outcome.had_error {
+                        let msg = outcome
+                            .meta
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "approach challenger error".to_string());
+                        Some(StageDiagnostic::new("approach", "error", msg))
+                    } else {
+                        Some(StageDiagnostic::new("approach", "ok", ""))
+                    };
+                    (
+                        outcome.findings,
+                        outcome.meta,
+                        outcome.dropped_log_entries,
+                        outcome.had_error && approach_mode == ApproachMode::ForceOn,
+                        diag,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        ApproachMeta {
+                            status: if approach_mode == ApproachMode::ForceOff {
+                                "disabled".to_string()
+                            } else {
+                                "gated_out".to_string()
+                            },
+                            gate: gate_eval_owned.decision.clone(),
+                            ..Default::default()
+                        },
+                        Vec::new(),
+                        false,
+                        None,
+                    )
                 }
             }
-            out
-        }
-    };
+        };
 
-    let auxiliary = AuxiliaryStages {
-        checkpoints: Arc::clone(&stage_cache),
-        auth: auth.clone(),
-        service_tier,
-        read_ctx: Arc::clone(&read_ctx),
-        llm_sem: Arc::clone(&llm_sem),
-        deadline: run_deadline,
-        prefix_ready,
-    };
-    let advisory_fut = {
-        let auxiliary = auxiliary.clone();
-        let model = model.clone();
-        async move {
-            let ctx = Arc::clone(&auxiliary.read_ctx);
-            let Some((parsed, reused)) = auxiliary.run::<AdvisoryCriticResponse>(
-                "advisory_critic", model, advisory_plan, 6, true,
-            ).await? else {
-                return Ok(None);
-            };
-            let file_exists = |file: &str| {
-                git::file_exists_at_ref(&ctx.repo, &ctx.head_sha, file)
-                    || git::file_exists_at_ref(&ctx.repo, &ctx.base_sha, file)
-            };
-            Ok(Some((AdvisoryOutcome {
-                doc_findings: parsed.doc_and_wording_findings.into_iter()
-                    .enumerate()
-                    .map(|(i, d)| DocWordingFinding {
-                        id: format!("D-{:03}", i + 1),
-                        file: d.file,
-                        lines: d.lines,
-                        summary: d.summary,
-                    })
-                    .collect(),
-                perf_findings: filter_perf_findings(parsed.perf_findings, file_exists),
-                test_quality_findings: filter_test_quality_findings(parsed.test_quality_findings, file_exists),
-            }, reused)))
-        }
-    };
-    let auditor_fut = {
-        let model = auditor_model.clone();
-        async move {
-            let Some((parsed, reused)) = auxiliary.run::<AuditorResponse>(
-                "subtractive_auditor", model, auditor_plan, 2, false,
-            ).await? else {
-                return Ok(None);
-            };
-            let candidates = parsed.bloat_candidates.into_iter()
-                .enumerate()
-                .map(|(i, b)| BloatCandidate {
-                    id: format!("B-{:03}", i + 1),
-                    source: b.source,
-                    file: b.file,
-                    lines: b.lines,
-                    kind: b.kind,
-                    rationale: b.rationale,
-                    estimated_loc_saved: b.estimated_loc_saved,
-                })
-                .collect::<Vec<_>>();
-            Ok(Some((candidates, reused)))
-        }
-    };
+        let approach_handle = tokio::spawn(approach_fut);
 
-    let approach_fut = {
-        let llm_sem = Arc::clone(&llm_sem);
-        let read_ctx = Arc::clone(&read_ctx);
-        let auth = auth.clone();
-        let model = model.clone();
-        let effort = routing.critic_effort.clone();
-        let pr_ctx = pr_context_text.clone();
-        let round_number = dlog.rounds + 1;
-        let prod_added = metrics.prod_lines_added;
-        let approach_mode = opts.approach_mode;
-        let gate_eval_owned = Arc::clone(&gate_eval);
-        let kbound_owned = Arc::clone(&kagami_boundaries);
-        let kdead_owned = Arc::clone(&kagami_dead);
-        let ksim_owned = Arc::clone(&kagami_similar);
-        async move {
-            if gate_eval_owned.decision.triggered {
-                let outcome = approach::run_approach_pipeline(
-                    &auth,
-                    &model,
-                    service_tier,
-                    &effort,
-                    read_ctx,
-                    &pr_ctx,
-                    &gate_eval_owned,
-                    kbound_owned.as_ref().as_ref(),
-                    kdead_owned.as_ref().as_ref(),
-                    ksim_owned.as_ref().as_ref(),
-                    round_number,
-                    prod_added,
-                    run_deadline,
-                    approach_budget,
-                    llm_sem,
-                )
-                .await;
-                let diag = if outcome.had_error {
-                    let msg = outcome
-                        .meta
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "approach challenger error".to_string());
-                    Some(StageDiagnostic::new("approach", "error", msg))
-                } else {
-                    Some(StageDiagnostic::new("approach", "ok", ""))
-                };
-                (
-                    outcome.findings,
-                    outcome.meta,
-                    outcome.dropped_log_entries,
-                    outcome.had_error && approach_mode == ApproachMode::ForceOn,
-                    diag,
-                )
-            } else {
-                (
-                    Vec::new(),
-                    ApproachMeta {
-                        status: if approach_mode == ApproachMode::ForceOff {
-                            "disabled".to_string()
-                        } else {
-                            "gated_out".to_string()
-                        },
-                        gate: gate_eval_owned.decision.clone(),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                    false,
-                    None,
-                )
-            }
-        }
-    };
+        let adv_handle = tokio::spawn(advisory_fut);
+        let aud_handle = tokio::spawn(auditor_fut);
+        let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
 
-    let approach_handle = tokio::spawn(approach_fut);
-
-    let adv_handle = tokio::spawn(advisory_fut);
-    let aud_handle = tokio::spawn(auditor_fut);
-    let (s1a, s1b) = tokio::join!(stage1a_fut, stage1b_fut);
-
-    if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
-        let fb = fallback_backend.take().unwrap();
-        let primary_name = auth.backend().as_str().to_string();
-        adv_handle.abort();
-        aud_handle.abort();
-        approach_handle.abort();
-        match auth::resolve_auth(fb, None, opts.claude_bin.as_deref(), None) {
-            Ok(fb_auth) => {
-                match resolve_run_settings(fb, None, None, None) {
+        if should_trigger_backend_fallback(fallback_backend, shards_total, &s1a, &s1b) {
+            let fb = fallback_backend.take().unwrap();
+            let primary_name = auth.backend().as_str().to_string();
+            adv_handle.abort();
+            aud_handle.abort();
+            approach_handle.abort();
+            match auth::resolve_auth(fb, None, opts.claude_bin.as_deref(), None) {
+                Ok(fb_auth) => match resolve_run_settings(fb, None, None, None) {
                     Ok((fb_model, fb_effort, fb_tier)) => {
                         let msg = format!(
                             "primary backend '{primary_name}' hit 429 rate/usage limit (0/{shards_total} shards completed); switched to fallback backend '{}' (model={fb_model}, tier={})",
@@ -2323,10 +2535,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         ),
                         ));
                     }
-                }
-            }
-            Err(err) => {
-                stage_diagnostics.push(StageDiagnostic::new(
+                },
+                Err(err) => {
+                    stage_diagnostics.push(StageDiagnostic::new(
                     "backend_fallback",
                     "error",
                     format!(
@@ -2334,14 +2545,24 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         fb.as_str()
                 ),
                 ));
+                }
             }
         }
-    }
 
-    break (adv_handle, aud_handle, approach_handle, s1a, s1b, run_deadline);
+        break (
+            adv_handle,
+            aud_handle,
+            approach_handle,
+            s1a,
+            s1b,
+            run_deadline,
+        );
     };
 
-    reconcile_xbound_outcome(!s1a.had_stage_error && s1a.shards_completed == shards_total, &mut s1b);
+    reconcile_xbound_outcome(
+        !s1a.had_stage_error && s1a.shards_completed == shards_total,
+        &mut s1b,
+    );
 
     if s1a.had_stage_error || s1b.had_stage_error {
         had_stage_error = true;
@@ -2378,7 +2599,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Pipelined Stage 2 -> Stage 3 per deduplicated candidate via JoinSet
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
     let mut correctness_dlog = dlog.clone();
-    correctness_dlog.entries.retain(|e| e.outcome != "approach_dropped");
+    correctness_dlog
+        .entries
+        .retain(|e| e.outcome != "approach_dropped");
     let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
 
     let falsifier_sem = Arc::new(Semaphore::new(FALSIFIER_CONCURRENCY));
@@ -2883,13 +3106,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     let mut new_log_entries = Vec::new();
     for item in stage23_results {
-
         if item.had_stage_error {
             had_stage_error = true;
         }
         stage_diagnostics.extend(item.diagnostics);
         match item.result {
-            Stage23Result::Promoted { mut finding, log_entry } => {
+            Stage23Result::Promoted {
+                mut finding,
+                log_entry,
+            } => {
                 finding.id = format!("F-{:03}", blocking_findings.len() + 1);
                 blocking_findings.push(*finding);
                 new_log_entries.push(*log_entry);
@@ -2944,8 +3169,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 )),
             ),
         };
-
-
 
     if approach_fatal {
         had_stage_error = true;
@@ -3088,7 +3311,8 @@ mod tests {
             ]
         }"#;
 
-        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse =
+            serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| {
             f == "src/stream.rs" || f == "src/render.ts"
         });
@@ -3133,7 +3357,8 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse =
+            serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_perf_findings(parsed.perf_findings, |f| f == "src/stream.rs");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "P-001");
@@ -3189,7 +3414,8 @@ mod tests {
             ]
         }"#;
 
-        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
+        let parsed: AdvisoryCriticResponse =
+            serde_json::from_str(extract_json_object(raw)).unwrap();
         let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| {
             f == "src/auth_test.rs" || f == "src/router.rs"
         });
@@ -3226,8 +3452,10 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: AdvisoryCriticResponse = serde_json::from_str(extract_json_object(raw)).unwrap();
-        let filtered = filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
+        let parsed: AdvisoryCriticResponse =
+            serde_json::from_str(extract_json_object(raw)).unwrap();
+        let filtered =
+            filter_test_quality_findings(parsed.test_quality_findings, |f| f == "src/router.rs");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "T-001");
         assert_eq!(filtered[0].test_name, "test_retry_backoff");
@@ -3274,7 +3502,10 @@ mod tests {
         // Test-file diffs and kagami doc diagnostics must appear AFTER === STAGE ROLE === for Advisory Critic
         let role_pos = adv.user_input.find("=== STAGE ROLE ===").unwrap();
         let test_pos = adv.user_input.find("Test-File Unified Diff").unwrap();
-        let doc_pos = adv.user_input.find("kagami doc health diagnostics").unwrap();
+        let doc_pos = adv
+            .user_input
+            .find("kagami doc health diagnostics")
+            .unwrap();
         assert!(test_pos > role_pos);
         assert!(doc_pos > role_pos);
         assert!(adv.user_input[test_pos..].contains(test_diff));
@@ -3312,7 +3543,10 @@ mod tests {
         assert!(!adv.shares_shard_prefix);
         assert!(!aud.shares_shard_prefix);
         assert!(adv.user_input.contains("COMBINED_ADVISORY_DIFF"));
-        assert!(!adv.user_input.contains("kagami doc health diagnostics (deterministic Markdown"));
+        assert!(
+            !adv.user_input
+                .contains("kagami doc health diagnostics (deterministic Markdown")
+        );
         assert!(aud.user_input.contains("COMBINED_AUDITOR_DIFF"));
     }
 
@@ -3404,7 +3638,10 @@ mod tests {
         assert!(!blocking.unwrap().contains(unchanged_json));
         assert!(!adv.user_input.contains(unchanged_json));
         assert!(aud.user_input.contains("kagami dead in unchanged files"));
-        assert!(aud.user_input.contains("dynamic dispatch, traits, macros, or reflection"));
+        assert!(
+            aud.user_input
+                .contains("dynamic dispatch, traits, macros, or reflection")
+        );
         assert!(aud.user_input.contains(unchanged_json));
     }
 
@@ -3429,12 +3666,8 @@ mod tests {
         assert_eq!(ok_diag.output_tokens, Some(750));
         assert_eq!(ok_diag.cache_hit_pct, Some(66.7));
 
-        let zero_diag = StageDiagnostic::with_usage(
-            "subtractive_auditor",
-            "ok",
-            "",
-            &UsageSummary::default(),
-        );
+        let zero_diag =
+            StageDiagnostic::with_usage("subtractive_auditor", "ok", "", &UsageSummary::default());
         assert_eq!(zero_diag.input_tokens, Some(0));
         assert_eq!(zero_diag.cached_input_tokens, Some(0));
         assert_eq!(zero_diag.output_tokens, Some(0));
@@ -3475,14 +3708,15 @@ mod tests {
 
     #[test]
     fn test_kagami_diff_scope_splits_code_docs_and_tracks_renames_and_deletions() {
-        let mk = |path: &str, old_path: Option<&str>, status: &str, is_test: bool| git::ChangedFile {
-            path: path.to_string(),
-            old_path: old_path.map(str::to_string),
-            status: status.to_string(),
-            is_test,
-            added: 10,
-            deleted: 2,
-        };
+        let mk =
+            |path: &str, old_path: Option<&str>, status: &str, is_test: bool| git::ChangedFile {
+                path: path.to_string(),
+                old_path: old_path.map(str::to_string),
+                status: status.to_string(),
+                is_test,
+                added: 10,
+                deleted: 2,
+            };
         let files = vec![
             mk("src/a.rs", None, "M", false),
             mk("src/routes/[id]/+page.ts", None, "A", false),
@@ -3493,12 +3727,10 @@ mod tests {
             mk("Cargo.lock", None, "M", false),
             mk("docs/guide.md", None, "M", false),
         ];
-        let generated_set: HashSet<String> = [
-            "src/dist/runtime.mjs".to_string(),
-            "Cargo.lock".to_string(),
-        ]
-        .into_iter()
-        .collect();
+        let generated_set: HashSet<String> =
+            ["src/dist/runtime.mjs".to_string(), "Cargo.lock".to_string()]
+                .into_iter()
+                .collect();
 
         let scope = KagamiDiffScope::from_changed_files(&files, &generated_set, &HashMap::new());
         assert_eq!(
@@ -3647,22 +3879,44 @@ mod tests {
             VerifyReproMode::Auto,
             &kagami,
         );
-        assert!(demote_ok.is_none(), "expected valid trace, got {demote_ok:?}");
-        assert!(ev.contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head"));
+        assert!(
+            demote_ok.is_none(),
+            "expected valid trace, got {demote_ok:?}"
+        );
+        assert!(
+            ev.contains("[kagami corroboration: checked 2 hop(s), 2 symbol(s) verified on head")
+        );
         assert!(ev.contains("missing_local_toolchain"));
         for reason in ["", "too_much_work"] {
             let (_, _, _, rejection) = verify_reachability_trace(
-                &dir, &head_sha, &head_sha, "cross_file_contract", "src/main.rs",
-                "src/main.rs:2 (main)", reason, VerifyReproMode::Auto, &kagami,
+                &dir,
+                &head_sha,
+                &head_sha,
+                "cross_file_contract",
+                "src/main.rs",
+                "src/main.rs:2 (main)",
+                reason,
+                VerifyReproMode::Auto,
+                &kagami,
             );
             assert!(rejection.is_some(), "a citation alone is insufficient");
         }
 
         let (_, _, _, unsupported) = verify_reachability_trace(
-            &dir, &head_sha, &head_sha, "cross_file_contract", "src/auth.rs",
-            "The client will call the wrong endpoint.", "cross_runtime_boundary", VerifyReproMode::Auto, &kagami,
+            &dir,
+            &head_sha,
+            &head_sha,
+            "cross_file_contract",
+            "src/auth.rs",
+            "The client will call the wrong endpoint.",
+            "cross_runtime_boundary",
+            VerifyReproMode::Auto,
+            &kagami,
         );
-        assert!(unsupported.is_some(), "uncited prose is not a reachability trace");
+        assert!(
+            unsupported.is_some(),
+            "uncited prose is not a reachability trace"
+        );
 
         let (_pt, _v, _ev, demote_hallucinated) = verify_reachability_trace(
             &dir,
@@ -3690,7 +3944,10 @@ mod tests {
         let reserved_secs = run_dl.duration_since(critic_dl).as_secs();
         assert_eq!(total_secs, 420);
         assert_eq!(critic_secs, 273);
-        assert_eq!(reserved_secs, 147, "falsifiers must retain 35% of wall-clock budget");
+        assert_eq!(
+            reserved_secs, 147,
+            "falsifiers must retain 35% of wall-clock budget"
+        );
 
         // Fraction is clamped to [0.2, 0.9]
         let (clamped_hi, run_hi) = compute_stage_deadlines(start, Duration::from_secs(200), 1.5);
@@ -3700,18 +3957,38 @@ mod tests {
 
     #[test]
     fn test_compute_static_gates_budget_precedence() {
-        assert_eq!(compute_static_gates_budget(None, None, 420), Duration::from_secs(300));
-        assert_eq!(compute_static_gates_budget(None, None, 120), Duration::from_secs(120));
-        assert_eq!(compute_static_gates_budget(None, Some(900), 900), Duration::from_secs(900));
-        assert_eq!(compute_static_gates_budget(Some(180), Some(900), 900), Duration::from_secs(180));
+        assert_eq!(
+            compute_static_gates_budget(None, None, 420),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            compute_static_gates_budget(None, None, 120),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            compute_static_gates_budget(None, Some(900), 900),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            compute_static_gates_budget(Some(180), Some(900), 900),
+            Duration::from_secs(180)
+        );
     }
 
     #[test]
     fn test_is_foreign_os_file_detects_platform_specific_targets() {
-        assert!(is_foreign_os_file("codex-rs/exec-track/macos_interpose.c", None, "linux"));
+        assert!(is_foreign_os_file(
+            "codex-rs/exec-track/macos_interpose.c",
+            None,
+            "linux"
+        ));
         assert!(is_foreign_os_file("pkg/sys/pty_darwin.go", None, "linux"));
         assert!(is_foreign_os_file("pkg/sys/win32_handle.rs", None, "linux"));
-        assert!(!is_foreign_os_file("codex-rs/exec-track/macos_interpose.c", None, "macos"));
+        assert!(!is_foreign_os_file(
+            "codex-rs/exec-track/macos_interpose.c",
+            None,
+            "macos"
+        ));
         assert!(!is_foreign_os_file("src/core/parser.rs", None, "linux"));
         assert!(is_foreign_os_file(
             "src/platform.rs",
@@ -3727,10 +4004,16 @@ mod tests {
 
     #[test]
     fn test_is_rate_limit_error_matches_429_and_avoids_false_positives() {
-        assert!(is_rate_limit_error("inference runtime error: 429 Too Many Requests"));
-        assert!(is_rate_limit_error("APIError: HTTP 429 rate_limit_exceeded"));
+        assert!(is_rate_limit_error(
+            "inference runtime error: 429 Too Many Requests"
+        ));
+        assert!(is_rate_limit_error(
+            "APIError: HTTP 429 rate_limit_exceeded"
+        ));
         assert!(is_rate_limit_error("usage_limit_reached: try again later"));
-        assert!(is_rate_limit_error(r#"request failed: {"status":429,"error":"quota"}"#));
+        assert!(is_rate_limit_error(
+            r#"request failed: {"status":429,"error":"quota"}"#
+        ));
         assert!(is_rate_limit_error("You have hit your limit for today"));
         assert!(is_rate_limit_error(
             "Claude Code returned an error result: You've hit your 5-hour limit · resets 8:40pm (Asia/Taipei)"
@@ -3761,15 +4044,37 @@ mod tests {
         };
 
         let s1a_429 = make_s1a(0, "inference runtime error: 429 Too Many Requests");
-        assert!(should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_429, &empty_s1b));
-        assert!(!should_trigger_backend_fallback(None, 2, &s1a_429, &empty_s1b));
-        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 0, &s1a_429, &empty_s1b));
+        assert!(should_trigger_backend_fallback(
+            Some(Backend::Claude),
+            2,
+            &s1a_429,
+            &empty_s1b
+        ));
+        assert!(!should_trigger_backend_fallback(
+            None, 2, &s1a_429, &empty_s1b
+        ));
+        assert!(!should_trigger_backend_fallback(
+            Some(Backend::Claude),
+            0,
+            &s1a_429,
+            &empty_s1b
+        ));
 
         let s1a_partial = make_s1a(1, "inference runtime error: 429 Too Many Requests");
-        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_partial, &empty_s1b));
+        assert!(!should_trigger_backend_fallback(
+            Some(Backend::Claude),
+            2,
+            &s1a_partial,
+            &empty_s1b
+        ));
 
         let s1a_other = make_s1a(0, "invalid JSON: expected value");
-        assert!(!should_trigger_backend_fallback(Some(Backend::Claude), 2, &s1a_other, &empty_s1b));
+        assert!(!should_trigger_backend_fallback(
+            Some(Backend::Claude),
+            2,
+            &s1a_other,
+            &empty_s1b
+        ));
     }
 
     #[test]
@@ -3788,7 +4093,11 @@ mod tests {
         reconcile_xbound_outcome(true, &mut s1b);
         assert!(!s1b.had_stage_error);
         assert_eq!(s1b.diagnostics[0].status, "warning");
-        assert!(s1b.diagnostics[0].message.contains("degraded to coverage warning"));
+        assert!(
+            s1b.diagnostics[0]
+                .message
+                .contains("degraded to coverage warning")
+        );
 
         // When a shard critic failed, xbound budget exhaustion must stay fail-closed.
         let mut s1b_with_shard_err = Stage1bOutcome {
@@ -3838,7 +4147,11 @@ mod tests {
 
         // Small diff: no error, no warning
         let small = make_plan(vec!["src/a.rs"], vec![]);
-        assert!(evaluate_diff_preflight_guard(&small, &[], None, false).unwrap().is_none());
+        assert!(
+            evaluate_diff_preflight_guard(&small, &[], None, false)
+                .unwrap()
+                .is_none()
+        );
 
         // Advisory warning at >= DEFAULT_TRUNCATED_WARN_THRESHOLD (3)
         let warn_plan = make_plan(vec!["src/a.rs", "src/b.rs", "src/c.rs"], vec![]);
@@ -3881,7 +4194,11 @@ mod tests {
         assert!(overflow_err.0.contains("2 deleted, 3 non-deleted file(s)"));
         assert!(overflow_err.0.contains("--base <ref> --head <ref>"));
         assert!(overflow_err.0.contains("[diff].exclude_globs"));
-        assert!(overflow_err.0.contains("--allow-oversized-diff only to proceed with incomplete coverage"));
+        assert!(
+            overflow_err
+                .0
+                .contains("--allow-oversized-diff only to proceed with incomplete coverage")
+        );
 
         let deletion_only =
             evaluate_diff_preflight_guard(&overflow_plan, &files[..2], None, false).unwrap_err();
@@ -3889,7 +4206,11 @@ mod tests {
         let no_deletions =
             evaluate_diff_preflight_guard(&overflow_plan, &files[2..], None, false).unwrap_err();
         assert!(no_deletions.0.contains("0 deleted, 3 non-deleted file(s)"));
-        assert!(evaluate_diff_preflight_guard(&overflow_plan, &files, None, true).unwrap().is_none());
+        assert!(
+            evaluate_diff_preflight_guard(&overflow_plan, &files, None, true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3901,7 +4222,10 @@ mod tests {
             "{\"bloat_candidates\":[]}\n",
             "```\n",
         );
-        assert_eq!(extract_json_object(go_prose_fenced), "{\"bloat_candidates\":[]}");
+        assert_eq!(
+            extract_json_object(go_prose_fenced),
+            "{\"bloat_candidates\":[]}"
+        );
 
         // 2. Multiple fences: ```go followed by ```json
         let multi_fence = concat!(
@@ -3952,7 +4276,10 @@ mod tests {
         );
 
         let single_line_fence = "Result: ```json {\"candidates\":[]}```";
-        assert_eq!(extract_json_object(single_line_fence), "{\"candidates\":[]}");
+        assert_eq!(
+            extract_json_object(single_line_fence),
+            "{\"candidates\":[]}"
+        );
 
         // 7. Unicode fence info strings (both multiline and inline) do not panic
         let unicode_fences = concat!(

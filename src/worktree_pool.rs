@@ -43,7 +43,11 @@ impl WorktreeLease {
     pub fn build_cache(&self) -> Option<PathBuf> {
         self.lock.as_ref()?;
         let slot = stage_cache::hash_str(&self.path.to_string_lossy());
-        Some(stage_cache::kantei_cache_root()?.join("repro-targets").join(slot))
+        Some(
+            stage_cache::kantei_cache_root()?
+                .join("repro-targets")
+                .join(slot),
+        )
     }
 }
 
@@ -109,23 +113,41 @@ fn resolve_pool_root(repo: &Path) -> Option<PathBuf> {
     Some(cache_root.join("worktrees").join(repo_hash))
 }
 
-fn create_detached_worktree_at(repo: &Path, wt_path: &Path, sha: &str, deadline: Option<Instant>) -> Result<()> {
+fn create_detached_worktree_at(
+    repo: &Path,
+    wt_path: &Path,
+    sha: &str,
+    deadline: Option<Instant>,
+) -> Result<()> {
     if deadline.is_some_and(|d| d <= Instant::now()) {
         bail!("repro timeout before checkout");
     }
     // Replace a missing checkout's stale registration without pruning other worktrees.
     let mut git = git_cmd(repo);
-    git.args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--force"])
-        .arg(wt_path)
-        .arg(sha);
+    git.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "worktree",
+        "add",
+        "--detach",
+        "--force",
+    ])
+    .arg(wt_path)
+    .arg(sha);
     let out = match deadline {
         Some(end) => crate::process::group_output(&mut git, Some(end)),
         None => git.output(),
     };
-    if out.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut) {
+    if out
+        .as_ref()
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut)
+    {
         // An interrupted add can leave our checkout locked as "initializing".
         // Only unlock the path we just created, while still holding its lease.
-        let _ = git_cmd(repo).args(["worktree", "unlock"]).arg(wt_path).output();
+        let _ = git_cmd(repo)
+            .args(["worktree", "unlock"])
+            .arg(wt_path)
+            .output();
         remove_checkout(repo, wt_path)?;
         bail!("repro timed out during checkout");
     }
@@ -147,7 +169,12 @@ pub fn acquire_slot(repo: &Path, kind: &str, sha: &str) -> Result<WorktreeLease>
     acquire_slot_until(repo, kind, sha, None)
 }
 
-pub fn acquire_slot_until(repo: &Path, kind: &str, sha: &str, deadline: Option<Instant>) -> Result<WorktreeLease> {
+pub fn acquire_slot_until(
+    repo: &Path,
+    kind: &str,
+    sha: &str,
+    deadline: Option<Instant>,
+) -> Result<WorktreeLease> {
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     if let Some(pool_root) = resolve_pool_root(&repo_canon) {
         return acquire_slot_in(&repo_canon, &pool_root, kind, sha, deadline);

@@ -407,12 +407,7 @@ fn check_probe_cache(
         && entry.ldd_hash == ldd_hash
 }
 
-fn write_probe_cache(
-    cache_path: &Path,
-    chromium_path: &str,
-    mtime: (u64, u32),
-    ldd_hash: &str,
-) {
+fn write_probe_cache(cache_path: &Path, chromium_path: &str, mtime: (u64, u32), ldd_hash: &str) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -780,9 +775,7 @@ fn http_status_ok(url: &str) -> bool {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-        );
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
         if stream.write_all(req.as_bytes()).is_err() {
             return false;
         }
@@ -850,11 +843,7 @@ pub fn run_ui_audit(
     let mut server_guard = spawn_preview_server(wt_guard.path(), &cfg.command)?;
     let ready_budget = Duration::from_secs(cfg.ready_timeout_secs)
         .min(stage_deadline.saturating_duration_since(Instant::now()));
-    wait_for_ready(
-        &mut server_guard,
-        &cfg.ready_url,
-        ready_budget,
-    )?;
+    wait_for_ready(&mut server_guard, &cfg.ready_url, ready_budget)?;
 
     let probe_budget = stage_deadline.saturating_duration_since(Instant::now());
     if probe_budget < Duration::from_secs(2) {
@@ -932,7 +921,10 @@ mod tests {
         std::fs::write(deps.join("dep"), "cached").unwrap();
         let lease = create_ui_worktree(&repo, &sha).unwrap();
         let path = lease.path().to_owned();
-        assert_eq!(std::fs::read_to_string(path.join("node_modules/dep")).unwrap(), "cached");
+        assert_eq!(
+            std::fs::read_to_string(path.join("node_modules/dep")).unwrap(),
+            "cached"
+        );
         drop(lease);
         assert!(!path.try_exists().unwrap());
         assert_eq!(std::fs::read_to_string(deps.join("dep")).unwrap(), "cached");
@@ -962,7 +954,10 @@ mod tests {
         ] {
             assert!(!is_ui_file(p), "expected {p} NOT to be a UI file");
         }
-        assert!(!has_prod_ui_changes(&[mk_file("web/Button.test.tsx", true)]));
+        assert!(!has_prod_ui_changes(&[mk_file(
+            "web/Button.test.tsx",
+            true
+        )]));
         assert!(has_prod_ui_changes(&[mk_file("web/Button.tsx", false)]));
     }
 
@@ -1055,9 +1050,24 @@ viewports = ["1280x720", { name = "iphone", width = 375, height = 812 }]
         ));
         let _ = std::fs::remove_file(&tmp);
         write_probe_cache(&tmp, "/bin/chrome", (1700000000, 123), "deadbeef");
-        assert!(check_probe_cache(&tmp, "/bin/chrome", (1700000000, 123), "deadbeef"));
-        assert!(!check_probe_cache(&tmp, "/bin/chrome", (1700000001, 123), "deadbeef"));
-        assert!(!check_probe_cache(&tmp, "/bin/chrome", (1700000000, 123), "cafebabe"));
+        assert!(check_probe_cache(
+            &tmp,
+            "/bin/chrome",
+            (1700000000, 123),
+            "deadbeef"
+        ));
+        assert!(!check_probe_cache(
+            &tmp,
+            "/bin/chrome",
+            (1700000001, 123),
+            "deadbeef"
+        ));
+        assert!(!check_probe_cache(
+            &tmp,
+            "/bin/chrome",
+            (1700000000, 123),
+            "cafebabe"
+        ));
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -10,7 +10,11 @@ pub fn group_output(cmd: &mut Command, deadline: Option<Instant>) -> io::Result<
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -47,8 +51,12 @@ pub fn group_output(cmd: &mut Command, deadline: Option<Instant>) -> io::Result<
         }
         Ok(Output {
             status: status?,
-            stdout: out.join().map_err(|_| io::Error::other("stdout reader panicked"))??,
-            stderr: err.join().map_err(|_| io::Error::other("stderr reader panicked"))??,
+            stdout: out
+                .join()
+                .map_err(|_| io::Error::other("stdout reader panicked"))??,
+            stderr: err
+                .join()
+                .map_err(|_| io::Error::other("stderr reader panicked"))??,
         })
     })
 }

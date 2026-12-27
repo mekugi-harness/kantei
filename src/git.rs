@@ -85,10 +85,7 @@ fn next_temp_index_path(prefix: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "{prefix}-{}-{nanos}-{seq}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()))
 }
 
 /// Returns true when patch input contains no diff (empty/whitespace or mchanges empty-result text).
@@ -97,9 +94,7 @@ pub fn is_empty_patch_input(patch: &[u8]) -> bool {
         return false;
     };
     let trimmed = s.trim();
-    trimmed.is_empty()
-        || trimmed == "No captured changes."
-        || trimmed == "No matching changes."
+    trimmed.is_empty() || trimmed == "No captured changes." || trimmed == "No matching changes."
 }
 
 /// Applies a unified diff/patch onto `commit_sha` in a temporary git index without
@@ -161,13 +156,14 @@ pub fn apply_patch_to_commit(
 /// staged index (Staged) or the full working tree including untracked non-ignored files
 /// (WorkingTree), without mutating the repository's index, refs, or checkout.
 pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Result<String> {
-    let parent_sha = rev_parse(repo, "HEAD")?.context("resolve HEAD parent for ephemeral snapshot")?;
+    let parent_sha =
+        rev_parse(repo, "HEAD")?.context("resolve HEAD parent for ephemeral snapshot")?;
 
     // Even write-tree can refresh the index's cache-tree extension.
     let temp_index = next_temp_index_path("kantei-wt-index");
     let _guard = TempFileGuard(temp_index.clone());
-    let index_path = git_stdout(repo, &["rev-parse", "--git-path", "index"])
-        .context("locate git index path")?;
+    let index_path =
+        git_stdout(repo, &["rev-parse", "--git-path", "index"]).context("locate git index path")?;
     let real_index = repo.join(index_path.trim());
     let temp_path = temp_index.to_string_lossy();
     let env = [("GIT_INDEX_FILE", temp_path.as_ref())];
@@ -182,8 +178,8 @@ pub fn materialize_ephemeral_commit(repo: &Path, mode: EphemeralHeadMode) -> Res
         run_git_env(repo, &["add", "-A"], &env)
             .context("stage working tree into temporary index")?;
     }
-    let tree_oid = run_git_env(repo, &["write-tree"], &env)
-        .context("write-tree from temporary index")?;
+    let tree_oid =
+        run_git_env(repo, &["write-tree"], &env).context("write-tree from temporary index")?;
 
     let msg = match mode {
         EphemeralHeadMode::Staged => "kantei ephemeral staged snapshot",
@@ -227,8 +223,17 @@ pub fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
 
 pub fn rev_parse(repo: &Path, rev: &str) -> Result<Option<String>> {
     let spec = format!("{rev}^{{commit}}");
-    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", &spec];
-    let out = local_command(repo).args(args).output().context("run git rev-parse")?;
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &spec,
+    ];
+    let out = local_command(repo)
+        .args(args)
+        .output()
+        .context("run git rev-parse")?;
     // --quiet distinguishes invalid revisions from Git infrastructure failures.
     if out.status.code() == Some(1) {
         return Ok(None);
@@ -394,9 +399,12 @@ pub fn is_generated_or_artifact(path: &str, extra_globs: &[String]) -> bool {
 fn diff_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut command = vec![
         "--literal-pathspecs",
-        "-c", "core.quotepath=false",
-        "-c", "diff.noprefix=false",
-        "-c", "diff.mnemonicPrefix=false",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
         "diff",
         "--find-renames",
         "-l1000",
@@ -412,7 +420,11 @@ fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
     git_stdout(repo, &diff_args(args))
 }
 
-pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<HashMap<String, String>> {
+pub fn diff_by_file(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<HashMap<String, String>> {
     let range = format!("{base_sha}..{head_sha}");
     let raw = diff_stdout(repo, &["--unified=3", &range])?;
     Ok(parse_diff_by_file(&raw))
@@ -580,7 +592,17 @@ pub fn changed_files(repo: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
 
 // Tree metadata remains available even when a partial clone lacks the blob.
 pub fn tree_entry(repo: &Path, git_ref: &str, path: &str) -> Result<String> {
-    git_stdout(repo, &["--literal-pathspecs", "ls-tree", "--full-tree", git_ref, "--", path])
+    git_stdout(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            git_ref,
+            "--",
+            path,
+        ],
+    )
 }
 
 pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
@@ -588,7 +610,12 @@ pub fn file_exists_at_ref(repo: &Path, git_ref: &str, path: &str) -> bool {
         .is_ok_and(|entry| entry.split_ascii_whitespace().nth(1) == Some("blob"))
 }
 
-pub async fn diff_text(repo: &Path, base_sha: &str, head_sha: &str, path: Option<&str>) -> Result<String> {
+pub async fn diff_text(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    path: Option<&str>,
+) -> Result<String> {
     let range = format!("{base_sha}..{head_sha}");
     let mut args = diff_args(&["--unified=3", &range]);
     if let Some(p) = path {
@@ -654,7 +681,9 @@ pub fn count_branches(line: &str) -> usize {
         return 0;
     }
     let mut count = 0;
-    for kw in ["if ", "if(", "else if", "match ", "switch ", "case ", "catch ", "catch("] {
+    for kw in [
+        "if ", "if(", "else if", "match ", "switch ", "case ", "catch ", "catch(",
+    ] {
         if trimmed.contains(kw) {
             count += 1;
         }
@@ -678,7 +707,13 @@ pub fn commit_subjects(repo: &Path, base_sha: &str, head_sha: &str, limit: usize
         .unwrap_or_default()
 }
 
-pub async fn read_file_at_ref(repo: &Path, git_ref: &str, path: &str, start_line: usize, end_line: usize) -> Result<String> {
+pub async fn read_file_at_ref(
+    repo: &Path,
+    git_ref: &str,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<String> {
     let spec = format!("{git_ref}:{path}");
     let limit = end_line.min(start_line.saturating_add(300)).max(1);
     let content = tool_stdout(repo, &["show", &spec], limit).await?;
@@ -729,13 +764,32 @@ async fn tool_stdout(repo: &Path, args: &[&str], limit: usize) -> Result<String>
         && !status.success()
         && !(args[0] == "grep" && status.code() == Some(1))
     {
-        bail!("git {args:?} failed: {}", String::from_utf8_lossy(&error).trim());
+        bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&error).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
-pub async fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glob: Option<&str>, max_matches: usize) -> Result<String> {
-    let mut args = vec!["grep", "--threads=1", "-n", "-I", "--max-count=20", "-E", "-e", pattern, git_ref];
+pub async fn git_grep_at_ref(
+    repo: &Path,
+    git_ref: &str,
+    pattern: &str,
+    path_glob: Option<&str>,
+    max_matches: usize,
+) -> Result<String> {
+    let mut args = vec![
+        "grep",
+        "--threads=1",
+        "-n",
+        "-I",
+        "--max-count=20",
+        "-E",
+        "-e",
+        pattern,
+        git_ref,
+    ];
     if let Some(glob) = path_glob.filter(|g| !g.trim().is_empty()) {
         args.extend(["--", glob]);
     }
@@ -743,7 +797,12 @@ pub async fn git_grep_at_ref(repo: &Path, git_ref: &str, pattern: &str, path_glo
     Ok(text.lines().collect::<Vec<_>>().join("\n"))
 }
 
-pub async fn list_files_at_ref(repo: &Path, git_ref: &str, prefix: Option<&str>, limit: usize) -> Result<Vec<String>> {
+pub async fn list_files_at_ref(
+    repo: &Path,
+    git_ref: &str,
+    prefix: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>> {
     let mut args = vec!["ls-tree", "-r", "--name-only", git_ref];
     if let Some(p) = prefix.filter(|p| !p.trim().is_empty()) {
         args.extend(["--", p]);
@@ -785,9 +844,18 @@ mod tests {
         assert!(is_generated_or_artifact("assets/model.zst", &[]));
         assert!(is_generated_or_artifact("proto/api.pb.go", &[]));
         assert!(is_generated_or_artifact("web/src/api.generated.ts", &[]));
-        assert!(is_generated_or_artifact("codex-rs/protocol/schema/json/v2.json", &[]));
-        assert!(is_generated_or_artifact("codex-rs/protocol/schema/typescript/v2.ts", &[]));
-        assert!(is_generated_or_artifact("schema/precomputed/index.json", &[]));
+        assert!(is_generated_or_artifact(
+            "codex-rs/protocol/schema/json/v2.json",
+            &[]
+        ));
+        assert!(is_generated_or_artifact(
+            "codex-rs/protocol/schema/typescript/v2.ts",
+            &[]
+        ));
+        assert!(is_generated_or_artifact(
+            "schema/precomputed/index.json",
+            &[]
+        ));
         assert!(is_generated_or_artifact("docs/generated/api/v1.md", &extra));
         assert!(is_generated_or_artifact("fixtures/foo.golden", &extra));
         assert!(!is_generated_or_artifact("src/pipeline.rs", &extra));
@@ -822,10 +890,8 @@ mod tests {
 
     #[test]
     fn test_materialize_ephemeral_commit_staged_and_working_tree_without_mutating_index() {
-        let dir = std::env::temp_dir().join(format!(
-            "kantei-ephemeral-commit-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kantei-ephemeral-commit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let git = |args: &[&str]| {
@@ -837,7 +903,12 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         git(&["init", "-q"]);
@@ -869,15 +940,22 @@ mod tests {
         let staged_files = changed_files(&dir, &head_before, &staged_sha).unwrap();
         assert_eq!(staged_files.len(), 1);
         assert_eq!(staged_files[0].path, "src/lib.rs");
-        let staged_content = git_stdout(&dir, &["show", &format!("{staged_sha}:src/lib.rs")]).unwrap();
-        assert!(staged_content.contains("{ 2 }"), "staged snapshot must have staged version");
+        let staged_content =
+            git_stdout(&dir, &["show", &format!("{staged_sha}:src/lib.rs")]).unwrap();
+        assert!(
+            staged_content.contains("{ 2 }"),
+            "staged snapshot must have staged version"
+        );
 
         let wt_sha = materialize_ephemeral_commit(&dir, EphemeralHeadMode::WorkingTree).unwrap();
         assert_eq!(std::fs::read(&index).unwrap(), index_before);
         let wt_files = changed_files(&dir, &head_before, &wt_sha).unwrap();
         let wt_paths: Vec<&str> = wt_files.iter().map(|f| f.path.as_str()).collect();
         assert!(wt_paths.contains(&"src/lib.rs"), "wt_paths={wt_paths:?}");
-        assert!(wt_paths.contains(&"src/new\tfile.rs"), "wt_paths={wt_paths:?}");
+        assert!(
+            wt_paths.contains(&"src/new\tfile.rs"),
+            "wt_paths={wt_paths:?}"
+        );
         git(&["config", "diff.external", "false"]);
         let diffs = diff_by_file(&dir, &head_before, &wt_sha).unwrap();
         assert!(diffs["src/new\tfile.rs"].contains("+pub fn b()"));
@@ -885,7 +963,10 @@ mod tests {
         // follows production. Neither inherits its predecessor's classification.
         assert_eq!(compute_metrics(&wt_files, &diffs).branch_delta, -2);
         let wt_content = git_stdout(&dir, &["show", &format!("{wt_sha}:src/lib.rs")]).unwrap();
-        assert!(wt_content.contains("{ 3 }"), "working-tree snapshot must have working-tree version");
+        assert!(
+            wt_content.contains("{ 3 }"),
+            "working-tree snapshot must have working-tree version"
+        );
 
         // Verify HEAD and git status (index + working tree) were NOT mutated
         assert_eq!(rev_parse(&dir, "HEAD").unwrap(), Some(head_before));

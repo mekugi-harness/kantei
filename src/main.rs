@@ -34,8 +34,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "kantei", version, about = "Proof-gated, anti-bloat code review harness")]
-struct Cli { #[command(subcommand)] command: Commands }
+#[command(
+    name = "kantei",
+    version,
+    about = "Proof-gated, anti-bloat code review harness"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
 
 #[derive(Subcommand)]
 enum Commands {
@@ -199,38 +206,97 @@ enum SandboxArg {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Doctor { format, repo, backend, profile, claude_bin } => {
-            let report = doctor::run_doctor(&repo, backend, profile.as_deref(), claude_bin.as_deref());
+        Commands::Doctor {
+            format,
+            repo,
+            backend,
+            profile,
+            claude_bin,
+        } => {
+            let report =
+                doctor::run_doctor(&repo, backend, profile.as_deref(), claude_bin.as_deref());
             match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
                 }
                 OutputFormat::Markdown => print!("{}", doctor::render_doctor_markdown(&report)),
             }
-            if report.ok { ExitCode::from(0) } else { ExitCode::from(1) }
+            if report.ok {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
+            }
         }
         Commands::Plan { diff, format } => match ReviewPlan::build(diff) {
             Ok(plan) => {
                 match format {
-                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&plan).unwrap()),
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&plan).unwrap())
+                    }
                     OutputFormat::Markdown => print!("{}", plan.markdown()),
                 }
-                if plan.blocked() { ExitCode::from(2) } else { ExitCode::SUCCESS }
+                if plan.blocked() {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(e) => report_error(e),
         },
-        Commands::Evidence { target, scip_files, format } => match Evidence::build(target, &scip_files) {
+        Commands::Evidence {
+            target,
+            scip_files,
+            format,
+        } => match Evidence::build(target, &scip_files) {
             Ok(report) => {
                 match format {
-                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap())
+                    }
                     OutputFormat::Markdown => print!("{}", report.markdown()),
                 }
-                if report.failed() { ExitCode::from(3) } else { ExitCode::SUCCESS }
+                if report.failed() {
+                    ExitCode::from(3)
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(e) => report_error(e),
         },
         Commands::Run(args) => {
-            let RunArgs { diff, pr_context, decision_log, format, verify_repro, repro_timeout, sandbox, sandbox_image, no_static_gates, skip_browser, approach, no_approach, backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, base_url, claude_bin, scip_files, no_cache } = *args;
+            let RunArgs {
+                diff,
+                pr_context,
+                decision_log,
+                format,
+                verify_repro,
+                repro_timeout,
+                sandbox,
+                sandbox_image,
+                no_static_gates,
+                skip_browser,
+                approach,
+                no_approach,
+                backend,
+                fallback_backend,
+                profile,
+                model,
+                falsifier_model,
+                auditor_model,
+                thinking_effort,
+                service_tier,
+                max_critic_steps,
+                max_xbound_steps,
+                max_falsifier_steps,
+                timeout_secs,
+                base_url,
+                claude_bin,
+                scip_files,
+                no_cache,
+            } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
             } else if no_approach {
@@ -239,21 +305,50 @@ async fn main() -> ExitCode {
                 ApproachMode::Auto
             };
             let opts = RunOptions {
-                diff, pr_context_path: pr_context, decision_log_path: decision_log,
+                diff,
+                pr_context_path: pr_context,
+                decision_log_path: decision_log,
                 repro_timeout: std::time::Duration::from_secs(repro_timeout),
-                verify_repro: match verify_repro { ReproArg::Auto => VerifyReproMode::Auto, ReproArg::Always => VerifyReproMode::Always, ReproArg::Never => VerifyReproMode::Never },
-                sandbox: match sandbox { SandboxArg::Auto => SandboxMode::Auto, SandboxArg::Worktree => SandboxMode::Worktree, SandboxArg::Container => SandboxMode::Container },
-                sandbox_image,
-                no_static_gates, skip_browser, approach_mode, max_critic_steps, max_xbound_steps, max_falsifier_steps, timeout_secs, scip_files, no_cache,
-                inference: InferenceConfig {
-                    backend, fallback_backend, profile, model, falsifier_model, auditor_model, thinking_effort, service_tier,
+                verify_repro: match verify_repro {
+                    ReproArg::Auto => VerifyReproMode::Auto,
+                    ReproArg::Always => VerifyReproMode::Always,
+                    ReproArg::Never => VerifyReproMode::Never,
                 },
-                base_url, claude_bin,
+                sandbox: match sandbox {
+                    SandboxArg::Auto => SandboxMode::Auto,
+                    SandboxArg::Worktree => SandboxMode::Worktree,
+                    SandboxArg::Container => SandboxMode::Container,
+                },
+                sandbox_image,
+                no_static_gates,
+                skip_browser,
+                approach_mode,
+                max_critic_steps,
+                max_xbound_steps,
+                max_falsifier_steps,
+                timeout_secs,
+                scip_files,
+                no_cache,
+                inference: InferenceConfig {
+                    backend,
+                    fallback_backend,
+                    profile,
+                    model,
+                    falsifier_model,
+                    auditor_model,
+                    thinking_effort,
+                    service_tier,
+                },
+                base_url,
+                claude_bin,
             };
             match pipeline::run_review(opts).await {
                 Ok(report) => {
                     match format {
-                        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default()),
+                        OutputFormat::Json => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        ),
                         OutputFormat::Markdown => print!("{}", render_markdown(&report)),
                     }
                     match report.verdict {
@@ -283,7 +378,8 @@ fn render_markdown(r: &ReviewReport) -> String {
     let overall_cache_str = match r.usage.cache_hit_pct() {
         Some(pct) => format!("{} cached ({pct:.1}%)", r.usage.cached_input_tokens),
         None if r.usage.cache_unreported_input_tokens > 0 => format!(
-            "cache unknown for {} input tokens", r.usage.cache_unreported_input_tokens
+            "cache unknown for {} input tokens",
+            r.usage.cache_unreported_input_tokens
         ),
         None => format!("{} cached", r.usage.cached_input_tokens),
     };
@@ -335,9 +431,14 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str("- Stage Cache:\n");
         for d in stage_telemetry {
             let inp = d.input_tokens.unwrap_or(0);
-            let cached = d.cached_input_tokens.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            let cached = d
+                .cached_input_tokens
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string());
             let out_tok = d.output_tokens.unwrap_or(0);
-            let pct_str = d.cache_hit_pct.map(|p| format!(" ({p:.1}%)")).unwrap_or_default();
+            let pct_str = d
+                .cache_hit_pct
+                .map(|p| format!(" ({p:.1}%)"))
+                .unwrap_or_default();
             out.push_str(&format!(
                 "  - `{}` [{}]: {} in, {} cached{}, {} out\n",
                 d.stage, d.status, inp, cached, pct_str, out_tok
@@ -360,7 +461,10 @@ fn render_markdown(r: &ReviewReport) -> String {
         out.push_str(&format!("### Static Gates ({})\n\n", r.static_gates.status));
         for c in &r.static_gates.checks {
             let icon = if c.passed { "PASS" } else { "FAIL" };
-            out.push_str(&format!("- **[{}] {}** (`{}`) — exit {}\n", icon, c.name, c.command, c.exit_code));
+            out.push_str(&format!(
+                "- **[{}] {}** (`{}`) — exit {}\n",
+                icon, c.name, c.command, c.exit_code
+            ));
         }
         out.push('\n');
     }
@@ -379,28 +483,49 @@ fn render_markdown(r: &ReviewReport) -> String {
             ));
         }
         for d in non_ok_diags {
-            out.push_str(&format!("- **{} [{}]**: {}\n", d.stage, d.status, d.message));
+            out.push_str(&format!(
+                "- **{} [{}]**: {}\n",
+                d.stage, d.status, d.message
+            ));
         }
         out.push('\n');
     }
     if !r.blocking_findings.is_empty() {
         out.push_str("## Blocking Findings\n\n");
         for f in &r.blocking_findings {
-            out.push_str(&format!("- **{} [{} / {}]** {}:{}-{} — {}\n  - Proof ({}, verified={}): {}\n", f.id, f.severity, f.channel, f.file, f.lines[0], f.lines[1], f.summary, f.proof.proof_type, f.proof.verified, f.proof.evidence));
+            out.push_str(&format!(
+                "- **{} [{} / {}]** {}:{}-{} — {}\n  - Proof ({}, verified={}): {}\n",
+                f.id,
+                f.severity,
+                f.channel,
+                f.file,
+                f.lines[0],
+                f.lines[1],
+                f.summary,
+                f.proof.proof_type,
+                f.proof.verified,
+                f.proof.evidence
+            ));
         }
         out.push('\n');
     }
     if !r.bloat_candidates.is_empty() {
         out.push_str("## Bloat Candidates (Non-Blocking)\n\n");
         for b in &r.bloat_candidates {
-            out.push_str(&format!("- **{} [{}]** {}:{}-{} (~{} LoC) — {}\n", b.id, b.kind, b.file, b.lines[0], b.lines[1], b.estimated_loc_saved, b.rationale));
+            out.push_str(&format!(
+                "- **{} [{}]** {}:{}-{} (~{} LoC) — {}\n",
+                b.id, b.kind, b.file, b.lines[0], b.lines[1], b.estimated_loc_saved, b.rationale
+            ));
         }
         out.push('\n');
     }
     if !r.doc_and_wording_findings.is_empty() {
         out.push_str("## Doc & Wording Notes (Non-Blocking)\n\n");
         for d in &r.doc_and_wording_findings {
-            out.push_str(&format!("- **{}** {}:{}-{} — {}\n", d.id, d.file, d.lines[0], d.lines[1], d.summary));
+            out.push_str(&format!(
+                "- **{}** {}:{}-{} — {}\n",
+                d.id, d.file, d.lines[0], d.lines[1], d.summary
+            ));
         }
         out.push('\n');
     }
@@ -409,7 +534,14 @@ fn render_markdown(r: &ReviewReport) -> String {
         for p in &r.perf_findings {
             out.push_str(&format!(
                 "- **{} [{}]** {}:{}-{} ({}) — {}\n  - Suggested fix: {}\n",
-                p.id, p.kind, p.file, p.lines[0], p.lines[1], p.hot_path, p.summary, p.suggested_fix
+                p.id,
+                p.kind,
+                p.file,
+                p.lines[0],
+                p.lines[1],
+                p.hot_path,
+                p.summary,
+                p.suggested_fix
             ));
         }
         out.push('\n');
@@ -419,7 +551,14 @@ fn render_markdown(r: &ReviewReport) -> String {
         for t in &r.test_quality_findings {
             out.push_str(&format!(
                 "- **{} [{}]** {}:{}-{} (`{}`) — {}\n  - Suggested fix: {}\n",
-                t.id, t.kind, t.file, t.lines[0], t.lines[1], t.test_name, t.summary, t.suggested_fix
+                t.id,
+                t.kind,
+                t.file,
+                t.lines[0],
+                t.lines[1],
+                t.test_name,
+                t.summary,
+                t.suggested_fix
             ));
         }
         out.push('\n');
@@ -475,14 +614,19 @@ fn render_markdown(r: &ReviewReport) -> String {
             t.states_rendered, t.states_partial, t.states_blank, t.states_failed, t.existing_findings
         ));
         if let Some(err) = &t.base_error {
-            out.push_str(&format!("- togi could not check the base, so all findings are listed: {err}\n"));
+            out.push_str(&format!(
+                "- togi could not check the base, so all findings are listed: {err}\n"
+            ));
         }
         out.push('\n');
     }
     if !r.rejected_findings.is_empty() {
         out.push_str("## Rejected by Falsifier\n\n");
         for rej in &r.rejected_findings {
-            out.push_str(&format!("- **{} [{}]** {} — {} ({})\n", rej.id, rej.rejection_reason, rej.file, rej.summary, rej.notes));
+            out.push_str(&format!(
+                "- **{} [{}]** {} — {} ({})\n",
+                rej.id, rej.rejection_reason, rej.file, rej.summary, rej.notes
+            ));
         }
     }
     out
@@ -506,30 +650,62 @@ mod tests {
     fn test_circuit_breaker_triggers_after_three_non_repro_rounds() {
         let mut log = DecisionLog::default();
         for round in 1..=3 {
-            decision_log::append_round_entries(&mut log, 100, vec![DecisionEntry {
-                round, file: "src/rewriter.rs".to_string(), summary: "edge case".to_string(),
-                outcome: "fixed".to_string(), had_repro: false, prod_loc_added: 100 + round * 10,
-                recorded_at: "2026-11-27T00:00:00Z".to_string(),
-            }]);
+            decision_log::append_round_entries(
+                &mut log,
+                100,
+                vec![DecisionEntry {
+                    round,
+                    file: "src/rewriter.rs".to_string(),
+                    summary: "edge case".to_string(),
+                    outcome: "fixed".to_string(),
+                    had_repro: false,
+                    prod_loc_added: 100 + round * 10,
+                    recorded_at: "2026-11-27T00:00:00Z".to_string(),
+                }],
+            );
         }
-        let metrics = DiffMetrics { prod_lines_added: 130, ..Default::default() };
+        let metrics = DiffMetrics {
+            prod_lines_added: 130,
+            ..Default::default()
+        };
         let flagged = decision_log::check_circuit_breaker(&log, &metrics);
         assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
     }
 
     #[test]
     fn test_sandbox_auto_uses_container_in_ci() {
-        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Auto, true), SandboxMode::Container);
-        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Auto, false), SandboxMode::Worktree);
-        assert_eq!(repro::resolve_effective_sandbox(SandboxMode::Worktree, true), SandboxMode::Worktree);
+        assert_eq!(
+            repro::resolve_effective_sandbox(SandboxMode::Auto, true),
+            SandboxMode::Container
+        );
+        assert_eq!(
+            repro::resolve_effective_sandbox(SandboxMode::Auto, false),
+            SandboxMode::Worktree
+        );
+        assert_eq!(
+            repro::resolve_effective_sandbox(SandboxMode::Worktree, true),
+            SandboxMode::Worktree
+        );
     }
 
     #[test]
     fn test_reachability_trace_policy_enforces_local_control_flow_repro() {
-        assert!(!pipeline::is_reachability_trace_allowed("local_control_flow", VerifyReproMode::Auto));
-        assert!(pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Auto));
-        assert!(!pipeline::is_reachability_trace_allowed("cross_file_contract", VerifyReproMode::Always));
-        assert!(pipeline::is_reachability_trace_allowed("local_control_flow", VerifyReproMode::Never));
+        assert!(!pipeline::is_reachability_trace_allowed(
+            "local_control_flow",
+            VerifyReproMode::Auto
+        ));
+        assert!(pipeline::is_reachability_trace_allowed(
+            "cross_file_contract",
+            VerifyReproMode::Auto
+        ));
+        assert!(!pipeline::is_reachability_trace_allowed(
+            "cross_file_contract",
+            VerifyReproMode::Always
+        ));
+        assert!(pipeline::is_reachability_trace_allowed(
+            "local_control_flow",
+            VerifyReproMode::Never
+        ));
     }
 
     #[test]
@@ -614,12 +790,34 @@ mod tests {
     #[test]
     fn test_cli_doctor_and_skip_browser_flags() {
         assert!(Cli::try_parse_from(["kantei", "doctor"]).is_ok());
-        assert!(Cli::try_parse_from(["kantei", "doctor", "--format", "json", "--repo", "."]).is_ok());
-        assert!(Cli::try_parse_from(["kantei", "doctor", "--backend", "claude", "--claude-bin", "/usr/bin/claude"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["kantei", "doctor", "--format", "json", "--repo", "."]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "kantei",
+                "doctor",
+                "--backend",
+                "claude",
+                "--claude-bin",
+                "/usr/bin/claude"
+            ])
+            .is_ok()
+        );
         assert!(Cli::try_parse_from(["kantei", "doctor", "--backend", "openai"]).is_ok());
         assert!(Cli::try_parse_from(["kantei", "doctor", "--ui"]).is_err());
         assert!(Cli::try_parse_from(["kantei", "run", "--skip-browser"]).is_ok());
-        assert!(Cli::try_parse_from(["kantei", "run", "--backend", "claude", "--claude-bin", "/usr/bin/claude"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "kantei",
+                "run",
+                "--backend",
+                "claude",
+                "--claude-bin",
+                "/usr/bin/claude"
+            ])
+            .is_ok()
+        );
         assert!(Cli::try_parse_from(["kantei", "run", "--kagami-bin", "/usr/bin/kagami"]).is_err());
         assert!(Cli::try_parse_from(["kantei", "run", "--repro-timeout", "9"]).is_err());
         let scip_cli = Cli::try_parse_from([
@@ -667,7 +865,10 @@ mod tests {
                 service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            static_gates: crate::types::StaticGateReport {
+                status: "skipped".to_string(),
+                checks: vec![],
+            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -722,7 +923,10 @@ mod tests {
                 service_tier: "fast".to_string(),
             },
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            static_gates: crate::types::StaticGateReport {
+                status: "skipped".to_string(),
+                checks: vec![],
+            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -737,7 +941,10 @@ mod tests {
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
-        assert!(!render_markdown(&report).contains("### Performance & Hot-Path Notes (Advisory — Non-Blocking)"));
+        assert!(
+            !render_markdown(&report)
+                .contains("### Performance & Hot-Path Notes (Advisory — Non-Blocking)")
+        );
         report.perf_findings.push(crate::types::PerfFinding {
             id: "P-001".to_string(),
             file: "src/stream.rs".to_string(),
@@ -825,14 +1032,32 @@ mod tests {
 
         // Explicit overrides on Claude: --thinking-effort max, --service-tier fast, per-stage models
         let cli_claude_override = Cli::try_parse_from([
-            "kantei", "run", "--backend", "claude",
-            "--model", "sonnet", "--falsifier-model", "opus", "--auditor-model", "haiku",
-            "--thinking-effort", "max", "--service-tier", "fast",
-        ]).unwrap();
+            "kantei",
+            "run",
+            "--backend",
+            "claude",
+            "--model",
+            "sonnet",
+            "--falsifier-model",
+            "opus",
+            "--auditor-model",
+            "haiku",
+            "--thinking-effort",
+            "max",
+            "--service-tier",
+            "fast",
+        ])
+        .unwrap();
         match cli_claude_override.command {
             Commands::Run(args) => {
                 let backend = args.backend.unwrap_or(Backend::Openai);
-                let (model, effort, tier) = resolve_run_settings(backend, args.model, args.thinking_effort, args.service_tier).unwrap();
+                let (model, effort, tier) = resolve_run_settings(
+                    backend,
+                    args.model,
+                    args.thinking_effort,
+                    args.service_tier,
+                )
+                .unwrap();
                 assert_eq!(model, "sonnet");
                 assert_eq!(effort.as_deref(), Some("max"));
                 assert_eq!(tier, ServiceTier::Fast);
@@ -855,12 +1080,23 @@ mod tests {
         }
 
         // Fail-fast rejections
-        assert!(resolve_run_settings(Backend::Claude, None, None, Some(ServiceTier::Flex)).is_err());
-        assert!(resolve_run_settings(Backend::Claude, None, Some("minimal".to_string()), None).is_err());
-        assert!(resolve_run_settings(Backend::Claude, None, Some("none".to_string()), None).is_err());
-        assert!(resolve_run_settings(Backend::Openai, None, Some("bogus".to_string()), None).is_err());
+        assert!(
+            resolve_run_settings(Backend::Claude, None, None, Some(ServiceTier::Flex)).is_err()
+        );
+        assert!(
+            resolve_run_settings(Backend::Claude, None, Some("minimal".to_string()), None).is_err()
+        );
+        assert!(
+            resolve_run_settings(Backend::Claude, None, Some("none".to_string()), None).is_err()
+        );
+        assert!(
+            resolve_run_settings(Backend::Openai, None, Some("bogus".to_string()), None).is_err()
+        );
         assert_eq!(
-            resolve_run_settings(Backend::Openai, None, Some("max".to_string()), None).unwrap().1.as_deref(),
+            resolve_run_settings(Backend::Openai, None, Some("max".to_string()), None)
+                .unwrap()
+                .1
+                .as_deref(),
             Some("max")
         );
 
@@ -872,13 +1108,27 @@ mod tests {
     #[test]
     fn test_implicit_effort_respects_model_overrides_and_explicit_effort() {
         // Default OpenAI reasoning effort is medium across models when --thinking-effort is omitted
-        let r_default = pipeline::build_routing_info(Backend::Openai, "gpt-6.3-astra", "gpt-5", "gpt-6.3-astra", None, ServiceTier::Fast);
+        let r_default = pipeline::build_routing_info(
+            Backend::Openai,
+            "gpt-6.3-astra",
+            "gpt-5",
+            "gpt-6.3-astra",
+            None,
+            ServiceTier::Fast,
+        );
         assert_eq!(r_default.critic_effort, "medium");
         assert_eq!(r_default.falsifier_effort, "medium");
         assert_eq!(r_default.auditor_effort, "medium");
 
         // Explicit --thinking-effort overrides Critic, Falsifier, and Auditor uniformly
-        let r_explicit = pipeline::build_routing_info(Backend::Openai, "gpt-5", "gpt-5", "gpt-5", Some("high"), ServiceTier::Flex);
+        let r_explicit = pipeline::build_routing_info(
+            Backend::Openai,
+            "gpt-5",
+            "gpt-5",
+            "gpt-5",
+            Some("high"),
+            ServiceTier::Flex,
+        );
         assert_eq!(r_explicit.critic_effort, "high");
         assert_eq!(r_explicit.falsifier_effort, "high");
         assert_eq!(r_explicit.auditor_effort, "high");
@@ -895,9 +1145,19 @@ mod tests {
                 base_sha: "1234567890".to_string(),
                 head_sha: "abcdef1234".to_string(),
             },
-            routing: pipeline::build_routing_info(Backend::Claude, "opus", "opus", "opus", None, ServiceTier::Default),
+            routing: pipeline::build_routing_info(
+                Backend::Claude,
+                "opus",
+                "opus",
+                "opus",
+                None,
+                ServiceTier::Default,
+            ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            static_gates: crate::types::StaticGateReport {
+                status: "skipped".to_string(),
+                checks: vec![],
+            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -954,19 +1214,49 @@ mod tests {
         assert_eq!(json["coverage"]["shards_total"], 2);
         assert_eq!(json["coverage"]["shards_completed"], 2);
         assert_eq!(json["coverage"]["prod_files_included"], 5);
-        assert_eq!(json["coverage"]["excluded_generated_files"][0], "Cargo.lock");
-        assert_eq!(json["coverage"]["stage_diagnostics"][0]["stage"], "shard_critic_0");
-        assert_eq!(json["coverage"]["stage_diagnostics"][0]["input_tokens"], 10_000);
-        assert_eq!(json["coverage"]["stage_diagnostics"][0]["cached_input_tokens"], 6_240);
-        assert_eq!(json["coverage"]["stage_diagnostics"][0]["output_tokens"], 500);
-        assert_eq!(json["coverage"]["stage_diagnostics"][0]["cache_hit_pct"], 62.4);
+        assert_eq!(
+            json["coverage"]["excluded_generated_files"][0],
+            "Cargo.lock"
+        );
+        assert_eq!(
+            json["coverage"]["stage_diagnostics"][0]["stage"],
+            "shard_critic_0"
+        );
+        assert_eq!(
+            json["coverage"]["stage_diagnostics"][0]["input_tokens"],
+            10_000
+        );
+        assert_eq!(
+            json["coverage"]["stage_diagnostics"][0]["cached_input_tokens"],
+            6_240
+        );
+        assert_eq!(
+            json["coverage"]["stage_diagnostics"][0]["output_tokens"],
+            500
+        );
+        assert_eq!(
+            json["coverage"]["stage_diagnostics"][0]["cache_hit_pct"],
+            62.4
+        );
         // Non-usage diagnostic omits optional telemetry fields
-        assert!(json["coverage"]["stage_diagnostics"][1].get("input_tokens").is_none());
-        assert!(json["coverage"]["stage_diagnostics"][1].get("cache_hit_pct").is_none());
+        assert!(
+            json["coverage"]["stage_diagnostics"][1]
+                .get("input_tokens")
+                .is_none()
+        );
+        assert!(
+            json["coverage"]["stage_diagnostics"][1]
+                .get("cache_hit_pct")
+                .is_none()
+        );
         let md = render_markdown(&report);
         assert!(md.contains("- Routing: backend=claude, critic=opus (high), falsifier=opus (high), auditor=opus (high), tier=default"));
-        assert!(md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)"));
-        assert!(md.contains("- Usage: 10500 tokens (6240 cached (62.4%)), 1 stages, 2 code-mode calls"));
+        assert!(
+            md.contains("- Coverage: 2/2 shards, 5 prod files (0 truncated, 1 generated excluded)")
+        );
+        assert!(
+            md.contains("- Usage: 10500 tokens (6240 cached (62.4%)), 1 stages, 2 code-mode calls")
+        );
         assert!(md.contains("- Stage Cache:"));
         assert!(md.contains("shard_critic_0` [ok]: 10000 in, 6240 cached (62.4%), 500 out"));
         assert!(md.contains("### Coverage & Stage Diagnostics"));
@@ -984,9 +1274,19 @@ mod tests {
                 base_sha: "1234567890".to_string(),
                 head_sha: "abcdef1234".to_string(),
             },
-            routing: pipeline::build_routing_info(Backend::Openai, "gpt-6.1-terra", "gpt-6.1-terra", "gpt-6.1-terra", None, ServiceTier::Fast),
+            routing: pipeline::build_routing_info(
+                Backend::Openai,
+                "gpt-6.1-terra",
+                "gpt-6.1-terra",
+                "gpt-6.1-terra",
+                None,
+                ServiceTier::Fast,
+            ),
             verdict: Verdict::Clean,
-            static_gates: crate::types::StaticGateReport { status: "skipped".to_string(), checks: vec![] },
+            static_gates: crate::types::StaticGateReport {
+                status: "skipped".to_string(),
+                checks: vec![],
+            },
             diff_metrics: DiffMetrics::default(),
             blocking_findings: vec![],
             doc_and_wording_findings: vec![],
@@ -1001,16 +1301,20 @@ mod tests {
             coverage: crate::types::CoverageSummary::default(),
             usage: crate::types::UsageSummary::default(),
         };
-        assert!(!render_markdown(&report).contains("### Test Quality Notes (Advisory — Non-Blocking)"));
-        report.test_quality_findings.push(crate::types::TestQualityFinding {
-            id: "T-001".to_string(),
-            file: "src/auth_test.rs".to_string(),
-            lines: [12, 28],
-            kind: "tautological_test".to_string(),
-            test_name: "test_mock_returns_token".to_string(),
-            summary: "Only asserts the stubbed mock return value".to_string(),
-            suggested_fix: "Delete this test".to_string(),
-        });
+        assert!(
+            !render_markdown(&report).contains("### Test Quality Notes (Advisory — Non-Blocking)")
+        );
+        report
+            .test_quality_findings
+            .push(crate::types::TestQualityFinding {
+                id: "T-001".to_string(),
+                file: "src/auth_test.rs".to_string(),
+                lines: [12, 28],
+                kind: "tautological_test".to_string(),
+                test_name: "test_mock_returns_token".to_string(),
+                summary: "Only asserts the stubbed mock return value".to_string(),
+                suggested_fix: "Delete this test".to_string(),
+            });
         let md = render_markdown(&report);
         assert!(md.contains("### Test Quality Notes (Advisory — Non-Blocking)"));
         assert!(md.contains("T-001"));
@@ -1024,7 +1328,8 @@ mod tests {
 
         fn check_command(cmd: &clap::Command, path: &str) {
             assert!(
-                cmd.get_about().is_some_and(|s| !s.to_string().trim().is_empty()),
+                cmd.get_about()
+                    .is_some_and(|s| !s.to_string().trim().is_empty()),
                 "command '{path}' is missing an about description"
             );
             for arg in cmd.get_arguments() {
@@ -1033,13 +1338,15 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    arg.get_help().is_some_and(|h| !h.to_string().trim().is_empty()),
+                    arg.get_help()
+                        .is_some_and(|h| !h.to_string().trim().is_empty()),
                     "argument '{id}' on '{path}' is missing a help description"
                 );
                 if arg.get_action().takes_values() {
                     for pv in arg.get_possible_values() {
                         assert!(
-                            pv.get_help().is_some_and(|h| !h.to_string().trim().is_empty()),
+                            pv.get_help()
+                                .is_some_and(|h| !h.to_string().trim().is_empty()),
                             "possible value '{}' for '{id}' on '{path}' is missing a help description",
                             pv.get_name()
                         );

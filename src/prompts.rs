@@ -213,8 +213,11 @@ pub fn advisory_critic_schema() -> Value {
 }
 
 pub const REPRO_INFEASIBLE_REASONS: &[&str] = &[
-    "", "cross_runtime_boundary", "non_deterministic_os_race",
-    "ci_or_infra_config", "missing_local_toolchain",
+    "",
+    "cross_runtime_boundary",
+    "non_deterministic_os_race",
+    "ci_or_infra_config",
+    "missing_local_toolchain",
 ];
 
 pub fn falsifier_schema() -> Value {

@@ -550,7 +550,10 @@ fn patch_stdin_produces_kagami_evidence() {
     let root = repo.path();
     write_files(
         root,
-        &[("src/lib.rs", "fn helper() -> i32 { 1 }\npub fn entry() -> i32 { helper() }\n")],
+        &[(
+            "src/lib.rs",
+            "fn helper() -> i32 { 1 }\npub fn entry() -> i32 { helper() }\n",
+        )],
     );
     run_git(root, &["add", "."]);
     run_git(root, &["commit", "-m", "base"]);

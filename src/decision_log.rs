@@ -21,8 +21,7 @@ pub fn save(path: &Path, log: &DecisionLog) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let data = serde_json::to_string_pretty(log)?;
-    std::fs::write(path, data)
-        .with_context(|| format!("write decision log {}", path.display()))?;
+    std::fs::write(path, data).with_context(|| format!("write decision log {}", path.display()))?;
     Ok(())
 }
 
@@ -39,7 +38,10 @@ pub fn check_circuit_breaker(log: &DecisionLog, metrics: &DiffMetrics) -> Vec<St
             && entry.round > log.rounds.saturating_sub(3)
             && entry.round <= log.rounds;
         if !entry.had_repro && (entry.outcome == "fixed" || recent_report) {
-            non_repro.entry((&entry.file, &entry.outcome)).or_default().insert(entry.round);
+            non_repro
+                .entry((&entry.file, &entry.outcome))
+                .or_default()
+                .insert(entry.round);
         }
     }
 
@@ -53,7 +55,8 @@ pub fn check_circuit_breaker(log: &DecisionLog, metrics: &DiffMetrics) -> Vec<St
         && baseline >= 20
         && log.rounds >= 1
     {
-        let prior_round_had_blocking = match (log.last_blocking_count, log.last_verdict.as_deref()) {
+        let prior_round_had_blocking = match (log.last_blocking_count, log.last_verdict.as_deref())
+        {
             (Some(cnt), _) => cnt > 0,
             (None, Some(v)) => v.eq_ignore_ascii_case("blocking"),
             (None, None) => log
@@ -83,7 +86,11 @@ pub fn check_circuit_breaker(log: &DecisionLog, metrics: &DiffMetrics) -> Vec<St
     flagged
 }
 
-pub fn append_round_entries(log: &mut DecisionLog, prod_lines_added: usize, new_entries: Vec<DecisionEntry>) {
+pub fn append_round_entries(
+    log: &mut DecisionLog,
+    prod_lines_added: usize,
+    new_entries: Vec<DecisionEntry>,
+) {
     if log.baseline_prod_loc_added.is_none() {
         log.baseline_prod_loc_added = Some(prod_lines_added);
     }
@@ -132,7 +139,9 @@ mod tests {
         };
         let flagged = check_circuit_breaker(&log, &metrics);
         assert!(
-            flagged.iter().any(|s| s.contains("prod_lines_added grew 30.0%")),
+            flagged
+                .iter()
+                .any(|s| s.contains("prod_lines_added grew 30.0%")),
             "expected LOC growth circuit breaker after blocking round, got {flagged:?}"
         );
     }
