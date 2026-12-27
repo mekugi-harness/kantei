@@ -147,9 +147,17 @@ struct CriticTestQualityNote {
     suggested_fix: String,
 }
 
+fn default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct AdvisoryCriticResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_on_null")]
     doc_and_wording_findings: Vec<CriticDocNote>,
     #[serde(default)]
     perf_findings: serde_json::Value,
@@ -160,13 +168,36 @@ struct AdvisoryCriticResponse {
 #[derive(Debug, Deserialize)]
 struct FalsifierResponse {
     decision: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     rejection_reason: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     notes: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     proof_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_on_null")]
     repro_infeasible_reason: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     evidence: String,
+    #[serde(default, deserialize_with = "default_on_null")]
     test_patch: String,
+}
+
+impl FalsifierResponse {
+    fn parse(raw: &str) -> Result<Self> {
+        let response: Self = serde_json::from_str(extract_json_object(raw))?;
+        match (response.decision.as_str(), response.proof_type.as_str()) {
+            ("rejected", _) => {}
+            ("survived", "repro_test") => {
+                anyhow::ensure!(!response.test_patch.trim().is_empty(), "repro_test requires a non-empty test_patch");
+            }
+            ("survived", "reachability_trace") => {
+                anyhow::ensure!(!response.evidence.trim().is_empty(), "reachability_trace requires non-empty evidence");
+            }
+            ("survived", proof) => anyhow::bail!("invalid falsifier proof_type: {proof}"),
+            (other, _) => anyhow::bail!("invalid falsifier decision: {other}"),
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2745,7 +2776,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             };
 
             let mut task_err = out.budget_exhausted;
-            let parsed: FalsifierResponse = match serde_json::from_str(extract_json_object(&out.text)) {
+            let parsed = match FalsifierResponse::parse(&out.text) {
                 Ok(p) => p,
                 Err(e) => {
                     let msg = if out.budget_exhausted {
@@ -2782,65 +2813,30 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 StageDiagnostic::new(format!("falsifier_{cand_idx}"), "ok", "")
             }];
 
-            match parsed.decision.as_str() {
-                "survived" => {}
-                "rejected" => {
-                    let reason = if parsed.rejection_reason.is_empty() {
-                        "unreachable".to_string()
-                    } else {
-                        parsed.rejection_reason
-                    };
-                    return Stage23TaskOutput {
-                        cand_idx,
-                        result: Stage23Result::Rejected(RejectedFinding {
-                            id: String::new(),
-                            file: cand.file,
-                            summary: cand.summary,
-                            rejection_reason: reason,
-                            notes: parsed.notes,
-                        }),
-                        had_stage_error: task_err,
-                        diagnostics: task_diags,
-                    };
-                }
-                other => {
-                    let msg = if out.budget_exhausted {
-                        format!("falsifier step budget exhausted; invalid falsifier decision: {other}")
-                    } else {
-                        format!("invalid falsifier decision: {other}")
-                    };
-                    return Stage23TaskOutput {
-                        cand_idx,
-                        result: Stage23Result::Rejected(RejectedFinding {
-                            id: String::new(),
-                            file: cand.file,
-                            summary: cand.summary,
-                            rejection_reason: "unverified_repro".to_string(),
-                            notes: format!("Invalid falsifier decision: {other}"),
-                        }),
-                        had_stage_error: true,
-                        diagnostics: vec![StageDiagnostic::new(
-                            format!("falsifier_{cand_idx}"),
-                            "error",
-                            msg,
-                        )],
-                    };
-                }
+            if parsed.decision == "rejected" {
+                let reason = if parsed.rejection_reason.is_empty() {
+                    "unreachable".to_string()
+                } else {
+                    parsed.rejection_reason
+                };
+                return Stage23TaskOutput {
+                    cand_idx,
+                    result: Stage23Result::Rejected(RejectedFinding {
+                        id: String::new(),
+                        file: cand.file,
+                        summary: cand.summary,
+                        rejection_reason: reason,
+                        notes: parsed.notes,
+                    }),
+                    had_stage_error: task_err,
+                    diagnostics: task_diags,
+                };
             }
 
             let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
                 match verify_repro {
                     VerifyReproMode::Never => {
-                        if parsed.evidence.trim().is_empty() && parsed.test_patch.trim().is_empty() {
-                            (
-                                "repro_test".to_string(),
-                                false,
-                                String::new(),
-                                Some("empty repro_test evidence and test_patch".to_string()),
-                            )
-                        } else {
-                            ("repro_test".to_string(), false, parsed.evidence, None)
-                        }
+                        ("repro_test".to_string(), false, parsed.evidence, None)
                     }
                     VerifyReproMode::Auto | VerifyReproMode::Always => {
                         // Concurrent Cargo runs take separate slots and rebuild
@@ -2977,10 +2973,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                                     format!("kantei-{head_sha_c}-f{cand_idx}-repair"),
                                 )
                                 .await
-                                && let Ok(rep_parsed) = serde_json::from_str::<FalsifierResponse>(
-                                    extract_json_object(&rep_out.text),
-                                ) && rep_parsed.decision == "survived"
-                                    && !rep_parsed.test_patch.trim().is_empty()
+                                && let Ok(rep_parsed) = FalsifierResponse::parse(&rep_out.text)
+                                && rep_parsed.decision == "survived"
+                                && rep_parsed.proof_type == "repro_test"
                                 {
                                     let repro_budget2 = run_deadline
                                         .saturating_duration_since(std::time::Instant::now())
@@ -3044,7 +3039,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         }
                     }
                 }
-            } else if parsed.proof_type == "reachability_trace" && !parsed.evidence.trim().is_empty() {
+            } else {
                 if verify_repro == VerifyReproMode::Auto
                     && let Some(err) = rctx.kagami.head_error()
                 {
@@ -3064,13 +3059,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     &parsed.repro_infeasible_reason,
                     verify_repro,
                     &rctx.kagami,
-                )
-            } else {
-                (
-                    "reachability_trace".to_string(),
-                    false,
-                    String::new(),
-                    Some("missing concrete proof".to_string()),
                 )
             };
 
@@ -3331,6 +3319,28 @@ mod tests {
     }
 
     #[test]
+    fn falsifier_requires_concrete_proof_only_for_survivors() {
+        let rejected = FalsifierResponse::parse(r#"{"decision":"rejected"}"#).unwrap();
+        assert!(rejected.test_patch.is_empty());
+        for raw in [
+            r#"{}"#,
+            r#"{"decision":"rejected","notes":17}"#,
+            r#"{"decision":"unknown"}"#,
+            r#"{"decision":"survived","proof_type":null}"#,
+            r#"{"decision":"survived","proof_type":"reachability_trace","evidence":null}"#,
+            r#"{"decision":"survived","proof_type":"repro_test","evidence":"bug"}"#,
+            r#"{"decision":"survived","proof_type":"repro_test","test_patch":null}"#,
+            r#"{"decision":"survived","proof_type":"repro_test","test_patch":" \n"}"#,
+        ] {
+            assert!(FalsifierResponse::parse(raw).is_err(), "{raw}");
+        }
+        let repro = FalsifierResponse::parse(
+            r#"{"decision":"survived","proof_type":"repro_test","test_patch":"diff","evidence":null}"#,
+        ).unwrap();
+        assert_eq!(repro.test_patch, "diff");
+    }
+
+    #[test]
     fn test_parse_and_filter_perf_findings() {
         let raw = r#"{
             "doc_and_wording_findings": [],
@@ -3395,7 +3405,7 @@ mod tests {
 
     #[test]
     fn test_advisory_response_defaults_perf_findings_when_omitted() {
-        let raw = r#"{"doc_and_wording_findings": []}"#;
+        let raw = r#"{"doc_and_wording_findings": null}"#;
         let parsed: AdvisoryCriticResponse = serde_json::from_str(raw).unwrap();
         assert!(filter_perf_findings(parsed.perf_findings, |_| true).is_empty());
     }

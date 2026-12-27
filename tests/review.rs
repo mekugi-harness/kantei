@@ -152,6 +152,43 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
 }
 
 #[test]
+fn sparse_falsifier_responses_keep_their_verdicts() {
+    let repo = fixture(20);
+    let dir = repo.path();
+    fs::write(dir.join("bun"), r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
+  *ACTIVE\ STAGE:\ BLOCKING*)
+    printf '%s\n' '{"type":"result","text":"{\"candidates\":[{\"file\":\"one.rs\",\"lines\":[1,1],\"channel\":\"cross_file_contract\",\"category\":\"logic\",\"severity\":\"high\",\"summary\":\"wrong result\",\"initial_evidence\":\"caller\"}]}","tool_calls":0}';;
+  *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}';;
+esac
+"#).unwrap();
+    let decide = |response: Value, args: &[&str], exit| {
+        let event = serde_json::json!({"type":"result","text":response.to_string(),"tool_calls":0});
+        fs::write(dir.join("decision"), format!("{event}\n")).unwrap();
+        review(&repo, args, exit)
+    };
+    let rejection = decide(serde_json::json!({
+        "decision":"rejected", "notes":null, "proof_type":null, "evidence":null,
+        "repro_infeasible_reason":null, "rejection_reason":"intentional_pr_scope"
+    }), &[], 0);
+    assert_eq!(rejection["rejected_findings"][0]["rejection_reason"], "intentional_pr_scope");
+
+    let trace = decide(serde_json::json!({
+        "decision":"survived", "proof_type":"reachability_trace", "test_patch":null,
+        "rejection_reason":null, "repro_infeasible_reason":"cross_runtime_boundary",
+        "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
+    }), &[], 1);
+    assert_eq!(trace["blocking_findings"][0]["proof"]["type"], "reachability_trace");
+
+    let invalid = decide(serde_json::json!({
+        "decision":"survived", "proof_type":"repro_test", "evidence":"wrong result"
+    }), &["--verify-repro", "never"], 3);
+    assert!(invalid["rejected_findings"][0]["notes"].as_str().unwrap().contains("test_patch"));
+}
+
+#[test]
 fn interrupted_turns_keep_usage_without_guessing_cache_hits() {
     let repo = fixture(280);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
