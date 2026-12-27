@@ -289,15 +289,13 @@ where
 
     for f in prod_files {
         let root = find_subsystem_root(&f.path, &mut marker_exists);
-        let raw_diff = diffs.get(&f.path).cloned().unwrap_or_default();
-        let (diff, was_truncated) = if raw_diff.len() > max_bytes {
-            (truncate_diff_utf8(&raw_diff, max_bytes), true)
-        } else {
-            (raw_diff, false)
-        };
-        if was_truncated {
+        let raw_diff = diffs.get(&f.path).map(String::as_str).unwrap_or_default();
+        let diff = if raw_diff.len() > max_bytes {
             truncated_prod_files.push(f.path.clone());
-        }
+            truncate_diff_utf8(raw_diff, max_bytes)
+        } else {
+            raw_diff.to_owned()
+        };
         let bytes = diff.len();
         groups.entry(root).or_default().push(ProdItem {
             is_interface: is_interface_or_entry(&f.path),
@@ -336,8 +334,8 @@ where
         }
         let mut subgroups: Vec<(String, Vec<ProdItem>, usize)> = sub_map
             .into_iter()
-            .map(|(pref, mut sub_items)| {
-                sort_prod_items(&mut sub_items);
+            .map(|(pref, sub_items)| {
+                // Partitioning preserves the group's priority order.
                 let sub_total: usize = sub_items.iter().map(|i| i.bytes).sum();
                 (pref, sub_items, sub_total)
             })
@@ -442,12 +440,9 @@ where
             {
                 bin.push(it);
             } else {
-                if !overflow_prod_files.contains(&it.path) {
-                    overflow_prod_files.push(it.path.clone());
-                }
-                if !truncated_prod_files.contains(&it.path) {
-                    truncated_prod_files.push(it.path);
-                }
+                // Both lists are sorted and deduplicated below.
+                overflow_prod_files.push(it.path.clone());
+                truncated_prod_files.push(it.path);
             }
         }
     }

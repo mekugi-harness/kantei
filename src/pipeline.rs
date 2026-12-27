@@ -314,56 +314,12 @@ where
         .collect()
 }
 
-fn build_diff_preview_from_map(
-    files: &[git::ChangedFile],
+fn build_diff_preview(
+    ordered: &[&git::ChangedFile],
     diffs: &HashMap<String, String>,
-    generated_set: &HashSet<String>,
-    include_tests: bool,
     budget: usize,
 ) -> String {
     let mut out = String::new();
-    let mut ordered: Vec<&git::ChangedFile> = files
-        .iter()
-        .filter(|f| !generated_set.contains(&f.path) && (include_tests || !f.is_test))
-        .collect();
-    ordered.sort_by_key(|f| (f.is_test, !shard::is_interface_or_entry(&f.path)));
-    for f in ordered {
-        let Some(piece) = diffs.get(&f.path) else {
-            continue;
-        };
-        let remaining = budget.saturating_sub(out.len());
-        if remaining < 512 {
-            break;
-        }
-        if piece.len() > remaining {
-            let mut cut = remaining;
-            while cut > 0 && !piece.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.push_str(&piece[..cut]);
-            out.push_str("\n... [diff truncated; use tools.git_diff({ path })] ...\n");
-            break;
-        }
-        out.push_str(piece);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn build_test_diff_preview_from_map(
-    files: &[git::ChangedFile],
-    diffs: &HashMap<String, String>,
-    generated_set: &HashSet<String>,
-    budget: usize,
-) -> String {
-    let mut out = String::new();
-    let mut ordered: Vec<&git::ChangedFile> = files
-        .iter()
-        .filter(|f| !generated_set.contains(&f.path) && f.is_test)
-        .collect();
-    ordered.sort_by(|a, b| a.path.cmp(&b.path));
     for f in ordered {
         let Some(piece) = diffs.get(&f.path) else {
             continue;
@@ -405,7 +361,6 @@ fn build_auxiliary_prompt_plans(
     has_truncated_prod_files: bool,
     file_manifest: &str,
     advisory_diff_preview: &str,
-    test_diff_preview: &str,
     auditor_diff_preview: &str,
     dead_json: &str,
     unchanged_dead_json: Option<&str>,
@@ -460,10 +415,10 @@ fn build_auxiliary_prompt_plans(
 
     let advisory_plan = if share_advisory {
         let shared_prefix = &shard_prefixes[0];
-        let test_section = if test_diff_preview.is_empty() {
+        let test_section = if advisory_diff_preview.is_empty() {
             String::new()
         } else {
-            format!("\n\nTest-File Unified Diff (for test_quality_findings):\n{test_diff_preview}")
+            format!("\n\nTest-File Unified Diff (for test_quality_findings):\n{advisory_diff_preview}")
         };
         StagePromptPlan {
             cache_key: shared_key.clone(),
@@ -1691,25 +1646,34 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         prefix.push_str("\n\n");
         prefix.push_str(&map);
     }
-    let shard_map_summary = shard_plan
-        .shards
-        .iter()
-        .map(|s| format!("- Shard s{} ({}, {} bytes): {}", s.id, s.label, s.bytes, s.files.join(", ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let xbound_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 32 * 1024);
-    let xbound_prefix = build_xbound_prefix(
-        &base_sha,
-        &head_sha,
-        &file_manifest,
-        &shard_map_summary,
-        boundaries,
-        &xbound_diff_preview,
-    );
-
-    let advisory_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, true, 80 * 1024);
-    let test_diff_preview = build_test_diff_preview_from_map(&files, &diffs, &generated_set, 80 * 1024);
-    let auditor_diff_preview = build_diff_preview_from_map(&files, &diffs, &generated_set, false, 80 * 1024);
+    // The single-shard advisory already has production hunks in its prefix.
+    // Otherwise both previews start with production, interfaces first.
+    let (mut prod, mut tests): (Vec<_>, Vec<_>) = files.iter()
+        .filter(|f| !generated_set.contains(&f.path))
+        .partition(|f| !f.is_test);
+    prod.sort_by_cached_key(|f| !shard::is_interface_or_entry(&f.path));
+    let xbound_prefix = if xbound_needed {
+        let shard_map_summary = shard_plan.shards.iter()
+            .map(|s| format!("- Shard s{} ({}, {} bytes): {}", s.id, s.label, s.bytes, s.files.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        build_xbound_prefix(
+            &base_sha, &head_sha, &file_manifest, &shard_map_summary, boundaries,
+            &build_diff_preview(&prod, &diffs, 32 * 1024),
+        )
+    } else {
+        String::new()
+    };
+    let auditor_diff_preview = build_diff_preview(&prod, &diffs, 80 * 1024);
+    let advisory_diff_preview = if shards_total == 1 {
+        tests.sort_by(|a, b| a.path.cmp(&b.path));
+        build_diff_preview(&tests, &diffs, 80 * 1024)
+    } else {
+        tests.sort_by_cached_key(|f| !shard::is_interface_or_entry(&f.path));
+        prod.extend(tests);
+        build_diff_preview(&prod, &diffs, 80 * 1024)
+    };
+    drop(diffs);
 
     let blocking_schema_str = serde_json::to_string(&prompts::blocking_critic_schema())?;
     let intent = approach::bounded_pr_context(&pr_context_text);
@@ -1756,7 +1720,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         !shard_plan.truncated_prod_files.is_empty(),
         &file_manifest,
         &advisory_diff_preview,
-        &test_diff_preview,
         &auditor_diff_preview,
         &dead_json,
         unchanged_dead_json.as_deref(),
@@ -3490,7 +3453,6 @@ mod tests {
             &[shard0_prefix.to_string()],
             false,
             "- src/lib.rs (M, +10 -2)",
-            "COMBINED_ADVISORY_DIFF",
             test_diff,
             "COMBINED_AUDITOR_DIFF",
             "null",
@@ -3537,7 +3499,6 @@ mod tests {
             false,
             "- src/a.rs (M, +5 -1)\n- src/b.rs (M, +5 -1)",
             "COMBINED_ADVISORY_DIFF",
-            "TEST_DIFF",
             "COMBINED_AUDITOR_DIFF",
             "null",
             None,
@@ -3574,7 +3535,6 @@ mod tests {
             &[shard0_prefix.to_string()],
             false,
             "- src/lib.rs (M, +10 -2)",
-            "COMBINED_ADVISORY_DIFF",
             "",
             "FULL_AUDITOR_PREVIEW",
             "null",
@@ -3604,7 +3564,6 @@ mod tests {
             &[shard0_prefix.to_string()],
             true,
             "- src/lib.rs (M, +10 -2)",
-            "COMBINED_ADVISORY_DIFF",
             "",
             "FULL_AUDITOR_PREVIEW",
             "null",
@@ -3637,7 +3596,6 @@ mod tests {
             &["shard0".to_string()],
             false,
             "- src/main.rs (M, +0 -2)",
-            "ADVISORY_DIFF",
             "",
             "AUDITOR_DIFF",
             "{}",

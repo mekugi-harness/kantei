@@ -20,8 +20,13 @@ fn fixture(lines: usize) -> TempRepo {
     run_git(dir, &["commit", "-m", "base"]);
     let body = (0..lines).map(|i| format!("pub const EXPECTED_RESULT_{i}: u32 = {i};\n")).collect::<String>();
     let changed = format!("pub fn total() -> u32 {{ {lines} }}\n{body}");
-    write_files(dir, &[("one.rs", &changed), ("two.rs", &body)]);
-    run_git(dir, &["add", "one.rs", "two.rs"]);
+    write_files(dir, &[
+        ("one.rs", &changed),
+        ("two.rs", &body),
+        ("one.test.ts", "const TEST_ONLY_EXPECTATION = 7;\n"),
+        ("Cargo.lock", "# GENERATED_LOCK_CONTENT\n"),
+    ]);
+    run_git(dir, &["add", "one.rs", "two.rs", "one.test.ts", "Cargo.lock"]);
     run_git(dir, &["commit", "-m", "head"]);
 
     // Capture the real sidecar envelope, without starting an inference backend.
@@ -71,6 +76,8 @@ fn single_shard_reuses_the_catalog_without_granting_auditor_tools() {
         let (input, selector) = req["user_input"].as_str().unwrap().trim_end().rsplit_once('\n').unwrap();
         let role = selector.split_whitespace().last().unwrap();
         assert_eq!(req["allow_tool_calls"], role != "AUDITOR");
+        assert_eq!(input.contains("TEST_ONLY_EXPECTATION"), role == "ADVISORY");
+        assert!(!input.contains("GENERATED_LOCK_CONTENT"));
         inputs.insert(role.to_owned(), input.to_owned());
     }
     assert_eq!(inputs.len(), 3);
@@ -135,6 +142,9 @@ fn shard_and_cross_boundary_critics_get_intent_and_turn_limits() {
             }
             let req: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
             let role = req["user_input"].as_str().unwrap();
+            let advisory = req["cache_key"].as_str().unwrap().ends_with("-advisory");
+            assert_eq!(role.contains("TEST_ONLY_EXPECTATION"), advisory);
+            assert!(!role.contains("GENERATED_LOCK_CONTENT"));
             let expected = if role.contains("Cross-Boundary Blocking Critic") {
                 cross
             } else if role.contains("Shard Blocking Critic") {
