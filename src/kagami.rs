@@ -2756,6 +2756,7 @@ impl KagamiIndex {
             .map(|(path, bytes)| (path.as_str(), bytes.as_ref()))
             .collect();
         let mut eligible_files = HashMap::new();
+        let mut sampled_lines = HashMap::new();
         let mut boundaries = Vec::with_capacity(candidates.len().min(MAX_BLAST_ANALYSIS_SYMBOLS));
         let mut analyzed_truncated = candidates.len() > MAX_BLAST_ANALYSIS_SYMBOLS;
         for sym in candidates.into_iter().take(MAX_BLAST_ANALYSIS_SYMBOLS) {
@@ -2911,7 +2912,16 @@ impl KagamiIndex {
                 .filter(|(caller, _)| sampled.insert(&caller.file))
                 .take(2)
                 .filter_map(|(caller, edge)| {
-                    caller_example(sources.get(caller.file.as_str())?, caller, edge)
+                    // Repeated examples often come from the same caller file.
+                    // Index only the prefix needed so far, borrowing its bytes.
+                    let path = caller.file.as_str();
+                    let bytes = sources.get(path)?;
+                    let (lines, rest) = sampled_lines
+                        .entry(path)
+                        .or_insert_with(|| (Vec::new(), bytes.split(|&b| b == b'\n')));
+                    let extra = edge.line.saturating_add(1).saturating_sub(lines.len());
+                    lines.extend(rest.by_ref().take(extra));
+                    caller_example(lines, caller, edge)
                 })
                 .collect();
 
@@ -3454,7 +3464,7 @@ impl KagamiIndex {
 
 // Include the actual arguments, plus the adjacent guard or consumption
 // when present. Never cross the caller's span or read the working tree.
-fn caller_example(bytes: &[u8], caller: &Symbol, edge: &Edge) -> Option<String> {
+fn caller_example(lines: &[&[u8]], caller: &Symbol, edge: &Edge) -> Option<String> {
     let line = edge.line;
     if line == 0 || !(caller.span.start_line..=caller.span.end_line).contains(&line) {
         return None;
@@ -3465,12 +3475,7 @@ fn caller_example(bytes: &[u8], caller: &Symbol, edge: &Edge) -> Option<String> 
         "  head {}:{line} in {} ({:?} call):\n",
         caller.file, caller.qualified_name, edge.confidence,
     );
-    for (i, raw) in bytes
-        .split(|&b| b == b'\n')
-        .enumerate()
-        .take(end)
-        .skip(start - 1)
-    {
+    for (i, raw) in lines.iter().enumerate().take(end).skip(start - 1) {
         let text = std::str::from_utf8(raw).ok()?.trim();
         let cut = text.floor_char_boundary(160);
         let more = if cut < text.len() { "..." } else { "" };
