@@ -598,12 +598,28 @@ PATH="${PATH#*:}" exec git "$@"
     fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let blocked = invoke(
         &repo,
-        &["--max-truncated-files", "0", "--sandbox", "worktree"],
+        &[
+            "--static-gates",
+            "--max-truncated-files",
+            "0",
+            "--sandbox",
+            "worktree",
+        ],
     );
     assert_eq!(blocked.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("truncated (limit: 0)"));
     assert!(!dir.join("graph").exists() && !dir.join("gate").exists());
-    let report = review(&repo, &["--timeout-secs", "40", "--sandbox", "worktree"], 0);
+    let report = review(
+        &repo,
+        &[
+            "--static-gates",
+            "--timeout-secs",
+            "40",
+            "--sandbox",
+            "worktree",
+        ],
+        0,
+    );
     assert_eq!(report["static_gates"]["status"], "passed");
     assert_eq!(report["coverage"]["stage_diagnostics"][0]["status"], "ok");
     let prepared = dir.join("prepared").metadata().unwrap().modified().unwrap();
@@ -744,6 +760,19 @@ esac
         "reachability_trace"
     );
 
+    let uncited = decide(
+        serde_json::json!({
+            "decision":"survived", "proof_type":"reachability_trace",
+            "evidence":"caller receives the wrong value"
+        }),
+        &[],
+        0,
+    );
+    assert_eq!(
+        uncited["rejected_findings"][0]["rejection_reason"],
+        "unverified_repro"
+    );
+
     let invalid = decide(
         serde_json::json!({
             "decision":"survived", "proof_type":"repro_test", "evidence":"wrong result"
@@ -778,12 +807,13 @@ fn repaired_patch_must_reproduce_on_head_but_not_base() {
     // Pass test invocations through to Bun. Only inference is simulated.
     fs::write(dir.join("bun"), r#"#!/bin/sh
 if [ "$1" != "--no-env-file" ]; then
+    touch "$HOME/ran-test"
     PATH="${PATH#*:}" exec bun "$@"
 fi
 IFS= read -r request
 case "$request" in
   *-f0-repair*) cat "$HOME/repair";;
-  *Candidate\ \#0:*) cat "$HOME/invalid";;
+  *Candidate\ \#0:*) cat "$HOME/proposal";;
   *ACTIVE\ STAGE:\ BLOCKING*)
     printf '%s\n' '{"type":"result","text":"{\"candidates\":[{\"file\":\"value.js\",\"lines\":[1,1],\"channel\":\"local_control_flow\",\"category\":\"logic\",\"severity\":\"high\",\"summary\":\"wrong value\",\"initial_evidence\":\"expected 1\"}]}","tool_calls":0}';;
   *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}';;
@@ -795,17 +825,28 @@ esac
         let event = serde_json::json!({"type":"result","text":body.to_string(),"tool_calls":0});
         fs::write(dir.join(name), format!("{event}\n")).unwrap();
     };
-    reply("invalid", "not a patch");
     let patch = concat!(
         "--- /dev/null\n+++ b/value.test.js\n@@ -0,0 +1,3 @@\n",
         "+import { test, expect } from 'bun:test';\n",
         "+import { value } from './value.js';\n",
         "+test('value', () => expect(value).toBe(1));\n",
     );
-    let args = ["--sandbox", "worktree"];
+    // Even if the model proposes an executable patch, a plain review must
+    // neither run it nor present it as a proven regression.
+    reply("proposal", patch);
+    let skipped = review(&repo, &[], 0);
+    assert_eq!(
+        skipped["rejected_findings"][0]["rejection_reason"],
+        "unverified_repro"
+    );
+    assert!(!dir.join("ran-test").exists());
+
+    let args = ["--sandbox", "worktree", "--verify-repro", "auto"];
+    reply("proposal", "not a patch");
     reply("repair", patch);
     let report = review(&repo, &args, 1);
     assert_eq!(report["blocking_findings"][0]["proof"]["verified"], true);
+    assert!(dir.join("ran-test").exists());
 
     reply("repair", &patch.replace("toBe(1)", "toBe(0)"));
     let preexisting = review(&repo, &args, 0);
@@ -964,6 +1005,47 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 }
 
 #[test]
+fn configured_commands_require_independent_opt_ins() {
+    let repo = fixture(5);
+    let dir = repo.path();
+    let config = r#"
+[[static_gates.checks]]
+name = "suite"
+command = 'touch "$HOME/ran-suite"'
+
+[ui]
+command = "false"
+ready_url = "invalid"
+"#;
+    write_files(
+        dir,
+        &[(".kantei.toml", config), ("button.tsx", "export {}\n")],
+    );
+    run_git(dir, &["add", ".kantei.toml", "button.tsx"]);
+    run_git(dir, &["commit", "-m", "configure checks"]);
+
+    for args in [&[][..], &["--no-static-gates", "--skip-browser"]] {
+        let report = review(&repo, args, 0);
+        assert_eq!(report["static_gates"]["status"], "skipped");
+        assert_eq!(report["ui_meta"]["status"], "skipped_by_flag");
+        assert!(!dir.join("ran-suite").exists());
+    }
+    for pair in [
+        ["--browser", "--skip-browser"],
+        ["--static-gates", "--no-static-gates"],
+    ] {
+        assert_eq!(invoke(&repo, &pair).status.code(), Some(2));
+    }
+    let browser = invoke(&repo, &["--browser"]);
+    assert!(!browser.status.success());
+    assert!(String::from_utf8_lossy(&browser.stderr).contains("ready_url"));
+
+    let gates = review(&repo, &["--static-gates", "--sandbox", "worktree"], 0);
+    assert_eq!(gates["static_gates"]["status"], "passed");
+    assert!(dir.join("ran-suite").exists());
+}
+
+#[test]
 fn new_togi_findings_are_reported_without_blocking() {
     let repo = fixture(5);
     let dir = repo.path();
@@ -992,14 +1074,14 @@ echo '{"coverage":{"rendered":4,"partial":[],"blank":[],"failed":[]},"findings":
     );
     fs::set_permissions(dir.join("togi"), fs::Permissions::from_mode(0o755)).unwrap();
 
-    let report = review(&repo, &[], 0);
+    let report = review(&repo, &["--static-gates"], 0);
     let findings = report["ui_findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0]["id"], "UI-001");
     assert_eq!(findings[0]["source"], "web/src/list.tsx:1");
     assert_eq!(report["ui_meta"]["togi"]["existing_findings"], 1);
 
-    let skipped = review(&repo, &["--no-static-gates"], 0);
+    let skipped = review(&repo, &[], 0);
     assert_eq!(skipped["ui_meta"]["togi"]["status"], "skipped_by_flag");
     assert!(skipped["ui_findings"].as_array().unwrap().is_empty());
 }

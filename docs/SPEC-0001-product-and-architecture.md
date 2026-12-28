@@ -43,7 +43,8 @@ Adversarial LLM code review frequently degrades codebases over 1–3 rounds by i
 Each stage runs in a fresh context with a narrow, counter-balanced mandate:
 
 1. **Deterministic Static Gates**
-   - Runs repository-configured linters, typecheckers, tests, and race detectors first.
+   - With `--static-gates`, run configured linters, type checkers,
+     tests and race detectors first.
    - *Rationale:* Prevents LLM reviewers from wasting budget or inventing workarounds for deterministically catchable issues.
 
 2. **Boundary-Aware Context Assembly (via embedded `kagami`)**
@@ -74,8 +75,10 @@ Each stage runs in a fresh context with a narrow, counter-balanced mandate:
      - Explicit PR scope / intentional deprecation / stacked-PR boundaries.
      - Persisted prior-round decisions (rejecting findings that contradict an accepted trade-off or a previous round's fix).
    - Surviving blocking findings must pass a proof gate:
-     - **Executable proof:** A failing test executed in an isolated worktree against `head` that respects real caller invariants.
-     - **Static reachability proof:** For non-unit-testable issues (races, leaks, protocol mismatches), an exact `entry_point -> call_path -> failing_state` trace.
+     - **Default:** Trace the entry point, call path and failing state
+       with source citations checked against the reviewed revision.
+     - **Executable proof:** With `--verify-repro auto` or `always`,
+       verify targeted failing tests in isolation.
    - Rejected candidates are recorded under `rejected_findings` for calibration and never sent to a fixer.
 
 5. **Subtractive Auditor (Bloat & Simplification Pass)**

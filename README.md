@@ -12,8 +12,9 @@ Bare adversarial review by prompting creates a one-way additive ratchet: reviewe
 - **Cross-language contract context via `kagami`:** Embeds [`kagami`](https://github.com/mekugi-harness/kagami) (`blast-radius`, `dead`, `similar`) in memory on pinned git refs, with optional compiler-exact SCIP overlays (`--scip`).
 - **Proof-gated blocking findings:** Drops speculative findings that lack a differential failing-test reproduction or a `kagami`-corroborated reachability trace.
 - **Counter-pressure against bloat:** Pairs a Scoped Critic with parallel Falsifiers, an out-of-band differential Repro Gate, a Subtractive Auditor, an optional trigger-gated Approach Challenger, a round-to-round decision log, and a heuristic-spiral circuit breaker.
-- **Optional UI/UX verification:** Runs Playwright DOM/console/layout checks when UI files change and `[ui]` is configured in `.kantei.toml`.
-- **Optional visual defect check:** Builds the base and the head and reports the layout defects that are new, using [`togi`](https://github.com/mekugi-harness/togi), when UI files change and `[togi]` is configured. No browser needed.
+- **Optional UI checks:** On UI changes, `--browser` runs the configured
+  Playwright audit. With `[togi]`, `--static-gates` also builds both
+  revisions and reports new layout defects using [Togi](https://github.com/mekugi-harness/togi).
 
 ## Installation
 
@@ -87,6 +88,14 @@ kantei run --format markdown
 kantei run --base origin/main --head HEAD --decision-log .kantei-decisions.json --format json
 kantei run --scip index.scip --format markdown
 ```
+
+By default, Kantei checks source citations instead of running tests.
+A repository's `.kantei.toml` alone does not start builds or previews.
+To reproduce the previous behavior, combine these independent options:
+
+- `--verify-repro auto` lets Kantei run targeted reproduction tests.
+- `--static-gates` runs configured checks and applicable Togi builds.
+- `--browser` starts the configured preview and Playwright on UI changes.
 
 To review a new feature in the latest commit, put its intended outcome
 at the start of a file such as `handoff.md`. For example, “The next shift

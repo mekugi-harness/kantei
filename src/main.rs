@@ -101,7 +101,7 @@ struct RunArgs {
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
     /// Policy for running reproduction tests to prove findings
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "never")]
     verify_repro: ReproArg,
     /// Seconds per differential repro attempt (head and base together), within the review deadline
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(10..))]
@@ -112,11 +112,17 @@ struct RunArgs {
     /// Docker image used when running repro verification and static gates in container mode
     #[arg(long, default_value = "ubuntu:24.04")]
     sandbox_image: String,
-    /// Skip repository static gates and the [togi] check
+    /// Run the repository's configured static gates and applicable [togi] builds
     #[arg(long)]
+    static_gates: bool,
+    /// Run the configured [ui] Playwright audit on production UI changes
+    #[arg(long)]
+    browser: bool,
+    /// Explicitly skip repository static gates and [togi] (the default)
+    #[arg(long, conflicts_with = "static_gates")]
     no_static_gates: bool,
-    /// Skip Playwright browser UI/UX checks even when UI files changed
-    #[arg(long)]
+    /// Explicitly skip browser checks (the default)
+    #[arg(long, conflicts_with = "browser")]
     skip_browser: bool,
     /// Force the Approach Challenger architectural review stage on
     #[arg(long, conflicts_with = "no_approach")]
@@ -276,8 +282,8 @@ async fn main() -> ExitCode {
                 repro_timeout,
                 sandbox,
                 sandbox_image,
-                no_static_gates,
-                skip_browser,
+                static_gates,
+                browser,
                 approach,
                 no_approach,
                 backend,
@@ -296,6 +302,8 @@ async fn main() -> ExitCode {
                 claude_bin,
                 scip_files,
                 no_cache,
+                // The legacy skip flags only conflict with explicit opt-ins.
+                ..
             } = *args;
             let approach_mode = if approach {
                 ApproachMode::ForceOn
@@ -320,8 +328,8 @@ async fn main() -> ExitCode {
                     SandboxArg::Container => SandboxMode::Container,
                 },
                 sandbox_image,
-                no_static_gates,
-                skip_browser,
+                no_static_gates: !static_gates,
+                skip_browser: !browser,
                 approach_mode,
                 max_critic_steps,
                 max_xbound_steps,

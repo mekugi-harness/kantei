@@ -150,14 +150,21 @@ Check `diagnostic.status` and the process exit code together.
   by checkout, head and base (default 90, minimum 10). For cold builds,
   increase this and the overall `--timeout-secs` budget. Process shutdown
   and cleanup can extend elapsed time beyond these budgets.
-- `--verify-repro <auto|always|never>`: Controls isolated worktree execution of reproduction tests (default: `auto`).
+- `--verify-repro <auto|always|never>`: Defaults to `never`. Reviewers
+  must trace failures through the source. Unexecuted test patches cannot
+  block. Use `auto` for differential tests with eligible trace fallbacks
+  or `always` to require executable proof.
 - `--no-cache`: Bypass local stage checkpoints for this run. Otherwise,
   Kantei can reuse completed blocking, advisory and audit results for
   the same revisions, prompt and inference settings. It still checks
   candidates against the diff and runs the applicable proof steps.
   A graph error or an external SCIP index disables reviewer checkpoints.
   Provider prompt caching is separate.
-- `--no-static-gates`: Skip repository static checks and the `[togi]` check (useful when CI already ran them).
+- `--static-gates`: Run matching repository checks and `[togi]` builds.
+  Conflicts with `--no-static-gates`, the default.
+- `--browser`: Run configured Playwright checks on production UI changes.
+  Conflicts with `--skip-browser`, the default. Neither option enables
+  reproduction tests.
 - `--backend <openai|claude>`: Inference backend SDK to run all stages on (default: `openai`).
 - `-p, --profile <name>`: Harness profile name. Loads `${CODEX_HOME:-~/.codex}/<name>.config.toml` on `openai` (model, reasoning effort, service tier, and `[model_providers.<provider>]` endpoint/credentials) or `${CLAUDE_CONFIG_DIR:-~/.claude}/<name>.settings.json` on `claude` (model, effort, `ANTHROPIC_BASE_URL`, credentials, and allowlisted provider env). Also supported on `kantei doctor` and via `.kantei.toml` `[inference].profile`.
 - `--model <model>`: Reviewer model for Critic and default for other stages (defaults to `${CODEX_HOME:-~/.codex}/config.toml` `.model` or `gpt-6.3-astra` on `openai`; `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` `.model` or `opus` on `claude`).

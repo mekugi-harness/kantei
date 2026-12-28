@@ -708,7 +708,7 @@ fn verify_reachability_trace(
         );
     }
     let corr = kagami.corroborate_reachability_trace(raw_evidence, cand_file);
-    if !corr.valid || (verify_repro == VerifyReproMode::Auto && corr.hops_checked == 0) {
+    if !corr.valid || corr.hops_checked == 0 {
         return (
             "reachability_trace".to_string(),
             false,
@@ -2596,7 +2596,13 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
 
     // Pipelined Stage 2 -> Stage 3 per deduplicated candidate via JoinSet
-    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema())?;
+    let trace_only = opts.verify_repro == VerifyReproMode::Never;
+    let proof_instructions = if trace_only {
+        prompts::TRACE_PROOF
+    } else {
+        prompts::REPRO_PROOF
+    };
+    let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema(trace_only))?;
     let mut correctness_dlog = dlog.clone();
     correctness_dlog
         .entries
@@ -2722,7 +2728,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     initial_turn_state: inherited_turn_state,
                 };
                 let f_input = format!(
-                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
+                    "{diff_prefix}\n\n=== STAGE ROLE ===\n{}\n{proof_instructions}\n\nCandidate #{cand_idx}:\n- channel: {}\n- category: {}\n- severity: {}\n- file: {}:{}-{}\n- summary: {}\n- critic_evidence: {}\n\nPR Context (intent, non-goals, stacked-PR boundaries):\n{}\n\nDecision Log (prior rounds):\n{dlog_str}\n\nReturn ONLY a raw JSON object matching this schema:\n{fschema}",
                     prompts::FALSIFIER_INSTRUCTIONS,
                     cand.channel,
                     cand.category,
@@ -2832,9 +2838,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
             let (proof_type, verified, evidence, demote_reason) = if parsed.proof_type == "repro_test" {
                 match verify_repro {
-                    VerifyReproMode::Never => {
-                        ("repro_test".to_string(), false, parsed.evidence, None)
-                    }
+                    VerifyReproMode::Never => (
+                        "repro_test".to_string(),
+                        false,
+                        parsed.evidence,
+                        Some("test execution disabled; a reachability trace is required".to_string()),
+                    ),
                     VerifyReproMode::Auto | VerifyReproMode::Always => {
                         // Concurrent Cargo runs take separate slots and rebuild
                         // the same dependencies. Reuse the first slot instead.
@@ -3005,7 +3014,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                     }
                 }
             } else {
-                if verify_repro == VerifyReproMode::Auto
+                if verify_repro != VerifyReproMode::Always
                     && let Some(err) = rctx.kagami.head_error()
                 {
                     task_err = true;

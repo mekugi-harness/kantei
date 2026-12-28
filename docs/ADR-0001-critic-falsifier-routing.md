@@ -64,7 +64,9 @@ decisions.
 
 ### 4.1 Proof Tax by Channel
 
-Grounded in the 616-thread `mekugi` signal-to-noise audit:
+These channel rules apply to `--verify-repro auto`. The default
+review requires a source trace instead of executing tests.
+The table reflects the 616-thread `mekugi` signal-to-noise audit:
 
 | Channel | Empirical Signal (`mekugi`) | Required Proof to Enter `blocking_findings` | Per-File Candidate Cap (per Round) |
 | --- | --- | --- | --- |

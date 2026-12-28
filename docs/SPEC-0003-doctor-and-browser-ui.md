@@ -46,7 +46,7 @@ Defaults: `--format markdown`, `--repo .`. When `--backend` is omitted, `doctor`
 
 ## 3. `.kantei.toml` `[ui]` Configuration
 
-Repositories opt into headless-browser UI checks by defining a `[ui]` table in `.kantei.toml`:
+Configure the preview for `kantei run --browser` in `.kantei.toml`:
 
 ```toml
 [ui]
@@ -68,12 +68,15 @@ viewports = ["1440x900", "390x844"]
 Browser UI checks are required on `kantei run` if and only if:
 
 1. At least one changed **production** file in `base..head` matches a UI extension (`*.svelte`, `*.tsx`, `*.jsx`, `*.vue`, `*.css`, `*.scss`, `*.html`), **and**
-2. `.kantei.toml` defines `[ui]`.
+2. `.kantei.toml` defines `[ui]`, **and**
+3. The caller passes `--browser`.
 
-When required:
+Before inference, Stage 0 checks Playwright, Chromium and Linux libraries
+and uses a cached `about:blank` launch probe. Failure exits with code `2`
+and remediation commands.
 
-- **Default (fail-fast):** Stage 0 runs the full browser preflight (`playwright-core` + Chromium binary + Linux `ldd` + cached `about:blank` launch probe) **before spending any LLM tokens**. If preflight fails, `kantei run` exits immediately with **exit code `2`**, printing exact remediation commands and a `--skip-browser` hint.
-- **`--skip-browser`:** Explicitly bypasses the browser preflight and UI audit, recording `ui_meta.status = "skipped_by_flag"` and proceeding with code review.
+Without `--browser` (or with `--skip-browser`), production UI changes
+get `ui_meta.status = "skipped_by_flag"` without starting the browser.
 
 ## 5. Isolated Preview Server & Playwright Stdio Probe
 
@@ -110,7 +113,7 @@ timeout_secs = 300
 - `routes` (default `["/"]`): only for an app; a Storybook is checked story by story.
 - `timeout_secs` (default `300`): covers building and checking both commits.
 
-It runs in Stage 0 under the same condition as the browser checks: a changed production UI file.
+It runs in Stage 0 for production UI changes only with `--static-gates`.
 Kantei builds and checks the head, then the base, both with the head's `[togi]` section.
 Findings that only the head has join `ui_findings` and never block. Findings are matched by rule and
 element, so editing the classes of an element that already had a defect reports it again. The others

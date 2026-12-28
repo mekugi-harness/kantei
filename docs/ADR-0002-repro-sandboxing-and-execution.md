@@ -112,9 +112,12 @@ A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
 
 ### 4.3 Fallback Rules: When `reachability_trace` Is Accepted
 
-`repro_test` is the default bar and is **mandatory** for `local_control_flow` and deterministic single-runtime `correctness` / parser / validation defects.
+By default (`--verify-repro never`), require a source trace for every
+channel. Do not execute or promote test patches.
 
-`proof.type = "reachability_trace"` is permitted in `blocking_findings` **only when ALL three conditions hold**:
+With `--verify-repro auto`, require reproduction for local control flow
+on the host platform. For other targets, this mode permits
+`reachability_trace` only under these conditions:
 
 1. **Eligible defect class:** The finding falls into an inherently non-unit-testable category:
    - Cross-process / cross-language wire contract (`Rust <-> Go <-> Svelte` where no single test runner spans both sides).
@@ -122,7 +125,8 @@ A candidate `repro_test` is marked `proof.verified = true` **if and only if**:
    - CI workflow, Dockerfile, or supply-chain/configuration defect.
    - External-boundary security gap requiring infrastructure unavailable offline.
 2. **Grounded hop-by-hop trace:** The trace gives an explicit `entry_point -> call_path -> failing_state` with exact `file:line` citations corroborated by `kagami blast-radius` where every hop exists on `head` and no intermediate guard blocks the path.
-3. **Explicit reason:** Either `--verify-repro never` was passed by the caller, or the Falsifier emitted a schema-valid `repro_infeasible_reason` (`cross_runtime_boundary | non_deterministic_os_race | ci_or_infra_config | missing_local_toolchain`).
+3. **Explicit reason:** The Falsifier supplies a schema-valid
+   `repro_infeasible_reason`.
 
 If `--verify-repro always` is set, findings lacking an executed, verified `repro_test` are never promoted to `blocking_findings` (they are recorded in `rejected_findings` with `unverified_repro`).
 
@@ -132,7 +136,10 @@ If `--verify-repro always` is set, findings lacking an executed, verified `repro
 2. **In-place execution via `git stash`:** Rejected because it violates the read-only working-tree contract, breaks concurrent IDE/language-server locks, and risks data loss on crash.
 3. **Running full test suites for repros:** Rejected because full Rust/Go/WebUI suites take minutes per candidate and destroy pre-PR latency; targeted single-test invocation keeps verification in the 5–30s range.
 4. **Requiring `sbx` daemon for v0.1:** Rejected because direct `docker` CLI already provides deterministic `--network none`, `--cap-drop ALL`, `--pids-limit`, and `OOMKilled` inspection with zero extra daemon dependency.
-5. **Allowing `reachability_trace` on `local_control_flow`:** Rejected because unexecuted local control-flow reasoning is the primary source of defensive bloat (33.3% noise in the `mekugi` audit).
+5. **Accepting a trace instead of an enabled local reproduction:**
+   With executable proof enabled, require a test for host-local control
+   flow because of the 33.3% noise rate in the `mekugi` audit. The default
+   source-only review checks cited paths instead.
 
 ## 6. Concrete Invariants
 
@@ -141,5 +148,6 @@ If `--verify-repro always` is set, findings lacking an executed, verified `repro
 3. **Compile/setup errors are never defect proofs:** Only a clean assertion/panic/race failure on `head` (paired with `base` pass or `inapplicable_new_code`) sets `proof.verified = true`.
 4. **No leaked worktrees or containers:** Owned containers and worktrees are forcibly cleaned up and verified absent on normal exit, timeout, or signal.
 5. **Single-test execution only:** Repro commands must always pass a targeted package/file/test filter; full-suite execution is forbidden in the proof gate.
-6. **Strict fallback gate:** `local_control_flow` findings cannot bypass `repro_test` with a `reachability_trace`.
+6. **Strict fallback gate:** With executable proof enabled, local control
+   flow findings require reproduction on the target platform.
 
