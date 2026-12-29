@@ -382,6 +382,10 @@ pub async fn run_stage(
         .arg(&runtime_file.0)
         .current_dir(&temp_dir)
         .env("TMPDIR", &temp_dir)
+        // The start payload carries the resolved Claude credential. An
+        // inherited second credential can override it at the SDK boundary.
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

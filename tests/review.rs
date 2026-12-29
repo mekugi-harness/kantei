@@ -72,6 +72,8 @@ fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("OPENAI_API_KEY", "test")
+        .env("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+        .env("ANTHROPIC_API_KEY", "ambient-key")
         .args([
             "run",
             "--base",
@@ -868,6 +870,11 @@ fn claude_checkpoints_follow_the_model_behind_the_alias() {
     let dir = repo.path();
     fs::write(dir.join("bun"), r#"#!/bin/sh
 IFS= read -r request
+test -z "$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_API_KEY" || exit 1
+case "$request" in
+  *'"api_key":"test"'*) ;;
+  *) exit 1;;
+esac
 case "$request" in
   *'"CLAUDE_CODE_USE_VERTEX":"1"'*) model=vertex;;
   *'"ANTHROPIC_DEFAULT_OPUS_MODEL":"second"'*) model=second;;
