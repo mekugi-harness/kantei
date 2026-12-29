@@ -34,7 +34,9 @@ just install        # runs `bun run build && cargo install --path .`
 
 ### Prebuilt Binaries
 
-Download release tarballs and SHA256 checksums for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` from [GitHub Releases](https://github.com/mekugi-harness/kantei/releases).
+Download release tarballs and SHA256 checksums for
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` from
+[GitHub Releases](https://github.com/mekugi-harness/kantei/releases).
 
 ## Quickstart
 
