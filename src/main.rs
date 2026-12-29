@@ -154,13 +154,13 @@ struct RunArgs {
     /// Provider tier (overrides [inference].service_tier; built-in fallback: fast on openai, default on claude)
     #[arg(long, value_enum)]
     service_tier: Option<ServiceTier>,
-    /// Maximum model turns allowed for the Critic stage (overrides .kantei.toml [budgets]; default: 24)
+    /// Maximum evidence turns for the Critic before the final answer (overrides .kantei.toml [budgets]; default: 24)
     #[arg(long)]
     max_critic_steps: Option<usize>,
-    /// Maximum model turns allowed for the Cross-Boundary Critic stage (overrides .kantei.toml [budgets]; default: max(max_critic_steps, 36))
+    /// Maximum evidence turns for the Cross-Boundary Critic before the final answer (overrides .kantei.toml [budgets]; default: max(max_critic_steps, 36))
     #[arg(long)]
     max_xbound_steps: Option<usize>,
-    /// Maximum model turns allowed per Falsifier evaluation (overrides .kantei.toml [budgets]; default: 14)
+    /// Maximum evidence turns per Falsifier before the final answer (overrides .kantei.toml [budgets]; default: 14)
     #[arg(long)]
     max_falsifier_steps: Option<usize>,
     /// Target wall-clock budget in seconds for the post-preflight review pipeline (minimum 30; overrides .kantei.toml [budgets].timeout_secs and sets the default static-gate budget when [budgets].static_gates_timeout_secs is unset; default: 420)

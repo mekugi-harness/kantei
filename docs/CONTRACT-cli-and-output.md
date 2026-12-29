@@ -146,6 +146,13 @@ Check `diagnostic.status` and the process exit code together.
   executable repro, the next review stops before inference. On
   `circuit_breaker`, stop automatic edits and reassess the evidence.
 - `--format <json|markdown>`: Output format (default: `json`).
+- `--max-critic-steps`, `--max-xbound-steps`, `--max-falsifier-steps`:
+  Limit evidence turns per reviewer. Each falsifier gets 14 by default.
+  The CLI treats zero as one turn. `.kantei.toml` rejects zero.
+  One turn can batch multiple lookups. The reviewer can answer after
+  the last lookup. If a falsifier requests another lookup instead,
+  Kantei denies it and reports `incomplete` even if a final extraction
+  recovers JSON. All turns share the review deadline.
 - `--repro-timeout <seconds>`: Budget per differential attempt, shared
   by checkout, head and base (default 90, minimum 10). For cold builds,
   increase this and the overall `--timeout-secs` budget. Process shutdown

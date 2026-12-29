@@ -29,6 +29,9 @@ export async function runOpenAIBackend(
   setTracingDisabled(true);
   const { client, getTurnState } = createClient(config, start.cache_key);
   const session = new MemorySession();
+  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
+  const maxSteps = Math.max(1, start.max_steps);
+  const finalPrompt: AgentInputItem = { type: 'message', role: 'user', content: start.final_prompt };
   let calls = 0;
   let step = 0;
   let budgetExhausted = false;
@@ -40,6 +43,8 @@ export async function runOpenAIBackend(
     parameters: z.object({ code: z.string() }),
     errorFunction: (_context, error) => ctx.sanitize(error instanceof Error ? error.message : error),
     execute: async ({ code }) => {
+      // The reserved answer turn may consume the last lookup, not run another.
+      if (!allowTools || step > maxSteps) return start.final_prompt;
       return executeJavaScript(
         code,
         start.tools.map(t => t.name),
@@ -86,6 +91,9 @@ export async function runOpenAIBackend(
         signal: ctx.signal,
         callModelInputFilter: async ({ modelData }) => {
           step++;
+          if (withTools && step > maxSteps) {
+            return { ...modelData, input: [...modelData.input, finalPrompt] };
+          }
           return modelData;
         },
       });
@@ -111,13 +119,12 @@ export async function runOpenAIBackend(
       budgetExhausted = true;
       await session.clearSession();
       await session.addItems(error.state.history);
-      return generate([{ type: 'message', role: 'user', content: start.final_prompt }], false, 1);
+      return generate([finalPrompt], false, 1);
     }
   }
 
   const initial: AgentInputItem[] = [{ type: 'message', role: 'user', content: start.user_input }];
-  const allowTools = (start.allow_tool_calls ?? true) && start.tools.length > 0;
-  const text = await generate(initial, allowTools, Math.max(1, start.max_steps));
+  const text = await generate(initial, allowTools, allowTools ? maxSteps + 1 : maxSteps);
   const turnState = getTurnState();
   return {
     text,
