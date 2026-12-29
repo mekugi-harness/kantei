@@ -395,6 +395,11 @@ input volume and the overall hit rate is unknown. Such stage rows omit
 both cache fields. An explicit zero is a measured miss. Checkpoint reuse
 is a separate diagnostic and does not consume model tokens.
 
+For a nonempty diff with no production shards, the advisory critic
+must complete or the verdict is `incomplete` (exit 3). Only that critic
+reviews test hunks. A complete cached review counts. Advisory findings
+remain non-blocking.
+
 ## 4. Finding & Proof Invariants
 
 - **No proof, no block:** Any finding lacking a verified `repro_test`, a verified `static_gate` failure (deterministic executable check in an isolated `head_sha` worktree/container, which also satisfies `--verify-repro always`), or a concrete `reachability_trace` is forbidden from appearing in `blocking_findings`.

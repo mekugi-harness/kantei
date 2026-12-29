@@ -235,7 +235,6 @@ pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bo
 }
 
 /// Computes the final verdict from fail-closed stage error state and blocking findings.
-/// Fail-open advisory diagnostics do not flip had_stage_error.
 pub fn resolve_verdict(had_stage_error: bool, blocking_count: usize) -> Verdict {
     if had_stage_error {
         Verdict::Incomplete
@@ -1304,7 +1303,7 @@ impl AuxiliaryStages {
         plan: StagePromptPlan,
         max_steps: usize,
         enable_code_mode: bool,
-    ) -> Result<Option<(T, bool)>> {
+    ) -> Result<Option<(T, StageDiagnostic)>> {
         let mut cfg = StageConfig {
             stage: stage.into(),
             auth: self.auth,
@@ -1320,7 +1319,10 @@ impl AuxiliaryStages {
         if let Some(text) = self.checkpoints.get(&key)
             && let Ok(parsed) = serde_json::from_str(&text)
         {
-            return Ok(Some((parsed, true)));
+            return Ok(Some((
+                parsed,
+                StageDiagnostic::new(stage, "ok", "reused from stage cache"),
+            )));
         }
         // A checkpoint hit, early error or provider without a routing
         // hint closes the channel. Never reserve a slot while waiting.
@@ -1345,10 +1347,9 @@ impl AuxiliaryStages {
             plan.cache_key,
         )
         .await
-        .context("stage error (fail-open)")?;
+        .context("stage error")?;
         let text = extract_json_object(&output.text);
-        let value: serde_json::Value =
-            serde_json::from_str(text).context("invalid JSON (fail-open)")?;
+        let value: serde_json::Value = serde_json::from_str(text).context("invalid JSON")?;
         // Accept partial advisory results for this run as before, but do
         // not turn a missing channel into a cached clean bill of health.
         let complete = stage != "advisory_critic"
@@ -1359,23 +1360,26 @@ impl AuxiliaryStages {
             ]
             .iter()
             .all(|&channel| value[channel].is_array());
-        let parsed = serde_json::from_value(value).context("invalid JSON (fail-open)")?;
-        if complete && !output.budget_exhausted {
+        let parsed = serde_json::from_value(value).context("invalid JSON")?;
+        let diagnostic = if output.budget_exhausted {
+            StageDiagnostic::new(stage, "error", "step budget exhausted")
+        } else if !complete {
+            StageDiagnostic::new(stage, "error", "incomplete advisory channels")
+        } else {
             self.checkpoints.put(&key, stage, text);
-        }
-        Ok(Some((parsed, false)))
+            StageDiagnostic::new(stage, "ok", "")
+        };
+        Ok(Some((parsed, diagnostic)))
     }
 }
 
 async fn finish_auxiliary<T: Default>(
     deadline: tokio::time::Instant,
     stage: &str,
-    task: tokio::task::JoinHandle<Result<Option<(T, bool)>>>,
+    task: tokio::task::JoinHandle<Result<Option<(T, StageDiagnostic)>>>,
 ) -> (T, StageDiagnostic) {
     let result = match finish_by(deadline, task).await {
-        Ok(joined) => joined
-            .context("task join error (fail-open)")
-            .and_then(|r| r),
+        Ok(joined) => joined.context("task join error").and_then(|r| r),
         Err(_) => {
             let name = if stage == "advisory_critic" {
                 "advisory"
@@ -1387,20 +1391,13 @@ async fn finish_auxiliary<T: Default>(
                 StageDiagnostic::new(
                     stage,
                     "skipped",
-                    format!("{name} stage did not finish before deadline (fail-open)"),
+                    format!("{name} stage did not finish before deadline"),
                 ),
             );
         }
     };
     let diagnostic = match result {
-        Ok(Some((value, reused))) => {
-            let msg = if reused {
-                "reused from stage cache"
-            } else {
-                ""
-            };
-            return (value, StageDiagnostic::new(stage, "ok", msg));
-        }
+        Ok(Some(outcome)) => return outcome,
         Ok(None) => {
             StageDiagnostic::new(stage, "skipped", "skipped: insufficient remaining deadline")
         }
@@ -2349,7 +2346,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             let model = model.clone();
             async move {
                 let ctx = Arc::clone(&auxiliary.read_ctx);
-                let Some((parsed, reused)) = auxiliary
+                let Some((parsed, diagnostic)) = auxiliary
                     .run::<AdvisoryCriticResponse>("advisory_critic", model, advisory_plan, 6, true)
                     .await?
                 else {
@@ -2378,14 +2375,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                             file_exists,
                         ),
                     },
-                    reused,
+                    diagnostic,
                 )))
             }
         };
         let auditor_fut = {
             let model = auditor_model.clone();
             async move {
-                let Some((parsed, reused)) = auxiliary
+                let Some((parsed, diagnostic)) = auxiliary
                     .run::<AuditorResponse>("subtractive_auditor", model, auditor_plan, 2, false)
                     .await?
                 else {
@@ -2405,7 +2402,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                         estimated_loc_saved: b.estimated_loc_saved,
                     })
                     .collect::<Vec<_>>();
-                Ok(Some((candidates, reused)))
+                Ok(Some((candidates, diagnostic)))
             }
         };
 
@@ -3178,7 +3175,9 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             ),
         };
 
-    if approach_fatal {
+    // With no production shards, only the advisory critic reviews test
+    // hunks. A successful audit or preflight cannot substitute for it.
+    if approach_fatal || (shards_total == 0 && adv_diag.status != "ok") {
         had_stage_error = true;
     }
     stage_diagnostics.extend([adv_diag, aud_diag]);

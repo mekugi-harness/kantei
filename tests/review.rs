@@ -904,6 +904,56 @@ printf '{"type":"result","text":"{\\"candidates\\":[],\\"bloat_candidates\\":[],
 }
 
 #[test]
+fn test_only_diff_needs_a_completed_advisory_review() {
+    let repo = fixture(20);
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[("one.test.ts", "const TEST_ONLY_EXPECTATION = 8;\n")],
+    );
+    run_git(dir, &["commit", "-am", "change test only"]);
+    fs::write(
+        dir.join("bun"),
+        r#"#!/bin/sh
+IFS= read -r request
+case "$request" in
+  *Advisory\ Critic*) reply=advisory;;
+  *) reply=audit;;
+esac
+if test -f "$HOME/$reply"; then
+  cat "$HOME/$reply"
+else
+  echo '{"type":"error","message":"HTTP 403 Forbidden"}'
+  exit 1
+fi
+"#,
+    )
+    .unwrap();
+
+    let failed = review(&repo, &[], 3);
+    assert_eq!(failed["verdict"], "incomplete");
+    assert_eq!(failed["coverage"]["shards_total"], 0);
+    assert_eq!(failed["usage"]["interrupted_calls"], 2);
+
+    // An auditor never sees the test hunks.
+    let reply = |name: &str, text: &str| {
+        let msg = serde_json::json!({"type":"result", "text":text, "tool_calls":0});
+        fs::write(dir.join(name), format!("{msg}\n")).unwrap();
+    };
+    reply("audit", r#"{"bloat_candidates":[]}"#);
+    assert_eq!(review(&repo, &[], 3)["usage"]["interrupted_calls"], 1);
+
+    reply("advisory", "{}");
+    assert_eq!(review(&repo, &[], 3)["verdict"], "incomplete");
+    reply(
+        "advisory",
+        r#"{"doc_and_wording_findings":[],"perf_findings":[],"test_quality_findings":[]}"#,
+    );
+    assert_eq!(review(&repo, &[], 0)["verdict"], "clean");
+    assert_eq!(review(&repo, &[], 0)["usage"]["stage_calls"], 0);
+}
+
+#[test]
 fn invalid_advisory_reply_keeps_the_completed_audit() {
     let repo = fixture(20);
     fs::write(repo.path().join("bun"), r#"#!/bin/sh
