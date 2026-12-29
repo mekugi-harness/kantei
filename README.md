@@ -86,8 +86,8 @@ kantei doctor
 # Run against the default base..HEAD range with the configured backend
 kantei run --format markdown
 
-# Target an explicit range, persist round-to-round decisions, or overlay SCIP indices
-kantei run --base origin/main --head HEAD --decision-log .kantei-decisions.json --format json
+# Target an explicit range or overlay SCIP indices
+kantei run --base origin/main --head HEAD --format json
 kantei run --scip index.scip --format markdown
 ```
 
@@ -108,12 +108,39 @@ export drops active tickets even if no existing behavior changed:
 kantei run --base HEAD^ --head HEAD --pr-context handoff.md --format markdown
 ```
 
+### Follow-up reviews
+
+Reuse one decision log per change, keeping the base fixed. Store the log
+and [single-test CI results](docs/CONTRACT-cli-and-output.md#external-regression-evidence)
+outside the repository so they cannot enter a working-tree review.
+Kantei checks that the named test failed before the fix and passed
+afterward on the expected revisions, without changing the test file.
+It never executes the commands in the results or assumes a fix is correct.
+
+```bash
+# First review
+state=$(mktemp -d)
+base=$(git rev-parse origin/main)
+kantei run --base "$base" --decision-log "$state/decisions.json"
+
+# After the fix, save the paired CI results in $state/verification.json
+kantei run --base "$base" --decision-log "$state/decisions.json" \
+  --evidence "$state/verification.json" --verify-repro never
+```
+
+If a fix expands production code by more than 15% of the previous
+round's additions (at least 20 lines) without a repro for each blocker,
+Kantei still reviews it. On `redesign_required`, read the findings and
+stop automatic fixes. Reassess the root cause and simpler alternatives.
+Repeated reports on the same file without repros for three consecutive
+rounds still stop the next review before inference (`circuit_breaker`).
+
 ### Exit Codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | Clean review, successful plan or evidence, or passing host checks |
-| `1` | `blocking` or `circuit_breaker` verdict (or `kantei doctor` failed) |
+| `1` | `blocking`, `redesign_required`, `circuit_breaker` or failed doctor |
 | `2` | Configuration or preflight error |
 | `3` | `incomplete` verdict or runtime/infra error (fail-closed) |
 

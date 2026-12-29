@@ -45,7 +45,11 @@ The Approach Challenger must cost **0 tokens and 0 LLM calls** on ordinary PRs. 
 
 - `--approach`: Force-enables the Approach Challenger regardless of structural gate thresholds. If the stage encounters an infra/budget/schema error under `--approach`, `kantei` fail-closes to `Incomplete` (exit `3`).
 - `--no-approach`: Unconditionally disables the pipeline (0 tokens).
-- Default (neither flag): Controlled strictly by the deterministic gate below; infra/budget errors degrade gracefully to `approach_status: "skipped_error"` in the decision log without failing the overall run.
+- Default (neither flag): The gate below determines whether to run.
+  Unverified growth between rounds also triggers assessment, even if
+  the full patch shrinks. The challenger is normally advisory. For
+  [growth reviews](CONTRACT-cli-and-output.md#4-finding--proof-invariants),
+  at least the auditor or challenger must finish.
 
 ### 2.2 Pre-Gate Exclusions (Short-Circuit to 0 Tokens)
 
@@ -55,7 +59,9 @@ Before computing structural signals, the Rust core strips non-production noise f
 - Lockfiles, vendored/generated assets, snapshots, docs (`*.md`), and pure formatting/config changes.
 - Pure file moves/renames with zero content edits (`R100` / 100% similarity only; edited renames keep their added/deleted hunks).
 
-If `prod_added_loc == 0` after stripping, or if `prod_net_loc < 0` with zero Signal 3 hits, the gate immediately returns `triggered: false`.
+Outside growth reviews or a forced run, the gate skips changes with
+no production additions or with negative net production growth and no
+Signal 3 hits.
 
 ### 2.3 Structural Activation Signals
 

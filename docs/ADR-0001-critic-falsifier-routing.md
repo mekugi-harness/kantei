@@ -94,36 +94,34 @@ Borrowing the runaway-guard pattern from `codex-setup-ab/runaway-guard.ts` (`max
 
 ## 5. Round-to-Round Decision-Log Schema (`--decision-log`)
 
-To eliminate multi-push self-contradiction and feed the spiral circuit breaker, `--decision-log <path>` persists a deterministic JSON file (`kantei.decision-log.v1`):
+Reuse one `kantei.decision-log.v1` file per change. `rounds` counts
+recorded reviews. The latest review pins enable a follow-up to use
+[external regression evidence](CONTRACT-cli-and-output.md#external-regression-evidence).
+For example, after a first review with one trace-backed finding:
 
 ```json
 {
-  "schema_version": "1.0",
-  "repo": "/path/to/repo",
-  "target_ref": "pr/80",
-  "rounds": [
+  "schema_version": "kantei.decision-log.v1",
+  "rounds": 1,
+  "baseline_prod_loc_added": 100,
+  "last_verdict": "blocking",
+  "last_blocking_count": 1,
+  "last_review": {
+    "base_sha": "0000000000000000000000000000000000000000",
+    "head_sha": "1111111111111111111111111111111111111111",
+    "prod_lines_added": 100,
+    "prod_net_loc_delta": 40
+  },
+  "entries": [
     {
       "round": 1,
-      "timestamp": "2026-11-27T07:00:00Z",
-      "base_sha": "abc1234",
-      "head_sha": "def5678",
-      "verdict": "blocking",
-      "prod_net_loc_delta": 142,
-      "files_with_edge_case_findings": ["codex-rs/shell-guard/src/rewriter.rs"]
-    }
-  ],
-  "decisions": [
-    {
-      "decision_id": "D-001",
-      "round": 1,
-      "head_sha": "def5678",
-      "file": "codex-rs/shell-guard/src/rewriter.rs",
-      "symbol": "rewrite_heredoc",
-      "channel": "local_control_flow",
-      "summary": "Reject synthetic multi-line escaped heredoc delimiter edge case",
-      "outcome": "accepted_tradeoff",
-      "rationale": "Out of scope for shell-guard fast-path; falls back to full confirmation prompt.",
-      "fingerprint": "sha256:..."
+      "finding_id": "F-001",
+      "file": "src/items.rs",
+      "summary": "Export drops empty items",
+      "outcome": "reported",
+      "had_repro": false,
+      "prod_loc_added": 100,
+      "recorded_at": "2026-11-27T00:00:00Z"
     }
   ]
 }
@@ -137,10 +135,10 @@ To eliminate multi-push self-contradiction and feed the spiral circuit breaker, 
 3. **Circuit-breaker accounting:** Count distinct rounds per file without
    an executable repro. Three rounds marked `fixed` anywhere in the log
    or a `reported` entry in each of the last three rounds stops the next
-   review before inference. A gap resets the report streak. The growth
-   guard also stops review when added production lines grow by more
-   than 15% from a baseline of at least 20 and the previous round
-   had a blocker but no executable repro.
+   review before inference. A gap resets the report streak. The
+   [growth guard](CONTRACT-cli-and-output.md#4-finding--proof-invariants)
+   instead pauses automatic fixes after review. Only the specific
+   finding with matching evidence gains a repro.
 
 ## 6. Recommended v0.1 Default Routing Profile & Offline Calibration Plan
 

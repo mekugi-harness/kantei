@@ -6,6 +6,7 @@ pub enum Verdict {
     Clean,
     Blocking,
     CircuitBreaker,
+    RedesignRequired,
     Incomplete,
 }
 
@@ -44,6 +45,21 @@ pub struct DiffMetrics {
     pub branch_delta: isize,
     pub circuit_breaker_triggered: bool,
     pub circuit_breaker_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_finding_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_change: Option<RoundChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundChange {
+    pub prior_prod_lines_added: usize,
+    pub prod_net_loc_delta: Option<isize>,
+    pub replacement_lines: Option<usize>,
+    pub rewritten_files: Vec<String>,
+    pub repeated_rewrites: Vec<String>,
+    pub unverified_blockers: usize,
+    pub redesign_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,12 +424,36 @@ pub struct ReviewReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionEntry {
     pub round: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_repro: Option<ExternalRepro>,
     pub file: String,
     pub summary: String,
     pub outcome: String, // "reported" | "fixed" | "accepted_tradeoff" | "intentional_scope" | "dismissed_fp" | "superseded"
     pub had_repro: bool,
     pub prod_loc_added: usize,
     pub recorded_at: String,
+}
+
+/// Local audit links only. Commands and raw test output are not retained.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalRepro {
+    pub test_id: String,
+    pub before_sha: String,
+    pub after_sha: String,
+    pub before_run_id: String,
+    pub after_run_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastReview {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub prod_lines_added: usize,
+    pub prod_net_loc_delta: isize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +465,8 @@ pub struct DecisionLog {
     pub last_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_blocking_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review: Option<LastReview>,
     pub entries: Vec<DecisionEntry>,
 }
 
@@ -436,6 +478,7 @@ impl Default for DecisionLog {
             baseline_prod_loc_added: None,
             last_verdict: None,
             last_blocking_count: None,
+            last_review: None,
             entries: Vec::new(),
         }
     }

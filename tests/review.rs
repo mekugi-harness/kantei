@@ -3,7 +3,7 @@
 mod common;
 
 use common::{TempRepo, run_git, write_files};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -61,8 +61,8 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
 
 fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
     let dir = repo.path();
-    Command::new(env!("CARGO_BIN_EXE_kantei"))
-        .current_dir(dir)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kantei"));
+    cmd.current_dir(dir)
         .env_clear()
         .env(
             "PATH",
@@ -74,21 +74,14 @@ fn invoke(repo: &TempRepo, args: &[&str]) -> std::process::Output {
         .env("OPENAI_API_KEY", "test")
         .env("ANTHROPIC_AUTH_TOKEN", "ambient-token")
         .env("ANTHROPIC_API_KEY", "ambient-key")
-        .args([
-            "run",
-            "--base",
-            "HEAD^",
-            "--head",
-            "HEAD",
-            "--format",
-            "json",
-            "--base-url",
-            "http://127.0.0.1:1",
-        ])
-        .args((!args.contains(&"--approach")).then_some("--no-approach"))
-        .args(args)
-        .output()
-        .unwrap()
+        .args(["run", "--head", "HEAD", "--base-url", "http://127.0.0.1:1"]);
+    if !args.contains(&"--base") {
+        cmd.args(["--base", "HEAD^"]);
+    }
+    if !args.contains(&"--approach") && !args.contains(&"--decision-log") {
+        cmd.arg("--no-approach");
+    }
+    cmd.args(args).output().unwrap()
 }
 
 fn review(repo: &TempRepo, args: &[&str], exit: i32) -> Value {
@@ -717,12 +710,12 @@ printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":
     assert_eq!(roles, ["s0", "s1", "s2", "s3", "s4", "xbound"]);
 }
 
-#[test]
-fn sparse_falsifier_responses_keep_their_verdicts() {
+fn candidate_fixture() -> TempRepo {
     let repo = fixture(20);
     let dir = repo.path();
     fs::write(dir.join("bun"), r#"#!/bin/sh
 IFS= read -r request
+printf '%s\n' "$request" > "$HOME/request-$$"
 case "$request" in
   *Candidate\ \#0:*) cat "$HOME/decision"; exit;;
   *ACTIVE\ STAGE:\ BLOCKING*)
@@ -730,11 +723,27 @@ case "$request" in
   *) printf '%s\n' '{"type":"result","text":"{\"candidates\":[],\"bloat_candidates\":[]}","tool_calls":0}';;
 esac
 "#).unwrap();
-    let decide = |response: Value, args: &[&str], exit| {
-        let event = serde_json::json!({"type":"result","text":response.to_string(),"tool_calls":0});
-        fs::write(dir.join("decision"), format!("{event}\n")).unwrap();
-        review(&repo, args, exit)
-    };
+    repo
+}
+
+fn decide(repo: &TempRepo, response: Value, args: &[&str], exit: i32) -> Value {
+    let event = json!({"type":"result","text":response.to_string(),"tool_calls":0});
+    fs::write(repo.path().join("decision"), format!("{event}\n")).unwrap();
+    review(repo, args, exit)
+}
+
+fn trace_proof() -> Value {
+    json!({
+        "decision":"survived", "proof_type":"reachability_trace", "test_patch":null,
+        "rejection_reason":null, "repro_infeasible_reason":"cross_runtime_boundary",
+        "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
+    })
+}
+
+#[test]
+fn sparse_falsifier_responses_keep_their_verdicts() {
+    let repo = candidate_fixture();
+    let decide = |response, args: &[&str], exit| decide(&repo, response, args, exit);
     let rejection = decide(
         serde_json::json!({
             "decision":"rejected", "notes":null, "proof_type":null, "evidence":null,
@@ -748,15 +757,7 @@ esac
         "intentional_pr_scope"
     );
 
-    let trace = decide(
-        serde_json::json!({
-            "decision":"survived", "proof_type":"reachability_trace", "test_patch":null,
-            "rejection_reason":null, "repro_infeasible_reason":"cross_runtime_boundary",
-            "evidence":"driver.rs:2 (main) -> one.rs:1 (total) -> failing_state: wrong result"
-        }),
-        &[],
-        1,
-    );
+    let trace = decide(trace_proof(), &[], 1);
     assert_eq!(
         trace["blocking_findings"][0]["proof"]["type"],
         "reachability_trace"
@@ -788,6 +789,384 @@ esac
             .unwrap()
             .contains("test_patch")
     );
+}
+
+#[test]
+fn growth_uses_adjacent_rounds_and_counts_same_file_rewrites_separately() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let replace = |file: &str, prefix: &str, count: usize| {
+        let body = (0..count)
+            .map(|n| format!("pub const {prefix}_{n}: u32 = {n};\n"))
+            .collect::<String>();
+        write_files(dir, &[(file, &body)]);
+        run_git(dir, &["commit", "-am", prefix]);
+    };
+    let first_body = format!("pub fn total() -> u32 {{ 1 }}\n{}", "// first\n".repeat(19));
+    write_files(dir, &[("one.rs", &first_body)]);
+    run_git(dir, &["commit", "-am", "first"]);
+    let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let args = ["--base", base, "--decision-log", "log"];
+    // Gross additions grow by 115%, net by exactly 15%. Neither replacing
+    // 20 lines nor reaching (not exceeding) the limit should pause fixes.
+    replace("two.rs", "SECOND", 23);
+    let second = review(&repo, &args, 1);
+    let delta = &second["diff_metrics"]["round_change"];
+    assert_eq!(delta["prior_prod_lines_added"], 20);
+    assert_eq!(delta["prod_net_loc_delta"], 3);
+    assert_eq!(delta["replacement_lines"], 20);
+    assert_eq!(delta["redesign_required"], false);
+    assert_eq!(second["verdict"], "blocking");
+
+    // +6 is over 15% of the first +20, but not of the preceding +43.
+    replace("two.rs", "THIRD", 29);
+    let third = review(&repo, &args, 1);
+    let delta = &third["diff_metrics"]["round_change"];
+    assert_eq!(delta["prior_prod_lines_added"], 43);
+    assert_eq!(delta["prod_net_loc_delta"], 6);
+    assert_eq!(delta["replacement_lines"], 23);
+    assert_eq!(delta["repeated_rewrites"], json!(["two.rs"]));
+    assert_eq!(third["verdict"], "blocking");
+}
+
+#[test]
+fn growth_after_a_clean_round_does_not_pause_fixes() {
+    let repo = fixture(20);
+    let first = review(&repo, &["--decision-log", "log"], 0);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    write_files(repo.path(), &[("two.rs", &"// added\n".repeat(90))]);
+    run_git(repo.path(), &["commit", "-am", "expand"]);
+    let report = review(&repo, &["--base", base, "--decision-log", "log"], 0);
+    let change = &report["diff_metrics"]["round_change"];
+    assert_eq!(change["prod_net_loc_delta"], 70);
+    assert_eq!(change["unverified_blockers"], 0);
+    assert_eq!(change["redesign_required"], false);
+}
+
+fn pair(red: &str, green: &str) -> Value {
+    let run = |sha: &str, id: &str, code: i32, outcome: &str| {
+        json!({
+            "test_id":"total_returns_one", "command":"touch should-not-run",
+            "run_id":id, "head_sha":sha, "clean_revision":true, "tests_run":1,
+            "exit_code":code, "outcome":outcome
+        })
+    };
+    json!({
+        "schema_version":"kantei.verification.v1", "round":1,
+        "pairs":[{"finding_id":"F-001","test_path":"one.test.ts",
+                  "before":run(red,"run-red",1,"failed"),
+                  "after":run(green,"run-green",0,"passed")}]
+    })
+}
+
+#[test]
+fn private_review_inputs_cannot_enter_the_reviewed_snapshots() {
+    let repo = fixture(2);
+    let dir = repo.path();
+    let log = r#"{"schema_version":"kantei.decision-log.v1","rounds":0,"entries":[]}"#;
+    write_files(
+        dir,
+        &[("private/log", log), ("receipt", "not for inference")],
+    );
+
+    for (args, flag) in [
+        (
+            vec!["--working-tree", "--decision-log", "private/log"],
+            "--decision-log",
+        ),
+        (
+            vec![
+                "--working-tree",
+                "--decision-log",
+                "new",
+                "--evidence",
+                "receipt",
+            ],
+            "--evidence",
+        ),
+    ] {
+        let out = invoke(&repo, &args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("{flag} is in the review")));
+    }
+    // Even an unchanged file can be read by the reviewer's lookup tools.
+    run_git(dir, &["add", "private/log"]);
+    run_git(dir, &["commit", "-m", "accidentally tracked log"]);
+    run_git(dir, &["commit", "--allow-empty", "-m", "unchanged log"]);
+    let tracked = invoke(
+        &repo,
+        &["--repo", "private", "--decision-log", "private/log"],
+    );
+    assert_eq!(tracked.status.code(), Some(2), "{tracked:?}");
+    assert_eq!(fs::read_to_string(dir.join("private/log")).unwrap(), log);
+    assert!(
+        !fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("request-"))
+    );
+}
+
+#[test]
+fn unverified_expansion_still_runs_both_assessments_and_keeps_new_blockers() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(
+        dir,
+        &[(
+            ".kantei.toml",
+            r#"
+[[static_gates.checks]]
+name = "missing file"
+command = "test -f fix.rs"
+blocking = true
+"#,
+        )],
+    );
+    run_git(dir, &["commit", "-a", "--amend", "--no-edit"]);
+    let first = decide(
+        &repo,
+        trace_proof(),
+        &[
+            "--decision-log",
+            "log",
+            "--static-gates",
+            "--sandbox",
+            "worktree",
+        ],
+        1,
+    );
+    assert_eq!(
+        first["blocking_findings"][0]["proof"]["type"],
+        "static_gate"
+    );
+    assert_eq!(first["blocking_findings"][1]["summary"], "wrong result");
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let old = first["target"]["head_sha"].as_str().unwrap();
+    write_files(dir, &[("fix.rs", &"// expanded\n".repeat(20))]);
+    run_git(dir, &["add", "fix.rs"]);
+    run_git(dir, &["commit", "-m", "expand"]);
+    let receipt = pair(old, &run_git(dir, &["rev-parse", "HEAD"]));
+    fs::write(dir.join("proof"), receipt.to_string()).unwrap();
+
+    // Proof for the static gate must not cover the other blocker.
+    let log = fs::read(dir.join("log")).unwrap();
+    let args = [
+        "--base",
+        base,
+        "--decision-log",
+        "log",
+        "--evidence",
+        "proof",
+    ];
+    let report = review(&repo, &args, 1);
+    assert_eq!(report["verdict"], "redesign_required");
+    assert_eq!(
+        report["diff_metrics"]["round_change"]["unverified_blockers"],
+        1
+    );
+    assert_eq!(report["blocking_findings"][0]["summary"], "wrong result");
+    assert_eq!(report["coverage"]["shards_completed"], 1);
+    assert_eq!(
+        report["approach_meta"]["gate"]["reasons"],
+        json!(["unverified_growth"])
+    );
+    let (mut auditor, mut challenger) = (false, false);
+    for file in fs::read_dir(dir).unwrap().flatten() {
+        if file.file_name().to_string_lossy().starts_with("request-") {
+            let request: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+            let prompt = request["user_input"].as_str().unwrap();
+            assert!(!prompt.contains("run-green") && !prompt.contains("should-not-run"));
+            // Read the metrics object independently of surrounding text
+            // and layout. The auditor shares a schema catalog but has no tools.
+            let Some((prefix, _)) = prompt.split_once("\"unverified_blockers\"") else {
+                continue;
+            };
+            let start = prefix.rfind('{').unwrap();
+            let mut objects =
+                serde_json::Deserializer::from_str(&prompt[start..]).into_iter::<Value>();
+            let growth = objects.next().unwrap().unwrap();
+            assert_eq!(growth["prod_net_loc_delta"], 20);
+            assert_eq!(growth["unverified_blockers"], 1);
+            auditor |=
+                prompt.contains("\"bloat_candidates\"") && request["allow_tool_calls"] == false;
+            challenger |= prompt.contains("\"proposed_alternative\"");
+        }
+    }
+    assert!(auditor && challenger);
+
+    // An interrupted review must not consume this proof or advance the log.
+    fs::write(dir.join("log"), &log).unwrap();
+    let invalid = json!({"decision":"survived","proof_type":"repro_test"});
+    let mut disabled = args.to_vec();
+    disabled.extend(["--no-approach", "--no-cache"]);
+    let incomplete = decide(&repo, invalid, &disabled, 3);
+    assert_eq!(incomplete["verdict"], "incomplete");
+    assert_eq!(incomplete["approach_meta"]["status"], "disabled");
+    assert_eq!(fs::read(dir.join("log")).unwrap(), log);
+}
+
+#[test]
+fn legacy_growth_is_labeled_and_reviewed_even_without_a_new_blocker() {
+    let repo = fixture(20);
+    let log = json!({"schema_version":"kantei.decision-log.v1","rounds":1,
+        "baseline_prod_loc_added":20,"last_verdict":"blocking","entries":[]});
+    fs::write(repo.path().join("log"), log.to_string()).unwrap();
+    let out = invoke(&repo, &["--decision-log", "log", "--format", "markdown"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("verdict: RedesignRequired"));
+    assert!(md.contains("net unavailable"));
+    assert!(md.contains("Stop automatic fixes"));
+    assert!(md.contains("1/1 shards"));
+}
+
+#[test]
+fn rolling_back_the_entire_diff_records_the_resolved_round() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    write_files(dir, &[("one.rs", "pub fn total() -> u32 { 2 }\n")]);
+    run_git(dir, &["commit", "-am", "bug"]);
+    let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let old = first["target"]["head_sha"].as_str().unwrap();
+    run_git(dir, &["revert", "--no-edit", "HEAD"]);
+    let green = run_git(dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("proof"), pair(old, &green).to_string()).unwrap();
+    let report = review(
+        &repo,
+        &[
+            "--base",
+            base,
+            "--decision-log",
+            "log",
+            "--evidence",
+            "proof",
+        ],
+        0,
+    );
+    assert_eq!(report["usage"]["stage_calls"], 0);
+    let saved: Value = serde_json::from_slice(&fs::read(dir.join("log")).unwrap()).unwrap();
+    assert_eq!(saved["rounds"], 2);
+    assert_eq!(saved["last_verdict"], "clean");
+    assert_eq!(saved["entries"][0]["had_repro"], true);
+}
+
+#[test]
+fn changing_the_regression_case_is_not_evidence_of_a_fix() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let test = "checks/total.case";
+    write_files(dir, &[(test, "expect 1\n")]);
+    run_git(dir, &["add", test]);
+    run_git(dir, &["commit", "--amend", "--no-edit"]);
+    let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let old = first["target"]["head_sha"].as_str().unwrap();
+    let log = fs::read(dir.join("log")).unwrap();
+    write_files(dir, &[(test, "expect 20\n")]);
+    run_git(dir, &["commit", "-am", "weaken the assertion"]);
+    let mut receipt = pair(old, &run_git(dir, &["rev-parse", "HEAD"]));
+    receipt["pairs"][0]["test_path"] = json!(test);
+    fs::write(dir.join("proof"), receipt.to_string()).unwrap();
+    let out = invoke(
+        &repo,
+        &[
+            "--base",
+            base,
+            "--decision-log",
+            "log",
+            "--evidence",
+            "proof",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("test_path"));
+    assert_eq!(fs::read(dir.join("log")).unwrap(), log);
+}
+
+#[test]
+fn external_repros_are_pinned_to_the_finding_test_and_both_revisions() {
+    let repo = candidate_fixture();
+    let dir = repo.path();
+    let first = decide(&repo, trace_proof(), &["--decision-log", "log"], 1);
+    let base = first["target"]["base_sha"].as_str().unwrap();
+    let old = first["target"]["head_sha"].as_str().unwrap();
+    let original = fs::read(dir.join("log")).unwrap();
+
+    let test = "src/test/java/ParserTest.java";
+    write_files(dir, &[(test, "class ParserTest { }\n")]);
+    run_git(dir, &["add", test]);
+    run_git(dir, &["commit", "-m", "regression"]);
+    let red = run_git(dir, &["rev-parse", "HEAD"]);
+    write_files(dir, &[("fix.rs", &"// new production line\n".repeat(20))]);
+    run_git(dir, &["add", "fix.rs"]);
+    run_git(dir, &["commit", "-m", "fix"]);
+    let green = run_git(dir, &["rev-parse", "HEAD"]);
+    let mut receipt = pair(&red, &green);
+    receipt["pairs"][0]["test_path"] = json!(test);
+    let args = [
+        "--base",
+        base,
+        "--decision-log",
+        "log",
+        "--evidence",
+        "proof",
+        "--verify-repro",
+        "never",
+    ];
+    let reject = |bad: &Value| {
+        fs::write(dir.join("proof"), bad.to_string()).unwrap();
+        let out = invoke(&repo, &args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid --evidence"));
+        assert_eq!(fs::read(dir.join("log")).unwrap(), original);
+    };
+    for (pointer, bad) in [
+        ("/round", json!(2)),
+        ("/pairs/0/finding_id", json!("F-002")),
+        ("/pairs/0/test_path", json!("tests/absent.rs")),
+        ("/pairs/0/test_path", json!("src/test")),
+        ("/pairs/0/test_path", json!("../one.test.ts")),
+        ("/pairs/0/before/head_sha", json!(base)),
+        ("/pairs/0/before/head_sha", json!(old)), // changed test
+        ("/pairs/0/after/head_sha", json!(red)),
+        ("/pairs/0/before/clean_revision", json!(false)),
+        ("/pairs/0/before/exit_code", json!(0)),
+        ("/pairs/0/before/outcome", json!("skipped")),
+        ("/pairs/0/after/exit_code", json!(1)),
+        ("/pairs/0/after/test_id", json!("another_case")),
+        ("/pairs/0/after/command", json!("other runner")),
+        ("/pairs/0/after/tests_run", json!(2)),
+        ("/pairs/0/after/run_id", json!("run-red")),
+    ] {
+        let mut invalid = receipt.clone();
+        *invalid.pointer_mut(pointer).unwrap() = bad;
+        reject(&invalid);
+    }
+    let mut duplicate = receipt.clone();
+    duplicate["pairs"]
+        .as_array_mut()
+        .unwrap()
+        .push(receipt["pairs"][0].clone());
+    reject(&duplicate);
+
+    fs::write(dir.join("proof"), receipt.to_string()).unwrap();
+    let next = review(&repo, &args, 1);
+    assert_eq!(next["verdict"], "blocking"); // a fresh finding still blocks
+    assert_eq!(
+        next["diff_metrics"]["verified_finding_ids"],
+        json!(["F-001"])
+    );
+    assert!(!dir.join("should-not-run").exists());
+    let saved: Value = serde_json::from_slice(&fs::read(dir.join("log")).unwrap()).unwrap();
+    assert_eq!(
+        saved["entries"][0]["external_repro"]["after_run_id"],
+        "run-green"
+    );
+    assert_eq!(saved["entries"][0]["had_repro"], true);
+    assert_eq!(saved["entries"][1]["had_repro"], false);
 }
 
 #[test]

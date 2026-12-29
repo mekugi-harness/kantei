@@ -1021,8 +1021,9 @@ async fn run_approach_inner(
     let stage_timeout_ms = budget.stage_timeout_secs.saturating_mul(1_000);
     let minimum = Duration::from_secs(5);
     let schema_a_str = serde_json::to_string(&stage_a_schema())?;
+    let focus = gate_eval.growth_focus.as_deref().unwrap_or_default();
     let stage_a_input = format!(
-        "Gate Reasons: {:?}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
+        "Gate Reasons: {:?}{focus}\n\nZoom-Out Context Packet (JSON, raw unified diffs intentionally omitted):\n{packet_json}\n\nReturn ONLY a raw JSON object matching this schema:\n{schema_a_str}",
         gate_eval.decision.reasons
     );
     let stage_a_out = {
@@ -1172,6 +1173,8 @@ async fn run_approach_inner(
                 candidates_dropped += 1;
                 dropped_log_entries.push(DecisionEntry {
                     round: round_number,
+                    finding_id: None,
+                    external_repro: None,
                     file: first_file,
                     summary: format!(
                         "Approach candidate dropped: {summary_for_log} ({drop_reason})"

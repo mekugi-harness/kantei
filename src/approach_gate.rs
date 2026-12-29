@@ -35,6 +35,7 @@ pub struct FileGateSummary {
 pub struct GateEvaluation {
     pub decision: ApproachGateDecision,
     pub file_summaries: Vec<FileGateSummary>,
+    pub growth_focus: Option<String>,
 }
 
 // The same production files must feed both gate signals and the bounded
@@ -67,6 +68,7 @@ pub fn evaluate_gate_for_diff(
     files: &[ChangedFile],
     diffs: &git::PinnedDiff,
     generated: &HashSet<String>,
+    growth_focus: Option<String>,
 ) -> GateEvaluation {
     if mode == ApproachMode::ForceOff {
         return GateEvaluation {
@@ -77,6 +79,7 @@ pub fn evaluate_gate_for_diff(
                 metrics: ApproachGateMetrics::default(),
             },
             file_summaries: Vec::new(),
+            growth_focus,
         };
     }
 
@@ -179,6 +182,10 @@ pub fn evaluate_gate_for_diff(
         surface_expansion_files,
     };
 
+    if growth_focus.is_some() {
+        reasons.push("unverified_growth".to_string());
+    }
+
     let triggered = match mode {
         ApproachMode::ForceOff => false,
         ApproachMode::ForceOn => {
@@ -187,6 +194,8 @@ pub fn evaluate_gate_for_diff(
             }
             true
         }
+        // The entire patch may shrink while the latest fix expands.
+        ApproachMode::Auto if growth_focus.is_some() => true,
         ApproachMode::Auto => {
             if prod_added_loc == 0 || (prod_net_loc < 0 && custom_mechanism_hits == 0) {
                 reasons.clear();
@@ -207,6 +216,7 @@ pub fn evaluate_gate_for_diff(
             metrics,
         },
         file_summaries,
+        growth_focus,
     }
 }
 
@@ -488,7 +498,14 @@ mod tests {
                 patch.push_str(&format!("+{line}\n"));
             }
         }
-        evaluate_gate_for_diff(mode, files, &git::PinnedDiff::parse(patch), &generated).decision
+        evaluate_gate_for_diff(
+            mode,
+            files,
+            &git::PinnedDiff::parse(patch),
+            &generated,
+            None,
+        )
+        .decision
     }
 
     fn prod_file(path: &str, status: &str, added: usize, deleted: usize) -> ChangedFile {

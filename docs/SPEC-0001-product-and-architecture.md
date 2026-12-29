@@ -86,8 +86,12 @@ Each stage runs in a fresh context with a narrow, counter-balanced mandate:
 
 6. **Diff-Budget & "Stop Patching" Circuit Breaker**
    - Tracks production net LoC delta (separately from test LoC) and branch/complexity delta across rounds.
-   - Hard cap of **1–2 review/fix rounds**.
-   - **Heuristic/parser spiral circuit breaker:** If a single file accumulates $\ge 3$ edge-case review rounds or $>15\%$ production LoC expansion during review fixes without failing-test repros, halt incremental patching and emit a `redesign_or_scope_check` signal instead of piling on more corner-case guards.
+   - External fixers set their own round limits. Kantei reviews one
+     range per invocation and does not run a fix loop.
+   - **Spiral protection:** Repeated unverified rounds on one file
+     halt review. Unverified expansion instead triggers a root-cause
+     assessment and pauses automatic edits. See the
+     [verdict rules](CONTRACT-cli-and-output.md#4-finding--proof-invariants).
 
 ## 5. Calibration & Evaluation Strategy
 

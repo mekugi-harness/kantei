@@ -18,6 +18,7 @@ mod static_gates;
 mod togi;
 mod types;
 mod ui;
+mod verification;
 mod worktree_pool;
 
 use crate::approach_gate::ApproachMode;
@@ -94,9 +95,12 @@ struct RunArgs {
     /// Task and scope file in JSON or Markdown (blocking critics read up to 4 KiB)
     #[arg(long)]
     pr_context: Option<PathBuf>,
-    /// Path to the JSON decision log persisting prior-round trade-offs and findings
+    /// JSON decision log for this change (keep outside the repository)
     #[arg(long)]
     decision_log: Option<PathBuf>,
+    /// Trusted red/green test results for the preceding round (outside the repo, never executed)
+    #[arg(long, requires = "decision_log")]
+    evidence: Option<PathBuf>,
     /// Output format for the review report
     #[arg(long, value_enum, default_value = "json")]
     format: OutputFormat,
@@ -277,6 +281,7 @@ async fn main() -> ExitCode {
                 diff,
                 pr_context,
                 decision_log,
+                evidence,
                 format,
                 verify_repro,
                 repro_timeout,
@@ -316,6 +321,7 @@ async fn main() -> ExitCode {
                 diff,
                 pr_context_path: pr_context,
                 decision_log_path: decision_log,
+                evidence_path: evidence,
                 repro_timeout: std::time::Duration::from_secs(repro_timeout),
                 verify_repro: match verify_repro {
                     ReproArg::Auto => VerifyReproMode::Auto,
@@ -361,7 +367,9 @@ async fn main() -> ExitCode {
                     }
                     match report.verdict {
                         Verdict::Clean => ExitCode::from(0),
-                        Verdict::Blocking | Verdict::CircuitBreaker => ExitCode::from(1),
+                        Verdict::Blocking | Verdict::CircuitBreaker | Verdict::RedesignRequired => {
+                            ExitCode::from(1)
+                        }
                         Verdict::Incomplete => ExitCode::from(3),
                     }
                 }
@@ -454,6 +462,18 @@ fn render_markdown(r: &ReviewReport) -> String {
         }
     }
     out.push('\n');
+    if !r.diff_metrics.verified_finding_ids.is_empty() {
+        out.push_str(&format!(
+            "- External regression evidence (prior round): {}\n\n",
+            r.diff_metrics.verified_finding_ids.join(", ")
+        ));
+    }
+    if let Some(change) = &r.diff_metrics.round_change {
+        out.push_str(&format!("- {}\n\n", change.summary()));
+        if change.redesign_required {
+            out.push_str("### Redesign required\n\nStop automatic fixes. Growth exceeded 15% without a repro for every prior blocker. Review the root cause and simpler alternatives before editing.\n\n");
+        }
+    }
     if r.diff_metrics.circuit_breaker_triggered {
         out.push_str("### Circuit Breaker Triggered\n\nStop automatic fixes. Reassess the requirement and evidence before another review.\n\n");
         if r.diff_metrics.circuit_breaker_files.is_empty() {
@@ -663,6 +683,8 @@ mod tests {
                 100,
                 vec![DecisionEntry {
                     round,
+                    finding_id: None,
+                    external_repro: None,
                     file: "src/rewriter.rs".to_string(),
                     summary: "edge case".to_string(),
                     outcome: "fixed".to_string(),
@@ -672,11 +694,7 @@ mod tests {
                 }],
             );
         }
-        let metrics = DiffMetrics {
-            prod_lines_added: 130,
-            ..Default::default()
-        };
-        let flagged = decision_log::check_circuit_breaker(&log, &metrics);
+        let flagged = decision_log::check_circuit_breaker(&log);
         assert!(flagged.iter().any(|f| f == "src/rewriter.rs"));
     }
 
@@ -769,9 +787,7 @@ mod tests {
             },
             diff_metrics: DiffMetrics {
                 circuit_breaker_triggered: true,
-                circuit_breaker_files: vec![
-                    "<overall: prod_lines_added grew 24.1% (336 -> 417) without repro>".to_string(),
-                ],
+                circuit_breaker_files: vec!["src/parser.rs".to_string()],
                 ..Default::default()
             },
             blocking_findings: Vec::new(),
@@ -789,7 +805,7 @@ mod tests {
         };
         let md = render_markdown(&report);
         assert!(md.contains("### Circuit Breaker Triggered"), "md={md}");
-        assert!(md.contains("prod_lines_added grew 24.1%"), "md={md}");
+        assert!(md.contains("src/parser.rs"), "md={md}");
         report.diff_metrics.circuit_breaker_triggered = false;
         let md_off = render_markdown(&report);
         assert!(!md_off.contains("### Circuit Breaker Triggered"));
@@ -1212,7 +1228,7 @@ mod tests {
             },
         };
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["schema_version"], "0.11");
+        assert_eq!(json["schema_version"], "1.0");
         assert_eq!(json["routing"]["backend"], "claude");
         assert_eq!(json["routing"]["critic_model"], "opus");
         assert_eq!(json["routing"]["critic_effort"], "high");

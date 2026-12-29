@@ -270,7 +270,9 @@ pub fn default_base_ref(repo: &Path) -> Result<String> {
 
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
-    p.contains("/tests/")
+    p.contains("/test/")
+        || p.starts_with("test/")
+        || p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/__tests__/")
         || p.starts_with("__tests__/")
@@ -297,6 +299,7 @@ pub fn is_test_path(path: &str) -> bool {
         || p.ends_with(".spec.mjs")
         || p.ends_with(".spec.cjs")
         || p.ends_with("_test.py")
+        || (p.ends_with(".py") && p.rsplit('/').next().is_some_and(|s| s.starts_with("test_")))
         || p.starts_with("test_")
 }
 
@@ -424,6 +427,12 @@ fn diff_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 fn diff_stdout(repo: &Path, args: &[&str]) -> Result<String> {
     git_stdout(repo, &diff_args(args))
+}
+
+/// A move across the test boundary must count as changes on both sides.
+pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let paths = diff_stdout(repo, &["--no-renames", "--name-only", "-z", from, to, "--"])?;
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
 }
 
 pub fn diff_by_file(repo: &Path, base_sha: &str, head_sha: &str) -> Result<PinnedDiff> {

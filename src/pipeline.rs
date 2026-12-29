@@ -21,9 +21,9 @@ use crate::static_gates;
 use crate::togi;
 use crate::types::{
     ApproachGateDecision, ApproachMeta, BloatCandidate, BlockingFinding, CoverageSummary,
-    DecisionEntry, DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport,
-    RoutingInfo, StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, TogiMeta,
-    UiMeta, UsageSummary, Verdict,
+    DocWordingFinding, FindingProof, PerfFinding, RejectedFinding, ReviewReport, RoutingInfo,
+    StageDiagnostic, StaticGateReport, TargetInfo, TestQualityFinding, TogiMeta, UiMeta,
+    UsageSummary, Verdict,
 };
 use crate::ui::{self, UiRequirement};
 use anyhow::{Context, Result};
@@ -33,11 +33,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-pub const SCHEMA_VERSION: &str = "0.11";
+pub const SCHEMA_VERSION: &str = "1.0";
 const GLOBAL_LLM_CONCURRENCY: usize = 6;
 const FALSIFIER_CONCURRENCY: usize = 4;
 const REPRO_CONCURRENCY: usize = 2;
@@ -65,6 +64,7 @@ pub struct RunOptions {
     pub diff: plan::DiffOptions,
     pub pr_context_path: Option<PathBuf>,
     pub decision_log_path: Option<PathBuf>,
+    pub evidence_path: Option<PathBuf>,
     pub verify_repro: VerifyReproMode,
     pub repro_timeout: Duration,
     pub sandbox: SandboxMode,
@@ -234,10 +234,16 @@ pub fn is_reachability_trace_allowed(channel: &str, mode: VerifyReproMode) -> bo
     }
 }
 
-/// Computes the final verdict from fail-closed stage error state and blocking findings.
-pub fn resolve_verdict(had_stage_error: bool, blocking_count: usize) -> Verdict {
+/// A pause never masks incomplete coverage or discards reviewed blockers.
+pub fn resolve_verdict(
+    had_stage_error: bool,
+    blocking_count: usize,
+    redesign_required: bool,
+) -> Verdict {
     if had_stage_error {
         Verdict::Incomplete
+    } else if redesign_required {
+        Verdict::RedesignRequired
     } else if blocking_count > 0 {
         Verdict::Blocking
     } else {
@@ -394,6 +400,7 @@ fn build_auxiliary_prompt_plans(
     auditor_model: &str,
     auditor_effort: &str,
     blocking_schema: Option<&str>,
+    growth_focus: &str,
 ) -> (StagePromptPlan, StagePromptPlan, Option<String>) {
     let share_advisory = shard_prefixes.len() == 1;
     // Auditor has no read tools, so only share Shard 0's prefix when it was not truncated
@@ -474,7 +481,7 @@ fn build_auxiliary_prompt_plans(
     };
 
     let auditor_evidence = format!(
-        "\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}"
+        "\n\nkagami dead (newly unreachable callables/types in changed prod files, head minus base):\n{dead_json}{unchanged_dead_section}\n\nkagami similar (code-only, scoped to changed hunks in prod files):\n{sim_json}{growth_focus}"
     );
     let auditor_plan = if share_auditor {
         let shared_prefix = &shard_prefixes[0];
@@ -1407,10 +1414,7 @@ async fn finish_auxiliary<T: Default>(
 }
 
 enum Stage23Result {
-    Promoted {
-        finding: Box<BlockingFinding>,
-        log_entry: Box<DecisionEntry>,
-    },
+    Promoted(Box<BlockingFinding>),
     Rejected(RejectedFinding),
     TimedOut,
 }
@@ -1548,10 +1552,15 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     let diffs = git::diff_by_file(&repo, &base_sha, &head_sha)?;
     let mut metrics = git::compute_metrics(&files, &diffs);
     let mut dlog = match &opts.decision_log_path {
-        Some(p) => decision_log::load(p)?,
+        Some(p) => decision_log::load(p, opts.evidence_path.as_deref(), &repo, &target)
+            .map_err(|err| PreflightError(format!("invalid review inputs: {err:#}")))?,
         None => Default::default(),
     };
-    let cb_files = decision_log::check_circuit_breaker(&dlog, &metrics);
+    if let Some(path) = &opts.evidence_path {
+        metrics.verified_finding_ids = crate::verification::apply(path, &repo, &target, &mut dlog)
+            .map_err(|err| PreflightError(format!("invalid --evidence: {err:#}")))?;
+    }
+    let cb_files = decision_log::check_circuit_breaker(&dlog);
     if !cb_files.is_empty() {
         metrics.circuit_breaker_triggered = true;
         metrics.circuit_breaker_files = cb_files;
@@ -1576,12 +1585,17 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         },
         ..Default::default()
     };
-    if metrics.circuit_breaker_triggered {
-        return Ok(ReviewReport {
+    if metrics.circuit_breaker_triggered || files.is_empty() {
+        let verdict = if metrics.circuit_breaker_triggered {
+            Verdict::CircuitBreaker
+        } else {
+            Verdict::Clean
+        };
+        let report = ReviewReport {
             schema_version: SCHEMA_VERSION.to_string(),
             target,
             routing,
-            verdict: Verdict::CircuitBreaker,
+            verdict,
             static_gates: default_static_gates,
             diff_metrics: metrics,
             blocking_findings: Vec::new(),
@@ -1596,30 +1610,29 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             ui_meta: UiMeta::default(),
             coverage: CoverageSummary::default(),
             usage: UsageSummary::default(),
-        });
+        };
+        decision_log::record(
+            opts.decision_log_path.as_deref(),
+            &mut dlog,
+            &report,
+            Vec::new(),
+        )?;
+        return Ok(report);
     }
-    if files.is_empty() {
-        return Ok(ReviewReport {
-            schema_version: SCHEMA_VERSION.to_string(),
-            target,
-            routing,
-            verdict: Verdict::Clean,
-            static_gates: default_static_gates,
-            diff_metrics: metrics,
-            blocking_findings: Vec::new(),
-            doc_and_wording_findings: Vec::new(),
-            perf_findings: Vec::new(),
-            test_quality_findings: Vec::new(),
-            bloat_candidates: Vec::new(),
-            rejected_findings: Vec::new(),
-            approach_findings: Vec::new(),
-            approach_meta: default_approach_meta,
-            ui_findings: Vec::new(),
-            ui_meta: UiMeta::default(),
-            coverage: CoverageSummary::default(),
-            usage: UsageSummary::default(),
-        });
-    }
+
+    metrics.round_change = decision_log::compare_rounds(&repo, &target, &dlog, &metrics)?;
+    let growth_focus = metrics.round_change.as_ref().filter(|c| c.redesign_required).map(|c| {
+        format!(
+            "\n\nGrowth review: Is the added complexity justified? Check whether the fix addresses the root cause and whether a simpler fix or replacement would preserve the intended behavior. Growth alone is not a finding. Production changes since the prior round:\n{}",
+            serde_json::json!({
+                "prior_prod_lines_added": c.prior_prod_lines_added,
+                "prod_net_loc_delta": c.prod_net_loc_delta,
+                "replacement_lines": c.replacement_lines,
+                "unverified_blockers": c.unverified_blockers,
+            })
+        )
+    });
+    let redesign_required = growth_focus.is_some();
 
     let effective_max_critic_steps = opts
         .max_critic_steps
@@ -1791,6 +1804,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             &prep_files,
             &diffs,
             &generated,
+            growth_focus,
         );
         let submodules = repro::detect_uninitialized_submodules(&prep_repo);
         (
@@ -2053,6 +2067,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             &auditor_model,
             &routing.auditor_effort,
             (routing.backend == Backend::Openai.as_str()).then_some(blocking_schema_str.as_str()),
+            gate_eval.growth_focus.as_deref().unwrap_or_default(),
         );
         // Only the sole OpenAI shard can pass a routing hint to the
         // auxiliary stages. Keep it local to this provider attempt.
@@ -2601,9 +2616,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     };
     let falsifier_schema_str = serde_json::to_string(&prompts::falsifier_schema(trace_only))?;
     let mut correctness_dlog = dlog.clone();
+    correctness_dlog.last_review = None;
     correctness_dlog
         .entries
         .retain(|e| e.outcome != "approach_dropped");
+    // Keep private test and run identifiers out of inference requests.
+    for entry in &mut correctness_dlog.entries {
+        entry.external_repro = None;
+    }
     let decision_log_json = serde_json::to_string_pretty(&correctness_dlog)?;
 
     let falsifier_sem = Arc::new(Semaphore::new(FALSIFIER_CONCURRENCY));
@@ -2636,8 +2656,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         let repro_timeout = opts.repro_timeout;
         let sandbox = opts.sandbox;
         let sandbox_image = opts.sandbox_image.clone();
-        let round_num = dlog.rounds + 1;
-        let prod_added = metrics.prod_lines_added;
 
         stage23_set.spawn(async move {
 
@@ -3048,16 +3066,6 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
                 };
             }
 
-            let now_rfc3339 = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
-            let log_entry = DecisionEntry {
-                round: round_num,
-                file: cand.file.clone(),
-                summary: cand.summary.clone(),
-                outcome: "reported".to_string(),
-                had_repro: proof_type == "repro_test" && verified,
-                prod_loc_added: prod_added,
-                recorded_at: now_rfc3339,
-            };
             let finding = BlockingFinding {
                 id: String::new(),
                 channel: cand.channel,
@@ -3075,10 +3083,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
             };
             Stage23TaskOutput {
                 cand_idx,
-                result: Stage23Result::Promoted {
-                    finding: Box::new(finding),
-                    log_entry: Box::new(log_entry),
-                },
+                result: Stage23Result::Promoted(Box::new(finding)),
                 had_stage_error: task_err,
                 diagnostics: task_diags,
             }
@@ -3103,33 +3108,25 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     // Sort deterministically by candidate index before assigning F-001..N and R-001..N
     stage23_results.sort_by_key(|r| r.cand_idx);
 
-    let mut blocking_findings: Vec<BlockingFinding> = Vec::new();
-    for mut bf in static_gates_outcome.blocking_findings {
-        bf.id = format!("F-{:03}", blocking_findings.len() + 1);
-        blocking_findings.push(bf);
-    }
+    let mut blocking_findings = static_gates_outcome.blocking_findings;
 
-    let mut new_log_entries = Vec::new();
     for item in stage23_results {
         if item.had_stage_error {
             had_stage_error = true;
         }
         stage_diagnostics.extend(item.diagnostics);
         match item.result {
-            Stage23Result::Promoted {
-                mut finding,
-                log_entry,
-            } => {
-                finding.id = format!("F-{:03}", blocking_findings.len() + 1);
-                blocking_findings.push(*finding);
-                new_log_entries.push(*log_entry);
-            }
+            Stage23Result::Promoted(finding) => blocking_findings.push(*finding),
             Stage23Result::Rejected(mut rej) => {
                 rej.id = format!("R-{:03}", rejected_findings.len() + 1);
                 rejected_findings.push(rej);
             }
             Stage23Result::TimedOut => {}
         }
+    }
+
+    for (i, finding) in blocking_findings.iter_mut().enumerate() {
+        finding.id = format!("F-{:03}", i + 1);
     }
 
     // Collect each optional/approach stage independently against the same absolute deadline
@@ -3177,7 +3174,12 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
 
     // With no production shards, only the advisory critic reviews test
     // hunks. A successful audit or preflight cannot substitute for it.
-    if approach_fatal || (shards_total == 0 && adv_diag.status != "ok") {
+    // A growth review needs at least one completed assessment, even
+    // when the Approach Challenger was explicitly disabled.
+    let missing_assessment = redesign_required
+        && aud_diag.status != "ok"
+        && !approach_diag.as_ref().is_some_and(|d| d.status == "ok");
+    if approach_fatal || missing_assessment || (shards_total == 0 && adv_diag.status != "ok") {
         had_stage_error = true;
     }
     stage_diagnostics.extend([adv_diag, aud_diag]);
@@ -3186,25 +3188,8 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
     }
     let total_usage = read_ctx.usage.summarize(&mut stage_diagnostics);
     sort_stage_diagnostics(&mut stage_diagnostics);
-    new_log_entries.extend(approach_dropped_entries);
 
-    let verdict = resolve_verdict(had_stage_error, blocking_findings.len());
-    if let Some(p) = &opts.decision_log_path {
-        let verdict_str = match verdict {
-            Verdict::Clean => "clean",
-            Verdict::Blocking => "blocking",
-            Verdict::CircuitBreaker => "circuit_breaker",
-            Verdict::Incomplete => "incomplete",
-        };
-        decision_log::append_round_outcome(
-            &mut dlog,
-            metrics.prod_lines_added,
-            new_log_entries,
-            verdict_str,
-            blocking_findings.len(),
-        );
-        decision_log::save(p, &dlog)?;
-    }
+    let verdict = resolve_verdict(had_stage_error, blocking_findings.len(), redesign_required);
     let coverage = CoverageSummary {
         shards_total,
         shards_completed: s1a.shards_completed,
@@ -3214,7 +3199,7 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         stage_diagnostics,
     };
 
-    Ok(ReviewReport {
+    let report = ReviewReport {
         schema_version: SCHEMA_VERSION.to_string(),
         target,
         routing,
@@ -3233,7 +3218,14 @@ pub async fn run_review(opts: RunOptions) -> Result<ReviewReport> {
         ui_meta,
         coverage,
         usage: total_usage,
-    })
+    };
+    decision_log::record(
+        opts.decision_log_path.as_deref(),
+        &mut dlog,
+        &report,
+        approach_dropped_entries,
+    )?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -3242,10 +3234,10 @@ mod tests {
 
     #[test]
     fn test_fail_closed_vs_fail_open_verdict_semantics() {
-        assert_eq!(resolve_verdict(true, 0), Verdict::Incomplete);
-        assert_eq!(resolve_verdict(true, 2), Verdict::Incomplete);
-        assert_eq!(resolve_verdict(false, 0), Verdict::Clean);
-        assert_eq!(resolve_verdict(false, 1), Verdict::Blocking);
+        assert_eq!(resolve_verdict(true, 0, false), Verdict::Incomplete);
+        assert_eq!(resolve_verdict(true, 2, true), Verdict::Incomplete);
+        assert_eq!(resolve_verdict(false, 0, false), Verdict::Clean);
+        assert_eq!(resolve_verdict(false, 1, false), Verdict::Blocking);
     }
 
     #[test]
@@ -3492,6 +3484,7 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             None,
+            "",
         );
         assert!(blocking.is_none());
 
@@ -3540,6 +3533,7 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             Some("{}"),
+            "",
         );
         assert!(blocking.is_none());
 
@@ -3580,6 +3574,7 @@ mod tests {
             "gpt-5.4",
             "medium",
             Some("{}"),
+            "",
         );
         assert!(blocking.is_none());
         assert_eq!(adv.cache_key, "kantei-deadbeef-s0");
@@ -3609,6 +3604,7 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             Some("{}"),
+            "",
         );
         assert!(blocking.is_none());
         assert_eq!(adv_trunc.cache_key, "kantei-deadbeef-s0");
@@ -3641,6 +3637,7 @@ mod tests {
             "gpt-6.1-terra",
             "xhigh",
             Some("{}"),
+            "",
         );
         assert!(!blocking.unwrap().contains(unchanged_json));
         assert!(!adv.user_input.contains(unchanged_json));
