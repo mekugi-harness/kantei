@@ -222,6 +222,11 @@ pub fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
+pub fn toplevel(repo: &Path) -> Result<std::path::PathBuf> {
+    let root = String::from_utf8(git_bytes(repo, &["rev-parse", "--show-toplevel"])?)?;
+    Ok(root.trim_end_matches('\n').into())
+}
+
 pub fn rev_parse(repo: &Path, rev: &str) -> Result<Option<String>> {
     let spec = format!("{rev}^{{commit}}");
     let args = [

@@ -87,23 +87,6 @@ fn non_markdown_langs() -> HashSet<Language> {
     .collect()
 }
 
-fn resolve_git_toplevel(repo: &Path) -> Option<PathBuf> {
-    let out = git::local_command(repo)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(s))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScipSource {
     pub path: PathBuf,
@@ -144,7 +127,7 @@ impl KagamiAnalysisOptions {
             Raw(std::ffi::OsString),
         }
 
-        let repo_root = resolve_git_toplevel(repo).unwrap_or_else(|| repo.to_path_buf());
+        let repo_root = git::toplevel(repo).unwrap_or_else(|_| repo.to_path_buf());
         let dedup_key = |p: &Path| -> ScipDedupKey {
             match std::fs::canonicalize(p) {
                 Ok(c) => ScipDedupKey::Canonical(c),
@@ -1822,7 +1805,7 @@ impl KagamiIndex {
                 focus_set.insert(norm);
             }
         }
-        let analysis_root = resolve_git_toplevel(&repo).unwrap_or_else(|| repo.clone());
+        let analysis_root = git::toplevel(&repo).unwrap_or_else(|_| repo.clone());
         let mut passes = HeadPasses::default();
         let head = build_indexed_ref(
             &repo,
@@ -5371,7 +5354,7 @@ struct PreexistingDeadType {
             min_similarity: 0.92,
             ..Default::default()
         };
-        let toplevel = resolve_git_toplevel(&subdir).unwrap();
+        let toplevel = git::toplevel(&subdir).unwrap();
         let cli_a_alias = toplevel.join("target").join(".").join("a.scip");
         let cli_b = PathBuf::from("/tmp/b.scip.json");
         let opts = KagamiAnalysisOptions::from_config_and_cli(
